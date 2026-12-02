@@ -674,7 +674,7 @@ function resolveAttributionAsync(safeSourceMeta, workDir) {
   });
 }
 
-function runPreflightOnly(helperPath, runnerPath) {
+function runPreflightOnly(helperPath, runnerPath, timeoutMs = PREFLIGHT_TIMEOUT_MS) {
   if (!fs.existsSync(helperPath)) {
     return Promise.resolve({
       ok: false,
@@ -687,7 +687,7 @@ function runPreflightOnly(helperPath, runnerPath) {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-PreflightOnly', '-RunnerPath', runnerPath],
-      { windowsHide: true, timeout: PREFLIGHT_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err && (err.killed || err.signal)) {
           // Timeout is a broker-side availability problem, not an invalid runner.
@@ -695,7 +695,7 @@ function runPreflightOnly(helperPath, runnerPath) {
             ok: false,
             code: 'E_PREFLIGHT_TIMEOUT',
             exitCode: 1203,
-            detail: `Pre-flight timed out after ${PREFLIGHT_TIMEOUT_MS / 1000} s (system busy?); retry the request.`,
+            detail: `Pre-flight timed out after ${Math.round((timeoutMs / 1000) * 10) / 10} s (system busy?); retry the request.`,
           });
           return;
         }
@@ -759,6 +759,10 @@ export async function startBroker(options = {}) {
   const AUDIT_PATH = path.join(DATA_DIR, 'audit.jsonl');
   const RUNNER_PATH = options.runnerPath || process.env.ELEVATED_EXEC_RUNNER_PATH || DEFAULT_RUNNER_PATH;
   const HELPER_PATH = options.helperPath || path.join(__dirname, 'broker_helper.ps1');
+  const preflightTimeoutMs =
+    Number.isFinite(Number(options.preflightTimeoutMs)) && Number(options.preflightTimeoutMs) > 0
+      ? Math.trunc(Number(options.preflightTimeoutMs))
+      : PREFLIGHT_TIMEOUT_MS;
   const auditRotateMaxLines = resolveRotateThreshold(
     options.auditRotateMaxLines,
     process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES,
@@ -2088,7 +2092,7 @@ function createIpcServer() {
       }
 
       // Run arrival pre-flight immediately (with attribution in parallel so 409 returns fast)
-      const preflightPromise = runPreflightOnly(HELPER_PATH, RUNNER_PATH);
+      const preflightPromise = runPreflightOnly(HELPER_PATH, RUNNER_PATH, preflightTimeoutMs);
       const attributionPromise = resolveAttributionAsync(safeSourceMeta, payload.workDir);
 
       const pf = await preflightPromise;
