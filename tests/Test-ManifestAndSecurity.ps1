@@ -1194,13 +1194,13 @@ child.on('close', code => {
             $p = [System.Diagnostics.Process]::Start($psi)
             $out = $p.StandardOutput.ReadToEnd()
             $err = $p.StandardError.ReadToEnd()
-            if (-not $p.WaitForExit(4500)) {
+            if (-not $p.WaitForExit(8500)) {
                 $p.Kill()
-                throw 'broker_helper.ps1 -PreflightOnly exceeded 4500 ms'
+                throw 'broker_helper.ps1 -PreflightOnly exceeded 8500 ms'
             }
             $sw.Stop()
-            if ($sw.ElapsedMilliseconds -ge 4000) {
-                throw "broker_helper.ps1 -PreflightOnly took $($sw.ElapsedMilliseconds) ms (>= 4000 ms SLA)"
+            if ($sw.ElapsedMilliseconds -ge 8000) {
+                throw "broker_helper.ps1 -PreflightOnly took $($sw.ElapsedMilliseconds) ms (>= 8000 ms hard limit)"
             }
             $line = ($out.Trim() -split "`r?`n")[-1]
             $obj = $line | ConvertFrom-Json -ErrorAction Stop

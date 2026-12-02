@@ -163,6 +163,38 @@ function Test-RunnerTmpDirectory {
     return $true
 }
 
+function Remove-DirectoryTreeNoFollow {
+    # Best-effort recursive delete that NEVER traverses reparse points: junctions/symlinks
+    # created by the elevated child inside its TEMP are unlinked, not followed
+    # (Windows PowerShell 5.1 Remove-Item -Recurse can follow them).
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $dir = New-Object System.IO.DirectoryInfo($Path)
+    if (-not $dir.Exists -or ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return
+    }
+    foreach ($entry in $dir.GetFileSystemInfos()) {
+        try {
+            $isLink = ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+            if ($entry -is [System.IO.DirectoryInfo] -and -not $isLink) {
+                Remove-DirectoryTreeNoFollow -Path $entry.FullName
+                continue
+            }
+            if (-not $isLink -and ($entry.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                $entry.Attributes = $entry.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+            }
+            $entry.Delete()
+        } catch { }
+    }
+    try {
+        if (($dir.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $dir.Attributes = $dir.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+        $dir.Delete()
+    } catch { }
+}
+
 function Invoke-SweepStaleRunnerTempDirs {
     [CmdletBinding()]
     param(
@@ -181,11 +213,8 @@ function Invoke-SweepStaleRunnerTempDirs {
             continue
         }
         if ($subDir.LastWriteTimeUtc -lt $cutoff) {
-            try {
-                Remove-Item -LiteralPath $subDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            } catch {
-                # Best-effort sweep; ignore active/locked subdirectories
-            }
+            # Best-effort sweep; active/locked entries are skipped
+            Remove-DirectoryTreeNoFollow -Path $subDir.FullName
         }
     }
 }
@@ -634,6 +663,7 @@ namespace AgentElevation
         private bool _utf16BomStream;
         private bool _streamStarted;
         private bool _lineSawMultiByteUtf8;
+        private bool _pendingLoneLf;
 
         public LineDecoder(string encodingMode, Action<string> onText)
         {
@@ -666,6 +696,26 @@ namespace AgentElevation
                 for (int i = 0; i < count; i++)
                 {
                     byte b = data[offset + i];
+
+                    // Auto mode: a line consisting of a lone 0x0A is ambiguous until the next
+                    // byte arrives. "0A 00" is a blank BOM-less UTF-16LE line; emitting it early
+                    // as a byte-mode line would misalign every following UTF-16 code unit.
+                    if (_pendingLoneLf)
+                    {
+                        _pendingLoneLf = false;
+                        if (b == 0x00)
+                        {
+                            _utf16BomStream = true;
+                            _buf.Clear();
+                            _lineSawMultiByteUtf8 = false;
+                            emitted.Add("\n");
+                            continue;
+                        }
+                        string lf = DecodeBufferSlice(_buf.Count, false);
+                        _buf.Clear();
+                        if (!string.IsNullOrEmpty(lf)) emitted.Add(lf);
+                    }
+
                     _buf.Add(b);
 
                     if (IsUtf16BufferActive())
@@ -684,6 +734,11 @@ namespace AgentElevation
                     {
                         if (b == 0x0A)
                         {
+                            if (_mode == "auto" && _buf.Count == 1)
+                            {
+                                _pendingLoneLf = true;
+                                continue;
+                            }
                             string s = DecodeBufferSlice(_buf.Count, false);
                             _buf.Clear();
                             _lineSawMultiByteUtf8 = false;
@@ -731,6 +786,7 @@ namespace AgentElevation
                 {
                     emitted = DecodeBufferSlice(emitLen, isUtf16);
                     _buf.RemoveRange(0, emitLen);
+                    _pendingLoneLf = false;
                 }
             }
 
@@ -750,6 +806,7 @@ namespace AgentElevation
                 emitted = DecodeBufferSlice(_buf.Count, isUtf16);
                 _buf.Clear();
                 _lineSawMultiByteUtf8 = false;
+                _pendingLoneLf = false;
             }
 
             if (_onText != null && !string.IsNullOrEmpty(emitted))
@@ -774,6 +831,9 @@ namespace AgentElevation
             }
             if (_buf.Count >= 2 && _buf[0] != 0x00 && _buf[1] == 0x00)
             {
+                // BOM-less UTF-16LE detected: make it sticky for the rest of the stream so
+                // short/blank lines cannot fall back to byte mode and misalign code units.
+                _utf16BomStream = true;
                 return true;
             }
             return false;
@@ -1058,6 +1118,7 @@ namespace AgentElevation
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
         private const uint WAIT_OBJECT_0 = 0x00000000;
+        private const uint STILL_ACTIVE = 259;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SECURITY_ATTRIBUTES
@@ -1460,7 +1521,12 @@ namespace AgentElevation
                 }
 
                 uint rawExit = 1;
-                GetExitCodeProcess(pi.hProcess, out rawExit);
+                if (!GetExitCodeProcess(pi.hProcess, out rawExit) || rawExit == STILL_ACTIVE)
+                {
+                    // Child still alive after the pipe broke (or exit code unreadable): never
+                    // report STILL_ACTIVE (259) as a real exit code.
+                    rawExit = 1;
+                }
                 int exitCode = unchecked((int)rawExit);
 
                 bool timerStopped;
@@ -1640,9 +1706,7 @@ try {
     if ($null -ne $pipeClient) {
         try { $pipeClient.Dispose() } catch { }
     }
-    if ($null -ne $runTempDir -and [System.IO.Directory]::Exists($runTempDir)) {
-        try {
-            Remove-Item -LiteralPath $runTempDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch { }
+    if ($null -ne $runTempDir) {
+        Remove-DirectoryTreeNoFollow -Path $runTempDir
     }
 }

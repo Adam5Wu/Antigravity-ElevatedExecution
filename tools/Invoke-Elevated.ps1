@@ -64,8 +64,22 @@ function Exit-WithOutcome {
 }
 
 function Escape-PsSingleQuoted {
+    # Doubles every quote character the PowerShell tokenizer treats as a single quote
+    # (ASCII ' plus U+2018..U+201B), so values can never terminate a '...' literal.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
-    return ($Value -replace "'", "''")
+    return [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value)
+}
+
+function ConvertTo-Win32CommandLine {
+    # Joins arguments into one CommandLineToArgvW-compatible string (quotes values that are
+    # empty or contain whitespace/quotes; doubles backslashes preceding a quote).
+    param([string[]]$ArgList = @())
+    $parts = foreach ($a in $ArgList) {
+        $s = [string]$a
+        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { $s }
+        else { '"' + (($s -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }
+    return (@($parts) -join ' ')
 }
 
 function Get-PeSubsystemInfo {
@@ -204,7 +218,7 @@ function Resolve-AllowedElevatedTarget {
     }
     else {
         # Strictly resolve unqualified names against System32 and HKLM PATH — NEVER WorkDir or cwd.
-        $sys32 = Join-Path $env:SystemRoot 'System32'
+        $sys32 = [System.Environment]::SystemDirectory
         $envRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
         $hklmEnv = Get-ItemProperty -LiteralPath $envRegPath
         $hklmPathRaw = if ($hklmEnv.PSObject.Properties['Path']) { [string]$hklmEnv.Path } else { '' }
@@ -296,16 +310,19 @@ function Resolve-AllowedElevatedTarget {
         }
     }
 
+    # Only report a signer for a cryptographically valid signature; a tampered binary
+    # (HashMismatch / NotTrusted) must never display its original publisher.
     $publisher = 'Unsigned'
     try {
         $sig = Get-AuthenticodeSignature -LiteralPath $resolved
-        if ($sig -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject) {
+        if ($sig.Status -eq [System.Management.Automation.SignatureStatus]::Valid -and $sig.SignerCertificate) {
             $publisher = [string]$sig.SignerCertificate.Subject
         }
+        elseif ($sig.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned) {
+            $publisher = "Untrusted signature ($($sig.Status))"
+        }
     }
-    catch {
-        $publisher = 'Unsigned'
-    }
+    catch { }
 
     return [ordered]@{
         originalPath  = $TargetPath
@@ -330,26 +347,21 @@ function New-ElevatedWrapperScript {
             }
             return "& '$qPath'`r`nexit `$LASTEXITCODE"
         }
-        { $_ -in @('GUI', 'MSC', 'CPL') } {
-            if ($ArgList -and $ArgList.Count -gt 0) {
-                $argTokens = ($ArgList | ForEach-Object { "'" + (Escape-PsSingleQuoted $_) + "'" }) -join ', '
-                return "`$p = Start-Process -FilePath '$qPath' -ArgumentList @($argTokens) -Wait -PassThru`r`nexit `$p.ExitCode"
+        { $_ -in @('GUI', 'MSC', 'CPL', 'MSI') } {
+            # Start-Process joins -ArgumentList items with bare spaces, so pass ONE pre-quoted
+            # Win32 command line string to preserve arguments containing spaces or quotes.
+            $exe = $TargetMeta.canonicalPath
+            $argv = @($ArgList)
+            if ($TargetMeta.subsystem -eq 'MSI') {
+                $exe = Join-Path ([System.Environment]::SystemDirectory) 'msiexec.exe'
+                $argv = @('/i', $TargetMeta.canonicalPath) + $argv
             }
-            return "`$p = Start-Process -FilePath '$qPath' -Wait -PassThru`r`nexit `$p.ExitCode"
-        }
-        'MSI' {
-            $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-            $qMsi = Escape-PsSingleQuoted $msiexec
-            $allArgs = New-Object 'System.Collections.Generic.List[string]'
-            $allArgs.Add('/i') | Out-Null
-            $allArgs.Add($TargetMeta.canonicalPath) | Out-Null
-            if ($ArgList) {
-                foreach ($a in $ArgList) {
-                    $allArgs.Add([string]$a) | Out-Null
-                }
+            $qExe = Escape-PsSingleQuoted $exe
+            $cmdLine = ConvertTo-Win32CommandLine -ArgList $argv
+            if ($cmdLine.Length -gt 0) {
+                return "`$p = Start-Process -FilePath '$qExe' -ArgumentList '$(Escape-PsSingleQuoted $cmdLine)' -Wait -PassThru`r`nexit `$p.ExitCode"
             }
-            $argTokens = ($allArgs | ForEach-Object { "'" + (Escape-PsSingleQuoted $_) + "'" }) -join ', '
-            return "`$p = Start-Process -FilePath '$qMsi' -ArgumentList @($argTokens) -Wait -PassThru`r`nexit `$p.ExitCode"
+            return "`$p = Start-Process -FilePath '$qExe' -Wait -PassThru`r`nexit `$p.ExitCode"
         }
         default {
             throw "INVALID_ARGS (1206): Unsupported subsystem '$($TargetMeta.subsystem)'."
@@ -619,8 +631,10 @@ $req.Accept = 'text/event-stream'
 $req.Headers.Add('Authorization', "Bearer $($runtime.Token)")
 $req.Proxy = $null
 $req.ServicePoint.Expect100Continue = $false
-$req.Timeout = [System.Threading.Timeout]::Infinite
-$req.ReadWriteTimeout = [System.Threading.Timeout]::Infinite
+# Response headers arrive after the synchronous pre-flight (hard limit 8 s); once streaming,
+# the broker sends an SSE keepalive every 15 s, so a 60 s read stall means a wedged broker.
+$req.Timeout = 120000
+$req.ReadWriteTimeout = 60000
 $req.ContentLength = $bodyBytes.Length
 
 $resp = $null

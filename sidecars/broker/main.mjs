@@ -27,7 +27,7 @@ const AUDIT_ROTATE_MAX_LINES = 200;
 const AUDIT_ROTATE_MAX_BYTES = 5 * 1024 * 1024;
 const SSE_KEEPALIVE_MS = 15000;
 const MAX_STREAM_WAIT_MS = 15000;
-const PREFLIGHT_TIMEOUT_MS = 3900;
+const PREFLIGHT_TIMEOUT_MS = 8000;
 const AGENTAPI_TIMEOUT_MS = 1500;
 const AGENTAPI_MAX_BUFFER = 16 * 1024 * 1024;
 
@@ -62,27 +62,27 @@ function ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath) {
   }
 }
 
-function hardenDataDirAclsAsync(dataDir) {
-  execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1000, windowsHide: true }, (err, stdout) => {
-    if (err || !stdout) return;
-    const match = String(stdout).match(/"(S-1-[0-9-]+)"/);
-    if (!match) return;
-    const userSid = match[1];
-    execFile(
-      'icacls.exe',
-      [
-        dataDir,
-        '/inheritance:r',
-        '/grant:r',
-        '*S-1-5-18:(OI)(CI)F',
-        '*S-1-5-32-544:(OI)(CI)F',
-        `*${userSid}:(OI)(CI)F`,
-      ],
-      { timeout: 1500, windowsHide: true },
-      () => {
-        // Non-blocking best-effort ACL hardening
-      }
-    );
+// Best-effort ACL hardening; resolves (never rejects) once icacls has finished so the bearer
+// token in runtime.json is only written after the data directory is locked down.
+function hardenDataDirAcls(dataDir) {
+  return new Promise((resolve) => {
+    execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1000, windowsHide: true }, (err, stdout) => {
+      const match = !err && String(stdout || '').match(/"(S-1-[0-9-]+)"/);
+      if (!match) return resolve();
+      execFile(
+        'icacls.exe',
+        [
+          dataDir,
+          '/inheritance:r',
+          '/grant:r',
+          '*S-1-5-18:(OI)(CI)F',
+          '*S-1-5-32-544:(OI)(CI)F',
+          `*${match[1]}:(OI)(CI)F`,
+        ],
+        { timeout: 1500, windowsHide: true },
+        () => resolve()
+      );
+    });
   });
 }
 
@@ -689,6 +689,16 @@ function runPreflightOnly(helperPath, runnerPath) {
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-PreflightOnly', '-RunnerPath', runnerPath],
       { windowsHide: true, timeout: PREFLIGHT_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
+        if (err && (err.killed || err.signal)) {
+          // Timeout is a broker-side availability problem, not an invalid runner.
+          resolve({
+            ok: false,
+            code: 'E_PREFLIGHT_TIMEOUT',
+            exitCode: 1203,
+            detail: `Pre-flight timed out after ${PREFLIGHT_TIMEOUT_MS / 1000} s (system busy?); retry the request.`,
+          });
+          return;
+        }
         const lines = String(stdout || '')
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -774,7 +784,7 @@ export async function startBroker(options = {}) {
   const registerSignalHandlers = options.registerSignalHandlers ?? true;
 
   ensureDataDirsAndSweep(DATA_DIR, STAGED_DIR, RUNTIME_PATH);
-  hardenDataDirAclsAsync(DATA_DIR);
+  const aclHardening = hardenDataDirAcls(DATA_DIR);
 
   let config = loadConfig(CONFIG_PATH);
   const auditCache = loadAuditCache(AUDIT_PATH);
@@ -916,13 +926,13 @@ function triggerReminder() {
   reminderPending = true;
   const rh = spawn(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-RunnerPath', RUNNER_PATH],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
   );
   reminderHelper = rh;
 
   const stdoutDecoder = new StringDecoder('utf8');
-  const stderrDecoder = new TextDecoder('gb18030', { fatal: false });
+  const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
   let stdoutBuf = '';
 
   const handleReminderEvent = (ev) => {
@@ -1642,8 +1652,13 @@ function handleHelperEvent(job, ev) {
       break;
     }
     case 'exit': {
-      const exitCode = Number.isInteger(Number(ev.exitCode)) ? Number(ev.exitCode) : 0;
-      finalizeJob(job, 'COMPLETED', exitCode, `Completed with exit code ${exitCode}`);
+      // Fail closed: a missing or non-integer exit code is never reported as success.
+      const raw = ev.exitCode;
+      if (typeof raw === 'number' && Number.isInteger(raw)) {
+        finalizeJob(job, 'COMPLETED', raw, `Completed with exit code ${raw}`);
+      } else {
+        finalizeJob(job, 'RUNNER_INVALID', 1204, `Runner reported an invalid exit code (${JSON.stringify(raw ?? null)})`);
+      }
       break;
     }
     case 'killed': {
@@ -1705,7 +1720,7 @@ function startActiveJob(job) {
   job.helper = helper;
 
   const stdoutDecoder = new StringDecoder('utf8');
-  const stderrDecoder = new TextDecoder('gb18030', { fatal: false });
+  const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
   let stdoutBuf = '';
   let stderrTail = '';
 
@@ -1916,7 +1931,13 @@ function createIpcServer() {
       }
     });
 
+    // Authenticate from headers up front so unauthenticated bodies are drained, never buffered.
+    const authBuf = Buffer.from(String(req.headers.authorization || ''), 'utf8');
+    const expectedBuf = Buffer.from(`Bearer ${ipcBearerToken}`, 'utf8');
+    const authValid = authBuf.length === expectedBuf.length && crypto.timingSafeEqual(authBuf, expectedBuf);
+
     req.on('data', (chunk) => {
+      if (!authValid) return;
       totalBytes += chunk.length;
       if (totalBytes <= MAX_IPC_BODY_BYTES) {
         chunks.push(chunk);
@@ -1929,15 +1950,7 @@ function createIpcServer() {
     req.on('end', async () => {
       if (aborted || resClosed || res.destroyed || res.writableEnded || shuttingDown) return;
 
-      // Always drain complete POST body before checking Bearer auth or writing status/headers
-      const authHeader = String(req.headers.authorization || '');
-      const expectedAuth = `Bearer ${ipcBearerToken}`;
-      const authBuf = Buffer.from(authHeader, 'utf8');
-      const expectedBuf = Buffer.from(expectedAuth, 'utf8');
-      const authValid =
-        authBuf.length === expectedBuf.length &&
-        crypto.timingSafeEqual(authBuf, expectedBuf);
-
+      // Always drain complete POST body before writing status/headers
       if (!authValid) {
         sendJsonResponse(res, 401, { error: 'unauthorized' });
         return;
@@ -2028,7 +2041,16 @@ function createIpcServer() {
           });
           return;
         }
-        normalizedArgs = payload.args.map((a) => String(a));
+        if (!payload.args.every((a) => typeof a === 'string')) {
+          sendJsonResponse(res, 400, {
+            ok: false,
+            outcome: 'INVALID_ARGS',
+            exitCode: 1206,
+            message: 'args must be an array of strings',
+          });
+          return;
+        }
+        normalizedArgs = payload.args.slice();
       }
 
       const normalizedEncoding =
@@ -2073,11 +2095,14 @@ function createIpcServer() {
       if (aborted || resClosed || res.destroyed || res.writableEnded || shuttingDown) return;
 
       if (!pf.ok) {
-        const isRunnerErr = pf.code === 'E_RUNNER_INVALID' || pf.exitCode === 1204;
+        const outcome = pf.exitCode === 1203 ? 'SIDECAR_UNAVAILABLE'
+          : (pf.code === 'E_RUNNER_INVALID' || pf.exitCode === 1204) ? 'RUNNER_INVALID'
+          : 'SESSION_NOT_INTERACTIVE';
+        const exitCode = { SIDECAR_UNAVAILABLE: 1203, RUNNER_INVALID: 1204, SESSION_NOT_INTERACTIVE: 1202 }[outcome];
         sendJsonResponse(res, 409, {
           ok: false,
-          outcome: isRunnerErr ? 'RUNNER_INVALID' : 'SESSION_NOT_INTERACTIVE',
-          exitCode: isRunnerErr ? 1204 : 1202,
+          outcome,
+          exitCode,
           message: pf.detail || 'Arrival pre-flight check failed',
         });
         return;
@@ -2171,6 +2196,7 @@ await new Promise((resolve, reject) => {
 
 ipcPort = ipcServer.address().port;
 ipcBearerToken = crypto.randomBytes(32).toString('hex');
+await aclHardening;
 writeAtomicUtf8(
   RUNTIME_PATH,
   JSON.stringify({
@@ -2547,32 +2573,16 @@ app.api(
     }
 
     stopReminderTimer();
-    flushStreamWaiters();
 
+    // Finalize (and audit) every unfinished job so no request disappears without a record.
+    // shuttingDown is already set, so finalizeJob() will not dequeue the next job.
     if (activeJob && !activeJob.finished) {
-      try {
-        if (activeJob.helper?.stdin && !activeJob.helper.stdin.destroyed && activeJob.helper.stdin.writable) {
-          activeJob.helper.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n', 'utf8');
-          activeJob.helper.stdin.end();
-        }
-      } catch {
-        // Ignore helper shutdown error
-      }
-      if (activeJob.keepaliveTimer) clearInterval(activeJob.keepaliveTimer);
-      if (activeJob.manifestFile) {
-        try {
-          fs.rmSync(activeJob.manifestFile, { force: true });
-        } catch {}
-      }
+      finalizeJob(activeJob, 'CANCELLED', 1201, 'Broker shutting down');
     }
-    for (const q of queue) {
-      if (q.keepaliveTimer) clearInterval(q.keepaliveTimer);
-      if (q.manifestFile) {
-        try {
-          fs.rmSync(q.manifestFile, { force: true });
-        } catch {}
-      }
+    for (const q of queue.slice()) {
+      finalizeJob(q, 'CANCELLED', 1201, 'Broker shutting down');
     }
+    flushStreamWaiters();
 
     removeRuntimeIfOwned();
 

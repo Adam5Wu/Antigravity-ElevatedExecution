@@ -20,6 +20,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Diagnostics on stderr are UTF-8 regardless of the system OEM code page (the broker
+# decodes helper stderr as UTF-8). Does not touch the console code page.
+if ($MyInvocation.InvocationName -ne '.') {
+    [Console]::SetError((New-Object System.IO.StreamWriter([Console]::OpenStandardError(), (New-Object System.Text.UTF8Encoding($false))) -Property @{ AutoFlush = $true }))
+}
+
 $script:ProductionTrustedAdminSids = @(
     'S-1-5-18',
     'S-1-5-32-544',
@@ -2091,9 +2097,15 @@ namespace AgentElevation
                 }
             }
 
-            if (fromSidePanel && _activeRequest != null)
+            BrokerRequestData proceedReq = _activeRequest;
+            if (proceedReq == null)
             {
-                string rsn = _activeRequest.Reason;
+                return;
+            }
+
+            if (fromSidePanel)
+            {
+                string rsn = proceedReq.Reason;
                 Thread toastThread = new Thread(() =>
                 {
                     SendWinRtToastBestEffort(rsn);
@@ -2102,7 +2114,7 @@ namespace AgentElevation
                 toastThread.Start();
             }
 
-            EmitClick1Decision(_activeRequest.RequestId, "proceed");
+            EmitClick1Decision(proceedReq.RequestId, "proceed");
 
             // Signal the main PowerShell thread to run pre-flight re-check and spawn STA UAC/Pipe thread
             _proceedModalHwnd = modalHwnd;
@@ -3509,22 +3521,31 @@ function New-BrokerEngine {
     [CmdletBinding()]
     param(
         [scriptblock]$PreflightOverride,
-        [scriptblock]$UacLauncherOverride
+        [scriptblock]$UacLauncherOverride,
+        [string]$DefaultRunnerPath = (Get-Variable -Name RunnerPath -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
     )
 
     Initialize-InteractiveBrokerTypes
 
+    if ([string]::IsNullOrWhiteSpace($DefaultRunnerPath)) {
+        $DefaultRunnerPath = 'C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1'
+    }
+    $script:BrokerDefaultRunnerPath = $DefaultRunnerPath
+
+    # Requests carry their own runner path; phases without a request (e.g. the reminder
+    # session check) fall back to the -RunnerPath this helper was launched with.
     $pfScript = if ($null -ne $PreflightOverride) {
         {
             param([string]$rp)
-            $target = if ([string]::IsNullOrWhiteSpace($rp)) { 'C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1' } else { $rp }
+            $target = if ([string]::IsNullOrWhiteSpace($rp)) { $DefaultRunnerPath } else { $rp }
             $r = & $PreflightOverride $target
             return [object[]]@([bool]$r.ok, [string]$r.code, [int]$r.exitCode, [string]$r.detail)
         }.GetNewClosure()
     } else {
+        # Not a closure: it must resolve script-scope functions (Invoke-PreflightCheck).
         {
             param([string]$rp)
-            $target = if ([string]::IsNullOrWhiteSpace($rp)) { 'C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1' } else { $rp }
+            $target = if ([string]::IsNullOrWhiteSpace($rp)) { $script:BrokerDefaultRunnerPath } else { $rp }
             $r = Invoke-PreflightCheck -RunnerPath $target
             return [object[]]@([bool]$r.ok, [string]$r.code, [int]$r.exitCode, [string]$r.detail)
         }
