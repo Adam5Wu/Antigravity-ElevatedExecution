@@ -27,6 +27,7 @@ const AUDIT_ROTATE_MAX_LINES = 200;
 const AUDIT_ROTATE_MAX_BYTES = 5 * 1024 * 1024;
 const SSE_KEEPALIVE_MS = 15000;
 const MAX_STREAM_WAIT_MS = 15000;
+const OUTPUT_COALESCE_MS = 75;
 const PREFLIGHT_TIMEOUT_MS = 8000;
 const AGENTAPI_TIMEOUT_MS = 1500;
 const AGENTAPI_MAX_BUFFER = 16 * 1024 * 1024;
@@ -499,7 +500,6 @@ class OutputRingBuffer {
       stream: stream === 'stderr' ? 'stderr' : 'stdout',
       text: safeText,
       byteLen,
-      ts: new Date().toISOString(),
     });
     this.totalBytes += byteLen;
     while (this.totalBytes > this.maxBytes && this.chunks.length > 0) {
@@ -513,11 +513,33 @@ class OutputRingBuffer {
     return this.chunks.map((c) => c.text).join('');
   }
 
-  getSnapshot() {
+  getSnapshot({ afterChunkSeq = null } = {}) {
+    const hasCursor =
+      typeof afterChunkSeq === 'number' &&
+      Number.isFinite(afterChunkSeq) &&
+      afterChunkSeq >= 0;
+    let reset = !hasCursor;
+    let selected = this.chunks;
+    if (hasCursor) {
+      if (afterChunkSeq >= this.nextChunkSeq) {
+        reset = true;
+        selected = this.chunks;
+      } else if (this.chunks.length === 0) {
+        reset = this.nextChunkSeq > 1;
+        selected = [];
+      } else if (this.chunks[0].seq > afterChunkSeq + 1) {
+        reset = true;
+        selected = this.chunks;
+      } else {
+        selected = this.chunks.filter((c) => c.seq > afterChunkSeq);
+      }
+    }
     return {
       totalBytes: this.totalBytes,
+      maxBytes: this.maxBytes,
       truncated: this.truncated,
-      chunks: this.chunks.map(({ seq, stream, text, ts }) => ({ seq, stream, text, ts })),
+      reset,
+      chunks: selected.map(({ seq, stream, text }) => ({ seq, stream, text })),
     };
   }
 }
@@ -735,10 +757,14 @@ function runPreflightOnly(helperPath, runnerPath, cacheDir = '', timeoutMs = PRE
 
 function loadAuditCache(auditPath) {
   const items = [];
+  let lineCount = 0;
+  let byteSize = 0;
   try {
-    if (!fs.existsSync(auditPath)) return items;
-    const raw = fs.readFileSync(auditPath, 'utf8');
-    const lines = raw.split(/\r?\n/).filter(Boolean);
+    if (!fs.existsSync(auditPath)) return { items, lineCount, byteSize };
+    const rawBuf = fs.readFileSync(auditPath);
+    byteSize = rawBuf.length;
+    const lines = rawBuf.toString('utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
+    lineCount = lines.length;
     for (const line of lines.slice(-50)) {
       try {
         items.push(JSON.parse(line));
@@ -749,7 +775,7 @@ function loadAuditCache(auditPath) {
   } catch {
     // Ignore audit load failures
   }
-  return items;
+  return { items, lineCount, byteSize };
 }
 
 export async function startBroker(options = {}) {
@@ -794,9 +820,14 @@ export async function startBroker(options = {}) {
   const aclHardening = hardenDataDirAcls(DATA_DIR);
 
   let config = loadConfig(CONFIG_PATH);
-  const auditCache = loadAuditCache(AUDIT_PATH);
+  const initialAudit = loadAuditCache(AUDIT_PATH);
+  const auditCache = initialAudit.items;
+  let auditLineCount = initialAudit.lineCount;
+  let auditByteSize = initialAudit.byteSize;
+  let auditSeq = 1;
   let auditArchivesCache = [];
   let stateSeq = 1;
+  let outputBumpTimer = null;
   const streamWaiters = new Set();
 
   let activeJob = null;
@@ -814,8 +845,22 @@ export async function startBroker(options = {}) {
   let shuttingDown = false;
 
 function bumpSeq() {
+  if (outputBumpTimer) {
+    clearTimeout(outputBumpTimer);
+    outputBumpTimer = null;
+  }
   stateSeq++;
   flushStreamWaiters();
+}
+
+function scheduleOutputBump() {
+  if (outputBumpTimer || shuttingDown) return;
+  outputBumpTimer = setTimeout(() => {
+    outputBumpTimer = null;
+    stateSeq++;
+    flushStreamWaiters();
+  }, OUTPUT_COALESCE_MS);
+  outputBumpTimer.unref();
 }
 
 function flushStreamWaiters() {
@@ -1069,16 +1114,11 @@ function appendAuditRecord(job) {
 
   let rotated = false;
   try {
-    fs.appendFileSync(AUDIT_PATH, JSON.stringify(entry) + '\n', 'utf8');
-    const stat = fs.statSync(AUDIT_PATH);
-    let shouldRotate = stat.size >= auditRotateMaxBytes;
-    if (!shouldRotate) {
-      const content = fs.readFileSync(AUDIT_PATH, 'utf8');
-      const lineCount = content.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
-      if (lineCount >= auditRotateMaxLines) {
-        shouldRotate = true;
-      }
-    }
+    const auditLine = Buffer.from(JSON.stringify(entry) + '\n', 'utf8');
+    fs.appendFileSync(AUDIT_PATH, auditLine);
+    auditLineCount += 1;
+    auditByteSize += auditLine.length;
+    const shouldRotate = auditByteSize >= auditRotateMaxBytes || auditLineCount >= auditRotateMaxLines;
     if (shouldRotate) {
       const rotatedNames = listLegacyRotatedAuditFiles();
       const entries = [];
@@ -1092,10 +1132,12 @@ function appendAuditRecord(job) {
         entries.push({ name: rName, data: rBuf, mtime: rStat.mtime });
       }
       const auditBuf = fs.readFileSync(AUDIT_PATH);
-      entries.push({ name: 'audit.jsonl', data: auditBuf, mtime: stat.mtime });
+      entries.push({ name: 'audit.jsonl', data: auditBuf, mtime: new Date() });
 
       writeEntriesToArchiveZip(entries);
       writeAtomicUtf8(AUDIT_PATH, '');
+      auditLineCount = 0;
+      auditByteSize = 0;
       for (const rName of rotatedNames) {
         try {
           fs.rmSync(path.join(DATA_DIR, rName), { force: true });
@@ -1118,6 +1160,7 @@ function appendAuditRecord(job) {
       auditCache.shift();
     }
   }
+  auditSeq++;
 }
 
 function validateArchiveDirNonSymlink({ createIfMissing = false } = {}) {
@@ -1385,6 +1428,8 @@ function clearAuditHistory() {
     if (fs.existsSync(AUDIT_PATH) && fs.statSync(AUDIT_PATH).size > 0) {
       writeAtomicUtf8(AUDIT_PATH, '');
     }
+    auditLineCount = 0;
+    auditByteSize = 0;
     for (const rName of rotatedNames) {
       try {
         fs.rmSync(path.join(DATA_DIR, rName), { force: true });
@@ -1397,7 +1442,10 @@ function clearAuditHistory() {
       changed = true;
     }
     refreshAuditArchivesCache({ strict: false });
-    if (changed) bumpSeq();
+    if (changed) {
+      auditSeq++;
+      bumpSeq();
+    }
     return {
       ok: true,
       clearedCount: 0,
@@ -1414,6 +1462,8 @@ function clearAuditHistory() {
   if (fs.existsSync(AUDIT_PATH)) {
     writeAtomicUtf8(AUDIT_PATH, '');
   }
+  auditLineCount = 0;
+  auditByteSize = 0;
   for (const rName of rotatedNames) {
     try {
       fs.rmSync(path.join(DATA_DIR, rName), { force: true });
@@ -1424,6 +1474,7 @@ function clearAuditHistory() {
 
   auditCache.length = 0;
   refreshAuditArchivesCache({ strict: false });
+  auditSeq++;
   bumpSeq();
 
   return {
@@ -1613,14 +1664,14 @@ function handleHelperEvent(job, ev) {
       const text = String(ev.text ?? '');
       job.ring.append('stdout', text);
       sendSse(job, 'stdout', { text });
-      bumpSeq();
+      scheduleOutputBump();
       break;
     }
     case 'stderr': {
       const text = String(ev.text ?? '');
       job.ring.append('stderr', text);
       sendSse(job, 'stderr', { text });
-      bumpSeq();
+      scheduleOutputBump();
       break;
     }
     case 'runner_error': {
@@ -1896,7 +1947,7 @@ function handleClientDisconnect(job) {
   }
 }
 
-function serializeJobForUi(job, includeOutput = false) {
+function serializeJobForUi(job, { output = false, afterChunkSeq = null, includeScript = false } = {}) {
   if (!job) return null;
   const obj = {
     requestId: job.requestId,
@@ -1916,34 +1967,51 @@ function serializeJobForUi(job, includeOutput = false) {
     targetMeta: job.targetMeta,
     attribution: job.attribution,
     manifestSha256: job.manifestSha256,
-    script: job.script,
+    scriptBytes: Buffer.byteLength(job.script ?? '', 'utf8'),
   };
-  if (includeOutput) {
-    obj.output = job.ring.getSnapshot();
+  if (includeScript) {
+    obj.script = job.script;
+  }
+  if (output) {
+    obj.output = job.ring.getSnapshot({ afterChunkSeq });
   }
   return obj;
 }
 
-function buildStateSnapshot() {
-  return {
+// Full snapshot when cursor is null (first load, resync, action responses).
+// With a cursor ({ outputCursor, haveScriptFor, auditSeq }) only changed parts are included.
+function buildStateSnapshot(cursor = null) {
+  const hasCursor = cursor && typeof cursor === 'object';
+  let afterChunkSeq = null;
+  let includeScript = true;
+  if (hasCursor && activeJob) {
+    const oc = cursor.outputCursor;
+    if (
+      oc &&
+      typeof oc === 'object' &&
+      oc.requestId === activeJob.requestId &&
+      Number.isInteger(oc.chunkSeq)
+    ) {
+      afterChunkSeq = oc.chunkSeq;
+    }
+    includeScript = cursor.haveScriptFor !== activeJob.requestId;
+  }
+  const snap = {
     seq: stateSeq,
-    activeJob: serializeJobForUi(activeJob, true),
-    queue: queue.map((q) => serializeJobForUi(q, false)),
+    activeJob: serializeJobForUi(activeJob, { output: true, afterChunkSeq, includeScript }),
+    queue: queue.map((q) => serializeJobForUi(q)),
     config: { ...config },
     reminder: {
       active: reminderActive,
       lastShownAt: reminderLastShownAt,
     },
-    audit: auditCache.slice(-50).reverse(),
-    auditArchiveCount: auditArchivesCache.length,
-    auditArchives: auditArchivesCache.map((a) => ({ ...a })),
-    sidecarInfo: {
-      pid: process.pid,
-      ipcPort,
-      dataDir: DATA_DIR,
-      archiveDir: ARCHIVE_DIR,
-    },
+    auditSeq,
   };
+  if (!hasCursor || cursor.auditSeq !== auditSeq) {
+    snap.audit = auditCache.slice(-50).reverse();
+    snap.auditArchives = auditArchivesCache.map((a) => ({ ...a }));
+  }
+  return snap;
 }
 
 function sendJsonResponse(res, statusCode, obj) {
@@ -2518,51 +2586,53 @@ writeAtomicUtf8(
     }
   }
 
-app.page('/', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
-  const renderedHtml = html
-    .replace('href="/styles.css"', `href="/styles.css?v=${BOOT_ASSET_VERSION}"`)
-    .replace('src="/app.js"', `src="/app.js?v=${BOOT_ASSET_VERSION}"`);
-  return new Response(renderedHtml, {
+// UI assets are read once at boot and served from memory (the broker restarts on update).
+const staticAssets = [
+  {
+    route: '/styles.css',
+    file: path.join(__dirname, 'styles.css'),
+    contentType: 'text/css; charset=utf-8',
+  },
+  {
+    route: '/app.js',
+    file: path.join(__dirname, 'app.js'),
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
+    route: '/assets/logo.svg',
+    file: LOGO_PATH,
+    contentType: 'image/svg+xml; charset=utf-8',
+  },
+];
+for (const asset of staticAssets) {
+  const body = fs.readFileSync(asset.file, 'utf8');
+  app.api(
+    asset.route,
+    () =>
+      new Response(body, {
+        contentType: asset.contentType,
+        headers: { 'Cache-Control': 'no-store' },
+      }),
+    'GET'
+  );
+}
+
+const renderedIndexHtml = fs
+  .readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+  .replace('href="/styles.css"', `href="/styles.css?v=${BOOT_ASSET_VERSION}"`)
+  .replace('src="/app.js"', `src="/app.js?v=${BOOT_ASSET_VERSION}"`);
+app.page('/', () =>
+  new Response(renderedIndexHtml, {
     contentType: 'text/html; charset=utf-8',
     headers: { 'Cache-Control': 'no-store' },
-  });
-});
-
-app.api(
-  '/styles.css',
-  () =>
-    new Response(fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8'), {
-      contentType: 'text/css; charset=utf-8',
-      headers: { 'Cache-Control': 'no-store' },
-    }),
-  'GET'
+  })
 );
-
-app.api(
-  '/app.js',
-  () =>
-    new Response(fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8'), {
-      contentType: 'application/javascript; charset=utf-8',
-      headers: { 'Cache-Control': 'no-store' },
-    }),
-  'GET'
-);
-
-app.api(
-  '/assets/logo.svg',
-  () =>
-    new Response(fs.readFileSync(LOGO_PATH, 'utf8'), {
-      contentType: 'image/svg+xml; charset=utf-8',
-      headers: { 'Cache-Control': 'no-store' },
-    }),
-  'GET'
-);
-
 app.api(
   '/api/state',
   () => {
+    const before = JSON.stringify(auditArchivesCache);
     refreshAuditArchivesCache({ strict: false });
+    if (JSON.stringify(auditArchivesCache) !== before) auditSeq++;
     return buildStateSnapshot();
   },
   'POST'
@@ -2577,11 +2647,18 @@ app.api(
       ? Math.min(Math.max(0, rawWait), MAX_STREAM_WAIT_MS)
       : 12000;
 
-    if (stateSeq > sinceSeq || waitMs === 0) {
+    const cursor = {
+      outputCursor: data?.outputCursor,
+      haveScriptFor: typeof data?.haveScriptFor === 'string' ? data.haveScriptFor : null,
+      auditSeq: data?.auditSeq,
+    };
+
+    // !== (not >) so a restarted broker whose counter restarted below the client's cursor still answers.
+    if (stateSeq !== sinceSeq || waitMs === 0) {
       return {
         seq: stateSeq,
-        changed: stateSeq > sinceSeq,
-        state: buildStateSnapshot(),
+        changed: stateSeq !== sinceSeq,
+        state: buildStateSnapshot(cursor),
       };
     }
 
@@ -2599,8 +2676,8 @@ app.api(
 
     return {
       seq: stateSeq,
-      changed: Boolean(changed) || stateSeq > sinceSeq,
-      state: buildStateSnapshot(),
+      changed: Boolean(changed) || stateSeq !== sinceSeq,
+      state: buildStateSnapshot(cursor),
     };
   },
   'POST'

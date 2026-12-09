@@ -16,6 +16,15 @@
     scriptCollapsed: false,
     followOutput: true,
     lastActiveKey: '',
+    lastControlsKey: '',
+    scriptFor: '',
+    scriptText: '',
+    auditSeq: null,
+    renderedBytes: 0,
+    lastOutNode: null,
+    outPlaceholder: null,
+    scrollQueued: false,
+    countdownTimer: null,
     lastRenderedChunkSeq: 0,
     lastOutputRequestId: '',
     lastQueueKey: '',
@@ -135,11 +144,27 @@
     return 'failed';
   }
 
+  const utf8Encoder = new TextEncoder();
+  const els = {};
+  const cachedEl = (id) => els[id] || (els[id] = $(id));
+
+  // The 200 ms ticker only runs while a Click-1 countdown is actually visible and ticking.
+  function syncCountdownTimer() {
+    const job = state.snapshot?.activeJob;
+    const need = Boolean(job && job.state === 'AWAITING_CLICK1' && job.click1Shown && state.paneVisible);
+    if (need && state.countdownTimer === null) {
+      state.countdownTimer = setInterval(() => updateCountdown(), 200);
+    } else if (!need && state.countdownTimer !== null) {
+      clearInterval(state.countdownTimer);
+      state.countdownTimer = null;
+    }
+  }
+
   function updateCountdown() {
     const job = state.snapshot?.activeJob;
-    const wrap = $('countdown-wrap');
-    const textEl = $('countdown-text');
-    const barEl = $('countdown-bar');
+    const wrap = cachedEl('countdown-wrap');
+    const textEl = cachedEl('countdown-text');
+    const barEl = cachedEl('countdown-bar');
     if (!job || job.state !== 'AWAITING_CLICK1') {
       wrap.classList.add('hidden');
       return;
@@ -212,7 +237,7 @@
     $('input-reminder-interval').value = String(cfg.reminderIntervalSeconds ?? 300);
   }
 
-  function renderActiveJob(snap) {
+  function renderActiveJob(snap, { skipOutput = false } = {}) {
     const job = snap.activeJob;
     const qLen = snap.queue?.length || 0;
     const emptyEl = $('empty-state');
@@ -222,6 +247,10 @@
       cardEl.classList.add('hidden');
       emptyEl.classList.toggle('hidden', qLen > 0);
       state.lastActiveKey = '';
+      state.lastControlsKey = '';
+      state.scriptFor = '';
+      state.scriptText = '';
+      resetOutputDom();
       state.lastOutputRequestId = '';
       state.lastRenderedChunkSeq = 0;
       return;
@@ -230,23 +259,12 @@
     emptyEl.classList.add('hidden');
     cardEl.classList.remove('hidden');
 
-    const activeKey = [
-      job.requestId,
-      job.state,
-      job.click1Shown ? '1' : '0',
-      job.detached ? '1' : '0',
-      job.click1DeadlineAt || '',
-      state.actionBusy ? '1' : '0',
-    ].join('|');
-
-    if (activeKey !== state.lastActiveKey) {
-      state.lastActiveKey = activeKey;
+    // Static part: rebuilt only when the active request changes.
+    if (job.requestId !== state.lastActiveKey) {
+      state.lastActiveKey = job.requestId;
+      state.lastControlsKey = '';
 
       $('active-id').textContent = job.requestId;
-      const stBadge = $('active-state-badge');
-      stBadge.textContent = job.state;
-      stBadge.className = `state-badge ${stateBadgeClass(job.state)}`;
-      $('active-detached-badge').classList.toggle('hidden', !job.detached);
 
       $('active-reason').textContent = job.reason || '(no reason)';
 
@@ -292,7 +310,24 @@
 
       const scriptText = String(job.script ?? '');
       $('active-script').textContent = scriptText;
-      $('script-size-badge').textContent = `(${formatBytes(new TextEncoder().encode(scriptText).length)})`;
+      const scriptBytes = Number.isFinite(job.scriptBytes) ? job.scriptBytes : utf8Encoder.encode(scriptText).length;
+      $('script-size-badge').textContent = `(${formatBytes(scriptBytes)})`;
+    }
+
+    // Controls part: rebuilt only when state/click1/detached/busy change.
+    const controlsKey = [
+      job.state,
+      job.click1Shown ? '1' : '0',
+      job.detached ? '1' : '0',
+      state.actionBusy ? '1' : '0',
+    ].join('|');
+    if (controlsKey !== state.lastControlsKey) {
+      state.lastControlsKey = controlsKey;
+
+      const stBadge = $('active-state-badge');
+      stBadge.textContent = job.state;
+      stBadge.className = `state-badge ${stateBadgeClass(job.state)}`;
+      $('active-detached-badge').classList.toggle('hidden', !job.detached);
 
       const actionBox = $('action-buttons');
       actionBox.textContent = '';
@@ -349,18 +384,90 @@
     }
 
     updateCountdown();
-    renderLiveOutput(job);
+    if (!skipOutput) renderLiveOutput(job);
+  }
+
+  // ---------- Bounded Live Output ----------
+  const OUT_NODE_MAX_BYTES = 16 * 1024;
+  const OUT_NODE_MAX_CHARS = 8192;
+  const DEFAULT_OUTPUT_CAP_BYTES = 512 * 1024;
+
+  function resetOutputDom() {
+    const vp = cachedEl('output-viewport');
+    vp.textContent = '';
+    state.renderedBytes = 0;
+    state.lastOutNode = null;
+    state.outPlaceholder = null;
+    state.lastOutputRequestId = '';
+    state.lastRenderedChunkSeq = 0;
+  }
+
+  function appendOutPiece(vp, stream, text) {
+    const bytes = utf8Encoder.encode(text).length;
+    const last = state.lastOutNode;
+    if (last && last._stream === stream && last._bytes + bytes <= OUT_NODE_MAX_BYTES) {
+      last.firstChild.appendData(text);
+      last._bytes += bytes;
+    } else {
+      const span = document.createElement('span');
+      span.className = `out-chunk ${stream}`;
+      span.appendChild(document.createTextNode(text));
+      span._stream = stream;
+      span._bytes = bytes;
+      vp.appendChild(span);
+      state.lastOutNode = span;
+    }
+    state.renderedBytes += bytes;
+  }
+
+  function appendOutText(vp, stream, text) {
+    for (let i = 0; i < text.length; ) {
+      let end = Math.min(text.length, i + OUT_NODE_MAX_CHARS);
+      if (end < text.length) {
+        const cc = text.charCodeAt(end - 1);
+        if (cc >= 0xd800 && cc <= 0xdbff) end += 1;
+      }
+      appendOutPiece(vp, stream, text.slice(i, end));
+      i = end;
+    }
+  }
+
+  function trimOutputDom(vp, capBytes) {
+    while (state.renderedBytes > capBytes && vp.firstChild && vp.firstChild !== state.lastOutNode) {
+      const first = vp.firstChild;
+      state.renderedBytes -= first._bytes || 0;
+      vp.removeChild(first);
+    }
+  }
+
+  function scheduleOutputScroll() {
+    if (state.scrollQueued) return;
+    state.scrollQueued = true;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    raf(() => {
+      state.scrollQueued = false;
+      if (state.followOutput) {
+        const vp = cachedEl('output-viewport');
+        vp.scrollTop = vp.scrollHeight;
+      }
+    });
   }
 
   function renderLiveOutput(job) {
-    const vp = $('output-viewport');
+    const vp = cachedEl('output-viewport');
     const out = job.output || { chunks: [], totalBytes: 0, truncated: false };
-    $('output-size-badge').textContent = `(${formatBytes(out.totalBytes)}${out.truncated ? ', 512 KB cap' : ''})`;
+    const capBytes = Number(out.maxBytes) > 0 ? Number(out.maxBytes) : DEFAULT_OUTPUT_CAP_BYTES;
+    const sizeText = `(${formatBytes(out.totalBytes)}${out.truncated ? `, ${formatBytes(capBytes)} cap` : ''})`;
+    const sizeEl = cachedEl('output-size-badge');
+    if (sizeEl.textContent !== sizeText) sizeEl.textContent = sizeText;
 
     if (state.lastOutputRequestId !== job.requestId) {
+      resetOutputDom();
       state.lastOutputRequestId = job.requestId;
-      state.lastRenderedChunkSeq = 0;
-      vp.textContent = '';
+    } else if (out.reset) {
+      const keepId = state.lastOutputRequestId;
+      resetOutputDom();
+      state.lastOutputRequestId = keepId;
     }
 
     const chunks = Array.isArray(out.chunks) ? out.chunks : [];
@@ -370,37 +477,45 @@
         empty.className = 'out-empty';
         empty.textContent = job.state === 'RUNNING' ? 'Waiting for output...' : 'Output will appear once elevated execution starts.';
         vp.appendChild(empty);
+        state.outPlaceholder = empty;
       }
       return;
     }
 
-    // Clear placeholder if real chunks arrived
-    if (vp.firstChild && vp.firstChild.classList?.contains('out-empty')) {
+    if (state.outPlaceholder) {
       vp.textContent = '';
+      state.outPlaceholder = null;
     }
 
-    // If ring buffer evicted chunks we previously showed or reset, rebuild cleanly
+    // Evicted-gap safety net (server normally signals reset itself).
     if (chunks[0].seq > state.lastRenderedChunkSeq + 1 && state.lastRenderedChunkSeq > 0) {
-      vp.textContent = '';
-      state.lastRenderedChunkSeq = 0;
+      const keepId = state.lastOutputRequestId;
+      resetOutputDom();
+      state.lastOutputRequestId = keepId;
     }
 
     let appended = false;
+    let pendingStream = '';
+    let pendingText = '';
     for (const c of chunks) {
       if (c.seq <= state.lastRenderedChunkSeq) continue;
-      const span = document.createElement('span');
-      span.className = `out-chunk ${c.stream === 'stderr' ? 'stderr' : 'stdout'}`;
-      span.textContent = c.text;
-      vp.appendChild(span);
+      const stream = c.stream === 'stderr' ? 'stderr' : 'stdout';
+      if (pendingStream && pendingStream !== stream) {
+        appendOutText(vp, pendingStream, pendingText);
+        pendingText = '';
+      }
+      pendingStream = stream;
+      pendingText += String(c.text ?? '');
       state.lastRenderedChunkSeq = c.seq;
       appended = true;
     }
+    if (pendingText) appendOutText(vp, pendingStream, pendingText);
+    trimOutputDom(vp, capBytes);
 
     if (appended && state.followOutput) {
-      vp.scrollTop = vp.scrollHeight;
+      scheduleOutputScroll();
     }
   }
-
   function renderQueue(snap) {
     const queue = Array.isArray(snap.queue) ? snap.queue : [];
     const sec = $('queue-section');
@@ -988,10 +1103,8 @@
       ) {
         loadArchiveEntries(target);
       }
-    } else if (typeof snap.auditArchiveCount === 'number') {
-      const badge = $('archive-count-badge');
-      if (badge) badge.textContent = String(snap.auditArchiveCount);
     }
+
   }
 
   function renderAudit(snap) {
@@ -1023,6 +1136,21 @@
 
   function applySnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
+    const prev = state.snapshot;
+    // Delta snapshots omit unchanged heavy parts: re-attach them from the client cache.
+    const job = snap.activeJob;
+    if (job) {
+      if (typeof job.script === 'string') {
+        state.scriptFor = job.requestId;
+        state.scriptText = job.script;
+      } else if (state.scriptFor === job.requestId) {
+        job.script = state.scriptText;
+      }
+    }
+    const archivesIncluded = Array.isArray(snap.auditArchives);
+    if (!Array.isArray(snap.audit) && Array.isArray(prev?.audit)) snap.audit = prev.audit;
+    if (!archivesIncluded && Array.isArray(prev?.auditArchives)) snap.auditArchives = prev.auditArchives;
+    if (Object.prototype.hasOwnProperty.call(snap, 'auditSeq')) state.auditSeq = snap.auditSeq;
     state.snapshot = snap;
     if (typeof snap.seq === 'number') {
       state.seq = snap.seq;
@@ -1032,13 +1160,14 @@
     renderActiveJob(snap);
     renderQueue(snap);
     renderAudit(snap);
-    syncArchiveMetaFromSnapshot(snap);
+    if (archivesIncluded) syncArchiveMetaFromSnapshot(snap);
+    syncCountdownTimer();
   }
 
   async function runAction(action, requestId = '', extra = {}) {
     if (state.actionBusy) return;
     state.actionBusy = true;
-    if (state.snapshot) renderActiveJob(state.snapshot);
+    if (state.snapshot) renderActiveJob(state.snapshot, { skipOutput: true });
     try {
       const payload = { action, ...extra };
       if (requestId) payload.requestId = requestId;
@@ -1057,7 +1186,7 @@
       showToast(`Action "${action}" failed: ${err.message}`, true);
     } finally {
       state.actionBusy = false;
-      if (state.snapshot) renderActiveJob(state.snapshot);
+      if (state.snapshot) renderActiveJob(state.snapshot, { skipOutput: true });
     }
   }
 
@@ -1098,7 +1227,13 @@
       const ac = new AbortController();
       state.pollAbort = ac;
       try {
-        const res = await apiPostJson('/api/stream', { sinceSeq: state.seq, waitMs: 12000 }, ac.signal);
+        const res = await apiPostJson('/api/stream', {
+          sinceSeq: state.seq,
+          waitMs: 12000,
+          outputCursor: { requestId: state.lastOutputRequestId, chunkSeq: state.lastRenderedChunkSeq },
+          haveScriptFor: state.scriptFor,
+          auditSeq: state.auditSeq,
+        }, ac.signal);
         if (gen !== state.pollGen) break;
         if (res?.state) {
           applySnapshot(res.state);
@@ -1251,6 +1386,7 @@
     const visible = computePaneVisible();
     if (visible === state.paneVisible) return;
     state.paneVisible = visible;
+    syncCountdownTimer();
     if (!visible) {
       disarmClearAudit();
       cancelPoll();
@@ -1271,8 +1407,6 @@
   window.addEventListener('blur', () => {
     disarmClearAudit();
   });
-
-  setInterval(() => updateCountdown(), 200);
 
   if (state.paneVisible) {
     startPollLoop();

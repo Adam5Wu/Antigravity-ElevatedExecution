@@ -209,6 +209,12 @@ while ($null -ne ($line = $reader.ReadLine())) {
             Emit-Line @{ event = 'runner_error'; requestId = $reqId; code = 'SHA256_MISMATCH'; detail = 'tampered manifest' }
         } elseif ($r -match 'AWAIT_UAC_HANG') {
             # Hold in AWAITING_UAC until cancel/shutdown
+        } elseif ($r -match 'CHATTY') {
+            Emit-Line @{ event = 'runner_connected'; requestId = $reqId }
+            for ($i = 1; $i -le 300; $i++) { Emit-Line @{ event = 'stdout'; requestId = $reqId; text = ("line-" + $i + "\`n") } }
+            Emit-Line @{ event = 'stderr'; requestId = $reqId; text = "err-line\`n" }
+            $pad = 'P' * 16384
+            for ($i = 1; $i -le 40; $i++) { Emit-Line @{ event = 'stdout'; requestId = $reqId; text = $pad } }
         } else {
             Emit-Line @{ event = 'runner_connected'; requestId = $reqId }
             if ($r -match 'DELAY_EXIT') {
@@ -409,6 +415,13 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
       setAttribute(k, v) { this.attrs[k] = String(v); },
       remove: () => {},
       appendChild(ch) { this.children.push(ch); this.firstChild = this.children[0] || null; return ch; },
+      removeChild(ch) {
+        const i = this.children.indexOf(ch);
+        if (i < 0) throw new Error('removeChild: not a child');
+        this.children.splice(i, 1);
+        this.firstChild = this.children[0] || null;
+        return ch;
+      },
       append(...chs) { for (const ch of chs) this.appendChild(ch); }
     };
   };
@@ -420,6 +433,8 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
   let fakeNowMs = 1_700_000_000_000;
   class FakeDate extends Date { static now() { return fakeNowMs; } }
   const intervals = [];
+  const rafQueue = [];
+  const streamBodies = [];
   const pendingTimeouts = new Map();
   let nextTimerId = 1;
   const customSetTimeout = (fn, ms) => {
@@ -454,6 +469,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
       documentElement: docEl,
       getElementById: getEl,
       createElement: (tag) => makeEl('', tag),
+      createTextNode: (text) => ({ nodeType: 3, data: String(text), appendData(s) { this.data += String(s); } }),
       querySelectorAll: () => [],
       addEventListener(t, fn) { if (!docListeners.has(t)) docListeners.set(t, []); docListeners.get(t).push(fn); },
       dispatch(t, evt = {}) { for (const fn of docListeners.get(t) || []) fn(evt); }
@@ -465,6 +481,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
         fetch: async (url, init) => {
           if (url === '/api/state') return { ok: true, status: 200, json: async () => initialSnap };
           if (url === '/api/stream') {
+            streamBodies.push(JSON.parse(init.body));
             return await new Promise((resolve) => {
               nextStreamResolver = (snap) => resolve({ ok: true, status: 200, json: async () => ({ seq: snap.seq, changed: true, state: snap }) });
             });
@@ -478,8 +495,9 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
         }
       }
     },
-    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
-    clearInterval: () => {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms, cleared: false }); return intervals.length; },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
+    requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
     setTimeout: customSetTimeout,
     clearTimeout: customClearTimeout
   };
@@ -502,7 +520,9 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
   };
 
   return {
-    sandbox, makeEl, getEl, docEl, intervals, pendingTimeouts, actionCalls,
+    sandbox, makeEl, getEl, docEl, intervals, pendingTimeouts, actionCalls, rafQueue, streamBodies,
+    activeIntervals: () => intervals.filter((iv) => !iv.cleared),
+    flushRaf: () => { const q = rafQueue.splice(0); for (const fn of q) fn(); },
     start, pushSnap, waitStreamReady,
     getFakeNow: () => fakeNowMs,
     setFakeNow: (v) => { fakeNowMs = v; },
@@ -1255,9 +1275,7 @@ await runCase('A5-REPO-03', 'Live app.js UTC deadline countdown math, paused pre
   });
   try {
     await sb.start();
-    assert.ok(sb.intervals.length >= 1, 'app.js did not register countdown interval');
-    const iv = sb.intervals[0];
-    assert.ok(iv.ms <= 250, `Expected countdown interval <= 250 ms, got ${iv.ms}`);
+    assert.equal(sb.activeIntervals().length, 0, 'countdown interval must not run while idle');
     const cdText = sb.getEl('countdown-text');
     const cdBar = sb.getEl('countdown-bar');
 
@@ -1275,6 +1293,9 @@ await runCase('A5-REPO-03', 'Live app.js UTC deadline countdown math, paused pre
       activeJob: { requestId: 'r-ui-1', state: 'AWAITING_CLICK1', click1Shown: true, click1TimeoutSeconds: 120, click1DeadlineAt: t0 + 120000, reason: 'test', mode: 'ScriptText', encoding: 'auto', workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32), script: '1' },
       queue: [], config: { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 }, audit: []
     });
+    assert.equal(sb.activeIntervals().length, 1, 'countdown interval must run once Click-1 is shown');
+    const iv = sb.activeIntervals()[0];
+    assert.ok(iv.ms <= 250, `Expected countdown interval <= 250 ms, got ${iv.ms}`);
     sb.setFakeNow(t0 + 1500); iv.fn();
     assert.equal(cdText.textContent, 'Auto-cancels in 01:59');
     assert.equal(cdBar.style.width, '98.8%');
@@ -1384,7 +1405,7 @@ await runCase('A5-REPO-05', 'Real startBroker DI open-audit-archives creates ARC
     assert.deepEqual(spawnCalls[0].args, [broker.archiveDir]);
     assert.deepEqual(spawnCalls[0].opts, { detached: true, stdio: 'ignore', windowsHide: false });
     assert.equal(unrefCalled, 1);
-    assert.equal((await postUi('/api/state', {})).json.sidecarInfo?.archiveDir, broker.archiveDir);
+    assert.equal('sidecarInfo' in (await postUi('/api/state', {})).json, false, 'snapshot must not leak sidecar paths');
     return 'Verified startBroker DI, 401 auth gate, ARCHIVE_DIR creation, and mocked explorer.exe launch';
   });
 });
@@ -1769,7 +1790,7 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
       assert.equal(st2.audit.length, 2);
 
       const [sr] = await Promise.all([
-        watchStreamUntil(b1.webPort, 't1', st2.seq, sr => sr.state.activeJob === null && sr.state.auditArchiveCount === 1),
+        watchStreamUntil(b1.webPort, 't1', st2.seq, sr => sr.state.activeJob === null && sr.state.auditArchives?.length === 1),
         submit(b1, 'line-rot-3 触发')
       ]);
       assert.deepEqual(sr.state.audit, []);
@@ -1793,7 +1814,7 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
         const stR = (await postUiJson(bRestart.webPort, 't1', '/api/state', {})).json;
         assert.equal(stR.audit.length, 1);
         assert.equal(stR.audit[0].reason, 'post-rot-4');
-        assert.equal(stR.auditArchiveCount, 1);
+        assert.equal(stR.auditArchives.length, 1);
       } finally { await bRestart.close(); }
     } finally {
       fs.rmSync(persistRoot, { recursive: true, force: true });
@@ -1806,7 +1827,7 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
       await submitIpc('opt-line-2');
       const stOpt = (await postUi('/api/state', {})).json;
       assert.deepEqual(stOpt.audit, []);
-      assert.equal(stOpt.auditArchiveCount, 1);
+      assert.equal(stOpt.auditArchives.length, 1);
       const readOpt = await postUi('/api/action', { action: 'read-audit-archive', name: stOpt.auditArchives[0].name });
       assert.deepEqual(readOpt.json.entries.map(e => e.reason), ['opt-line-2', 'opt-line-1']);
     });
@@ -1861,7 +1882,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
           await submit(envCtx.b, 'bytes-env-2', '# ' + 'X'.repeat(1600));
           const st = (await postUiJson(envCtx.b.webPort, 'tb', '/api/state', {})).json;
           assert.deepEqual(st.audit, []);
-          assert.equal(st.auditArchiveCount, 1);
+          assert.equal(st.auditArchives.length, 1);
           assert.equal(fs.existsSync(path.join(envCtx.dataDir, legacyName)), false);
           const readEnv = await postUiJson(envCtx.b.webPort, 'tb', '/api/action', { action: 'read-audit-archive', name: st.auditArchives[0].name });
           assert.deepEqual(readEnv.json.entries.map(e => e.reason), ['bytes-env-2', 'bytes-env-1', 'legacy-pre-m6g']);
@@ -1871,7 +1892,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
           await submit(optCtx.b, 'bytes-opt-2', '# ' + 'Y'.repeat(1600));
           const st = (await postUiJson(optCtx.b.webPort, 'tb', '/api/state', {})).json;
           assert.deepEqual(st.audit, []);
-          assert.equal(st.auditArchiveCount, 1);
+          assert.equal(st.auditArchives.length, 1);
           const readOpt = await postUiJson(optCtx.b.webPort, 'tb', '/api/action', { action: 'read-audit-archive', name: st.auditArchives[0].name });
           assert.deepEqual(readOpt.json.entries.map(e => e.reason), ['bytes-opt-2', 'bytes-opt-1']);
         })(),
@@ -1884,7 +1905,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
           await submit(ctx.b, `${label}-2`, '# ' + 'Z'.repeat(1600));
           const st = (await postUiJson(ctx.b.webPort, 'tb', '/api/state', {})).json;
           assert.equal(st.audit.length, 2, `Invalid thresholds (${label}) must not rotate`);
-          assert.equal(st.auditArchiveCount, 0);
+          assert.equal(st.auditArchives.length, 0);
         })
       ]);
       return 'Verified byte-threshold auto-rotation (env & options), invalid fallback, and legacy audit absorption';
@@ -1895,6 +1916,248 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
   } finally {
     if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
     if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
+  }
+});
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+await runCase('A5-INC-01', 'Incremental /api/stream: cursor deltas, reset on eviction/new request, script+audit omission, coalesced wakeups, payload size', async () => {
+  const bigScript = '# ' + 'S'.repeat(1024 * 1024 - 64) + '\nWrite-Output 1';
+  const burst = { mode: 'ScriptText', reason: 'CHATTY burst', script: bigScript, args: [], workDir: 'C:\\Windows', encoding: 'auto' };
+  return await withBroker({ stub: {} }, async ({ postUi, openSse }) => {
+    const waitFor = async (pred, ms = 30000) => {
+      const dl = Date.now() + ms;
+      for (;;) {
+        const st = (await postUi('/api/state', {})).json;
+        if (pred(st)) return st;
+        if (Date.now() > dl) throw new Error('waitFor timed out');
+        await sleepMs(100);
+      }
+    };
+    const sse1 = await openSse(burst);
+    const st0 = await waitFor((s) => s.activeJob?.state === 'AWAITING_CLICK1' && s.activeJob.click1Shown);
+    const rid = st0.activeJob.requestId;
+    assert.equal(st0.activeJob.script, bigScript, 'full snapshot carries the script');
+    assert.equal(st0.activeJob.scriptBytes, Buffer.byteLength(bigScript, 'utf8'));
+    for (const gone of ['sidecarInfo', 'auditArchiveCount']) assert.equal(gone in st0, false, `${gone} must be dropped`);
+    assert.ok(Array.isArray(st0.audit) && Array.isArray(st0.auditArchives), 'full snapshot carries audit + archives');
+    assert.equal(st0.activeJob.output.reset, true, 'full snapshot output is a reset');
+
+    // Queue a second job: queue items never carry the script text.
+    const sse2 = await openSse({ ...burst, reason: 'queued job', script: 'Write-Output 2' });
+    const stQ = await waitFor((s) => s.queue.length === 1);
+    assert.equal('script' in stQ.queue[0], false);
+    assert.equal(stQ.queue[0].scriptBytes, Buffer.byteLength('Write-Output 2', 'utf8'));
+
+    // Chatty output: 300 tiny lines + 1 stderr + 40 x 16 KiB (evicts the ring head).
+    assert.equal((await postUi('/api/action', { action: 'approve', requestId: rid })).status, 200);
+    const st1 = await waitFor((s) => s.activeJob?.output?.chunks?.at(-1)?.seq === 341);
+    const seqDelta = st1.seq - st0.seq;
+    assert.ok(seqDelta < 60, `341 output events must coalesce into few wakeups, seq advanced by ${seqDelta}`);
+    const out1 = st1.activeJob.output;
+    assert.equal(out1.maxBytes, 512 * 1024);
+    assert.equal(out1.truncated, true);
+    assert.ok(out1.totalBytes <= out1.maxBytes);
+    assert.ok(out1.chunks[0].seq > 2, 'ring head must have been evicted');
+    assert.equal('ts' in out1.chunks[0], false, 'per-chunk ts is dropped');
+
+    const stream = (body) => postUi('/api/stream', { sinceSeq: 0, waitMs: 0, ...body }).then((r) => { assert.equal(r.status, 200); return r.json.state; });
+    const cur = (chunkSeq, requestId = rid) => ({ outputCursor: { requestId, chunkSeq }, haveScriptFor: rid, auditSeq: st1.auditSeq });
+
+    const dA = await stream(cur(339));
+    assert.deepEqual(dA.activeJob.output.chunks.map((c) => c.seq), [340, 341]);
+    assert.equal(dA.activeJob.output.reset, false);
+    assert.equal('script' in dA.activeJob, false, 'script omitted when haveScriptFor matches');
+    assert.equal(dA.activeJob.scriptBytes, st0.activeJob.scriptBytes);
+    assert.equal('audit' in dA, false, 'audit omitted when auditSeq unchanged');
+    assert.equal('auditArchives' in dA, false);
+    assert.equal('script' in (dA.queue[0] || {}), false);
+
+    const dB = await stream(cur(341));
+    assert.deepEqual(dB.activeJob.output.chunks, []);
+    assert.equal(dB.activeJob.output.reset, false);
+
+    const dC = await stream(cur(1));
+    assert.equal(dC.activeJob.output.reset, true, 'cursor that fell out of the ring resets');
+    assert.equal(dC.activeJob.output.chunks.length, out1.chunks.length);
+
+    const dD = await stream(cur(341, 'some-other-request'));
+    assert.equal(dD.activeJob.output.reset, true, 'different requestId resets');
+    assert.equal(dD.activeJob.output.chunks.length, out1.chunks.length);
+
+    const dE = await stream({ outputCursor: { requestId: rid, chunkSeq: 341 }, auditSeq: st1.auditSeq });
+    assert.equal(dE.activeJob.script, bigScript, 'script re-sent when the client does not have it');
+
+    const dAhead = await stream(cur(99999));
+    assert.equal(dAhead.activeJob.output.reset, true, 'cursor ahead of the ring resets');
+
+    const fullBytes = JSON.stringify(st1).length;
+    const deltaBytes = JSON.stringify({ seq: dA.seq, changed: true, state: dA }).length;
+    assert.ok(deltaBytes < 2 * 16500 + 4096, `delta payload ${deltaBytes} B must hold just the two new 16 KiB chunks`);
+    assert.ok(fullBytes > 1024 * 1024, 'full snapshot includes the 1 MiB script');
+
+    // Audit omitted unless auditSeq changed: finishing the job appends an audit entry.
+    assert.equal((await postUi('/api/action', { action: 'kill', requestId: rid })).status, 200);
+    const stEnd = await waitFor((s) => s.audit.length === 1);
+    assert.ok(stEnd.auditSeq > st1.auditSeq, 'auditSeq advances on append');
+    const dF = await stream({ outputCursor: { requestId: 'x', chunkSeq: 0 }, haveScriptFor: null, auditSeq: st1.auditSeq });
+    assert.equal(dF.audit.length, 1, 'stale auditSeq receives the audit list');
+    assert.ok(Array.isArray(dF.auditArchives));
+    const dG = await stream({ outputCursor: { requestId: 'x', chunkSeq: 0 }, haveScriptFor: null, auditSeq: stEnd.auditSeq });
+    assert.equal('audit' in dG, false);
+    const dH = await stream({ outputCursor: { requestId: 'x', chunkSeq: 0 }, haveScriptFor: null, auditSeq: 987654 });
+    assert.equal(dH.audit.length, 1, 'auditSeq mismatch (e.g. broker restart) re-sends the audit list');
+
+    sse1.abort(); sse2.abort();
+    return `Verified deltas/resets/omissions; seq advanced ${seqDelta} for 341 events; full snapshot ${fullBytes} B vs delta ${deltaBytes} B`;
+  });
+});
+
+await runCase('A5-INC-02', 'In-memory audit counters: seeded at load, correct across rotate/clear/restart without re-reading the file', async () => {
+  const mkEntry = (n) => JSON.stringify({ requestId: `seed-${n}`, createdAt: '2026-11-24T00:00:00.000Z', finishedAt: '2026-11-24T00:00:0' + n + '.000Z', mode: 'ScriptText', reason: `seed ${n}`, workDir: 'C:\\Windows', args: [], encoding: 'auto', manifestSha256: '00'.repeat(32), outcome: 'COMPLETED', exitCode: 0, message: 'done', scriptPreview: '', outputTail: '' });
+  return await withBroker({
+    stub: { autoApprove: true },
+    brokerOpts: { auditRotateMaxLines: 3 },
+    beforeStart: ({ dataDir }) => fs.writeFileSync(path.join(dataDir, 'audit.jsonl'), mkEntry(1) + '\n' + mkEntry(2) + '\n', 'utf8')
+  }, async ({ postUi, submitIpc, dataDir }) => {
+    const s0 = (await postUi('/api/state', {})).json;
+    assert.equal(s0.audit.length, 2, 'seeded audit entries loaded');
+    // Seeded counter (2 lines) + 1 new line reaches the threshold of 3 -> rotate.
+    await submitIpc('inc02-a');
+    const s1 = (await postUi('/api/state', {})).json;
+    assert.deepEqual(s1.audit, []);
+    assert.equal(s1.auditArchives.length, 1);
+    assert.ok(s1.auditSeq > s0.auditSeq);
+    assert.equal(fs.statSync(path.join(dataDir, 'audit.jsonl')).size, 0);
+    const rd = await postUi('/api/action', { action: 'read-audit-archive', name: s1.auditArchives[0].name });
+    assert.equal(rd.json.entries.length, 3);
+    // Counter reset by rotation: two more lines do not rotate, the third does.
+    await submitIpc('inc02-b');
+    await submitIpc('inc02-c');
+    const s2 = (await postUi('/api/state', {})).json;
+    assert.equal(s2.audit.length, 2);
+    assert.equal(s2.auditArchives.length, 1);
+    await submitIpc('inc02-d');
+    const s3 = (await postUi('/api/state', {})).json;
+    assert.equal(s3.audit.length, 0);
+    assert.equal(s3.auditArchives.length, 2);
+    // Counter reset by archive-audit (clear): after clearing, two lines must not rotate.
+    await submitIpc('inc02-e');
+    const clr = await postUi('/api/action', { action: 'archive-audit' });
+    assert.equal(clr.json.clearedCount, 1);
+    assert.ok(clr.json.state.auditSeq > s3.auditSeq);
+    await submitIpc('inc02-f');
+    await submitIpc('inc02-g');
+    const s4 = (await postUi('/api/state', {})).json;
+    assert.equal(s4.audit.length, 2, 'clear must reset the line counter');
+    assert.equal(s4.auditArchives.length, 3);
+    // Idle /api/state polling must not change auditSeq.
+    const s5 = (await postUi('/api/state', {})).json;
+    assert.equal(s5.auditSeq, s4.auditSeq);
+    return 'Verified seeded, rotate-reset, clear-reset line counters and auditSeq monotonicity';
+  });
+});
+
+await runCase('A5-INC-03', 'Bounded Live Output DOM: node merging, Unicode byte-cap trimming, reset, rAF-batched scroll, cursor payloads, delta caching', async () => {
+  const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
+  const sb = createAppSandbox({ initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: [] } });
+  const job = (extra = {}, outOverride = {}) => ({
+    requestId: 'r-out', state: 'RUNNING', click1Shown: true, reason: 'out test', mode: 'ScriptText', encoding: 'auto',
+    workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32), scriptBytes: 5,
+    output: { totalBytes: 0, maxBytes: 100, truncated: false, reset: false, chunks: [], ...outOverride }, ...extra
+  });
+  try {
+    await sb.start();
+    const vp = sb.getEl('output-viewport');
+    // First (full) snapshot: consecutive same-stream chunks merge into one node.
+    await sb.pushSnap({ seq: 2, activeJob: job({ script: 'a=1;\n' }, { reset: true, totalBytes: 3, chunks: [{ seq: 1, stream: 'stdout', text: 'a' }, { seq: 2, stream: 'stdout', text: 'b' }, { seq: 3, stream: 'stderr', text: 'e' }] }), queue: [], config: cfg, audit: [], auditSeq: 4 });
+    assert.equal(vp.children.length, 2);
+    assert.equal(vp.children[0].firstChild.data, 'ab');
+    assert.equal(vp.children[0].className, 'out-chunk stdout');
+    assert.equal(vp.children[1].className, 'out-chunk stderr');
+    assert.equal(sb.getEl('active-script').textContent, 'a=1;\n');
+    assert.equal(sb.getEl('script-size-badge').textContent, '(5 B)');
+
+    // The next long-poll carries the cursors (script/audit/output).
+    await sb.waitStreamReady();
+    assert.deepEqual(sb.streamBodies.at(-1).outputCursor, { requestId: 'r-out', chunkSeq: 3 });
+    assert.equal(sb.streamBodies.at(-1).haveScriptFor, 'r-out');
+    assert.equal(sb.streamBodies.at(-1).auditSeq, 4);
+    assert.equal(sb.streamBodies.at(-1).sinceSeq, 2);
+
+    // Delta snapshot (no script, no audit): cached script/audit survive, controls are not rebuilt, text appends in place.
+    const killBtn = sb.getEl('action-buttons').children[0];
+    assert.ok(killBtn, 'Kill button rendered');
+    await sb.pushSnap({ seq: 3, activeJob: job({}, { totalBytes: 4, chunks: [{ seq: 4, stream: 'stderr', text: '!' }] }), queue: [], config: cfg, auditSeq: 4 });
+    assert.equal(sb.getEl('action-buttons').children[0], killBtn, 'controls must not be rebuilt for output-only deltas');
+    assert.equal(sb.getEl('active-script').textContent, 'a=1;\n', 'script cached across delta');
+    assert.equal(vp.children.length, 2);
+    assert.equal(vp.children[1].firstChild.data, 'e!');
+
+    // rAF batching: several appends -> exactly one pending scroll callback.
+    sb.flushRaf();
+    vp.scrollHeight = 777; vp.scrollTop = 0;
+    await sb.pushSnap({ seq: 4, activeJob: job({}, { totalBytes: 5, chunks: [{ seq: 5, stream: 'stdout', text: 'x' }] }), queue: [], config: cfg, auditSeq: 4 });
+    await sb.pushSnap({ seq: 5, activeJob: job({}, { totalBytes: 6, chunks: [{ seq: 6, stream: 'stdout', text: 'y' }] }), queue: [], config: cfg, auditSeq: 4 });
+    assert.equal(sb.rafQueue.length, 1, 'auto-scroll must be coalesced into one rAF');
+    assert.equal(vp.scrollTop, 0);
+    sb.flushRaf();
+    assert.equal(vp.scrollTop, 777);
+
+    // Cap trimming from the front by bytes (server maxBytes = 100): whole nodes, never the newest.
+    await sb.pushSnap({ seq: 6, activeJob: job({}, { totalBytes: 100, chunks: [
+      { seq: 7, stream: 'stderr', text: 'p'.repeat(40) }, { seq: 8, stream: 'stdout', text: '状'.repeat(10) }, { seq: 9, stream: 'stderr', text: 'q'.repeat(40) }] }), queue: [], config: cfg, auditSeq: 4 });
+    const texts = vp.children.map((c) => c.firstChild.data);
+    const bytes = texts.reduce((n, t) => n + Buffer.byteLength(t, 'utf8'), 0);
+    assert.ok(bytes <= 100, `rendered ${bytes} B must be within the 100 B cap`);
+    assert.equal(texts.at(-1), 'q'.repeat(40), 'newest node kept');
+    assert.ok(!texts.includes('ab'), 'oldest nodes trimmed first');
+
+    // Reset (ring eviction / resync) rebuilds cleanly.
+    await sb.pushSnap({ seq: 7, activeJob: job({}, { reset: true, totalBytes: 2, chunks: [{ seq: 50, stream: 'stdout', text: 'Z' }] }), queue: [], config: cfg, auditSeq: 4 });
+    assert.equal(vp.children.length, 1);
+    assert.equal(vp.children[0].firstChild.data, 'Z');
+    await sb.waitStreamReady();
+    assert.deepEqual(sb.streamBodies.at(-1).outputCursor, { requestId: 'r-out', chunkSeq: 50 });
+
+    // A single very large chunk is split into bounded nodes so later trimming stays fine-grained.
+    await sb.pushSnap({ seq: 8, activeJob: job({}, { reset: true, maxBytes: 1000000, totalBytes: 50000, chunks: [{ seq: 60, stream: 'stdout', text: 'L'.repeat(50000) }] }), queue: [], config: cfg, auditSeq: 4 });
+    assert.ok(vp.children.length >= 3, `large chunk split into ${vp.children.length} nodes`);
+    return 'Verified merge, byte-cap trimming, reset, rAF batching, cursor payload, delta caching';
+  } finally {
+    sb.closeLoop();
+  }
+});
+
+await runCase('A5-INC-04', 'Countdown interval lifecycle: runs only while AWAITING_CLICK1 + click1Shown + pane visible', async () => {
+  const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
+  const initial = { seq: 1, activeJob: null, queue: [], config: cfg, audit: [] };
+  const sb = createAppSandbox({ initialSnap: initial });
+  const job = (state, click1Shown) => ({ requestId: 'r-cd', state, click1Shown, click1TimeoutSeconds: 60, click1DeadlineAt: click1Shown ? 1_700_000_060_000 : null, reason: 'cd', mode: 'ScriptText', encoding: 'auto', workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32), script: '1' });
+  try {
+    await sb.start();
+    assert.equal(sb.activeIntervals().length, 0, 'idle: no interval');
+    await sb.pushSnap({ seq: 2, activeJob: job('AWAITING_CLICK1', false), queue: [], config: cfg, audit: [] });
+    assert.equal(sb.activeIntervals().length, 0, 'click1 not shown yet: no interval');
+    await sb.pushSnap({ seq: 3, activeJob: job('AWAITING_CLICK1', true), queue: [], config: cfg, audit: [] });
+    assert.equal(sb.activeIntervals().length, 1, 'click1 shown: interval runs');
+    await sb.pushSnap({ seq: 4, activeJob: job('AWAITING_CLICK1', true), queue: [], config: cfg, audit: [] });
+    assert.equal(sb.activeIntervals().length, 1, 'no duplicate intervals');
+    assert.equal(sb.intervals.length, 1);
+    sb.docEl.clientWidth = 0; sb.docEl.clientHeight = 0; sb.triggerResize();
+    assert.equal(sb.activeIntervals().length, 0, 'hidden pane: interval stopped');
+    initial.seq = 5; initial.activeJob = job('AWAITING_CLICK1', true);
+    sb.docEl.clientWidth = 400; sb.docEl.clientHeight = 600; sb.triggerResize();
+    await sleepMs(80);
+    assert.equal(sb.activeIntervals().length, 1, 'visible again: interval restarted from the resync snapshot');
+    await sb.pushSnap({ seq: 6, activeJob: job('AWAITING_UAC', true), queue: [], config: cfg, audit: [] });
+    assert.equal(sb.activeIntervals().length, 0, 'left AWAITING_CLICK1: interval stopped');
+    assert.equal(sb.getEl('countdown-wrap').classList.contains('hidden'), true);
+    await sb.pushSnap({ seq: 7, activeJob: null, queue: [], config: cfg, audit: [] });
+    assert.equal(sb.activeIntervals().length, 0);
+    return 'Verified interval start/stop/no-duplicate across states and pane visibility';
+  } finally {
+    sb.closeLoop();
   }
 });
 

@@ -437,6 +437,24 @@ const server = http.createServer((req, res) => {
       fs.writeFileSync(capturedFile, JSON.stringify(captured, null, 2), 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
       res.flushHeaders();
+      if (String(body.reason || '').includes('SSE_RICH')) {
+        const esc = (o) => JSON.stringify(o).replace(/[\u0080-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+        res.write(`: keepalive\n\n`);
+        res.write(`event: pending\ndata: ${JSON.stringify({ requestId: 'req-rich' })}\n\n`);
+        res.write(`event: state\ndata: ${JSON.stringify({ state: 'RUNNING' })}\n\n`);
+        res.write(`event: stdout\ndata: not-json{\n\n`);
+        res.write(`event: stdout\ndata: ${esc({ text: 'esc-\u72b6\u6001-\ud83d\ude00\n' })}\n\n`);
+        res.write(`event: stdout\ndata: ${JSON.stringify({ text: 'raw-状态-😀\n' })}\n\n`);
+        res.write(`event: stderr\ndata: ${JSON.stringify({ text: 'err-状态\n' })}\n\n`);
+        setTimeout(() => {
+          res.write('event: stdout\nda');
+          setTimeout(() => {
+            res.write(`ta: ${JSON.stringify({ text: 'split-ok\n' })}\n\n`);
+            res.end(`event: outcome\ndata: ${JSON.stringify({ outcome: 'FAILED', exitCode: 5, message: 'boom-状态' })}\n`);
+          }, 80);
+        }, 80);
+        return;
+      }
       res.write(`event: pending\ndata: ${JSON.stringify({ requestId: 'req-' + captured.length, state: 'AWAITING_CLICK1' })}\n\n`);
       res.write(`event: stdout\ndata: ${JSON.stringify({ text: 'MOCK_OK:' + body.mode + '\n' })}\n\n`);
       res.write(`event: outcome\ndata: ${JSON.stringify({ outcome: 'COMPLETED', exitCode: 0, message: 'done' })}\n\n`);
@@ -526,7 +544,18 @@ server.listen(0, '127.0.0.1', () => {
             if ($reqs[5].script -notmatch '状态/系统/目录/未知/小') {
                 throw "Req 5 zh-CN BOM-less ScriptFile corrupted: $($reqs[5].script)"
             }
-            'Verified all 6 live opaque-box Invoke-Elevated.ps1 -> loopback SSE contracts (incl. spaced GUI/MSI wrappers)'
+            # SSE parsing contract: comments/unknown events/bad JSON ignored, \uXXXX + raw UTF-8, split writes, EOF-flushed outcome.
+            $rich = Invoke-Child -PsFile $cliPath -PsArgs @('-ScriptFile', $zhScriptFile, '-Reason', 'SSE_RICH test') -Env $envMap -TimeoutMs 20000
+            $emoji = [System.Char]::ConvertFromUtf32(0x1F600)
+            if ($rich.ExitCode -ne 5) { throw "SSE_RICH expected exit 5, got $($rich.ExitCode) out=$($rich.Stdout) err=$($rich.Stderr)" }
+            foreach ($want in @('ELEVATION_PENDING: req-rich', "esc-状态-$emoji", "raw-状态-$emoji", 'split-ok', '[elevated-exec] OUTCOME=FAILED EXIT=5')) {
+                if (-not $rich.Stdout.Contains($want)) { throw "SSE_RICH stdout missing [$want]: $($rich.Stdout)" }
+            }
+            foreach ($bad in @('not-json', 'RUNNING', 'err-状态')) {
+                if ($rich.Stdout.Contains($bad)) { throw "SSE_RICH stdout must not contain [$bad]: $($rich.Stdout)" }
+            }
+            if (-not $rich.Stderr.Contains('err-状态') -or -not $rich.Stderr.Contains('boom-状态')) { throw "SSE_RICH stderr mismatch: $($rich.Stderr)" }
+            'Verified all 6 live opaque-box Invoke-Elevated.ps1 -> loopback SSE contracts (incl. spaced GUI/MSI wrappers) and rich SSE parsing'
         }
         finally {
             try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}

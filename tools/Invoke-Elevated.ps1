@@ -716,55 +716,10 @@ $finalOutcome = $null
 $finalExitCode = $null
 $finalMessage = ''
 
-$dispatchSseEvent = {
-    param([string]$EventName, [string]$DataPayload)
-    if ([string]::IsNullOrWhiteSpace($DataPayload)) { return }
-    $evt = $null
-    try {
-        $evt = $DataPayload | ConvertFrom-Json
-    }
-    catch {
-        return
-    }
-    if (-not $evt) { return }
-
-    switch ($EventName) {
-        'pending' {
-            $reqId = if ($evt.PSObject.Properties['requestId']) { [string]$evt.requestId } else { '' }
-            [Console]::Out.WriteLine("ELEVATION_PENDING: $reqId")
-            [Console]::Out.Flush()
-        }
-        'stdout' {
-            if ($evt.PSObject.Properties['text'] -and $null -ne $evt.text) {
-                $txt = [string]$evt.text
-                if ($txt.Length -gt 0) {
-                    [Console]::Out.Write($txt)
-                    [Console]::Out.Flush()
-                }
-            }
-        }
-        'stderr' {
-            if ($evt.PSObject.Properties['text'] -and $null -ne $evt.text) {
-                $txt = [string]$evt.text
-                if ($txt.Length -gt 0) {
-                    [Console]::Error.Write($txt)
-                    [Console]::Error.Flush()
-                }
-            }
-        }
-        'outcome' {
-            if ($evt.PSObject.Properties['outcome'] -and $null -ne $evt.outcome) {
-                $script:finalOutcome = [string]$evt.outcome
-            }
-            if ($evt.PSObject.Properties['exitCode'] -and $null -ne $evt.exitCode) {
-                $script:finalExitCode = [int]$evt.exitCode
-            }
-            if ($evt.PSObject.Properties['message'] -and $null -ne $evt.message) {
-                $script:finalMessage = [string]$evt.message
-            }
-        }
-    }
-}
+# One reusable serializer: far cheaper than per-event ConvertFrom-Json for chatty output.
+Add-Type -AssemblyName System.Web.Extensions
+$sseSerializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$sseSerializer.MaxJsonLength = [int]::MaxValue
 
 try {
     $respStream = $resp.GetResponseStream()
@@ -773,15 +728,54 @@ try {
         $currentEvent = ''
         $dataLines = New-Object 'System.Collections.Generic.List[string]'
 
-        while ($null -ne ($line = $sr.ReadLine())) {
-            if ($line -eq '') {
+        while ($true) {
+            $line = $sr.ReadLine()
+            $atEof = ($null -eq $line)
+            if ($atEof -or $line -eq '') {
+                # Event boundary (or EOF flush): dispatch inline.
                 if ($dataLines.Count -gt 0) {
                     $evtName = if ($currentEvent) { $currentEvent } else { 'message' }
-                    $evtData = $dataLines -join "`n"
-                    & $dispatchSseEvent $evtName $evtData
+                    $evtData = if ($dataLines.Count -eq 1) { $dataLines[0] } else { $dataLines -join "`n" }
                     $currentEvent = ''
                     $dataLines.Clear()
+
+                    $evt = $null
+                    if (-not [string]::IsNullOrWhiteSpace($evtData)) {
+                        try { $evt = $sseSerializer.DeserializeObject($evtData) } catch { $evt = $null }
+                    }
+                    if ($evt -is [System.Collections.Generic.Dictionary[string,object]]) {
+                        switch ($evtName) {
+                            'pending' {
+                                $reqId = if ($evt.ContainsKey('requestId')) { [string]$evt['requestId'] } else { '' }
+                                [Console]::Out.WriteLine("ELEVATION_PENDING: $reqId")
+                            }
+                            'stdout' {
+                                if ($evt.ContainsKey('text') -and $null -ne $evt['text']) {
+                                    $txt = [string]$evt['text']
+                                    if ($txt.Length -gt 0) { [Console]::Out.Write($txt) }
+                                }
+                            }
+                            'stderr' {
+                                if ($evt.ContainsKey('text') -and $null -ne $evt['text']) {
+                                    $txt = [string]$evt['text']
+                                    if ($txt.Length -gt 0) { [Console]::Error.Write($txt) }
+                                }
+                            }
+                            'outcome' {
+                                if ($evt.ContainsKey('outcome') -and $null -ne $evt['outcome']) {
+                                    $finalOutcome = [string]$evt['outcome']
+                                }
+                                if ($evt.ContainsKey('exitCode') -and $null -ne $evt['exitCode']) {
+                                    $finalExitCode = [int]$evt['exitCode']
+                                }
+                                if ($evt.ContainsKey('message') -and $null -ne $evt['message']) {
+                                    $finalMessage = [string]$evt['message']
+                                }
+                            }
+                        }
+                    }
                 }
+                if ($atEof) { break }
                 continue
             }
             if ($line.StartsWith(':')) {
@@ -795,21 +789,15 @@ try {
                 if ($val.StartsWith(' ')) {
                     $val = $val.Substring(1)
                 }
-                $dataLines.Add($val) | Out-Null
+                $dataLines.Add($val)
             }
-        }
-
-        if ($dataLines.Count -gt 0) {
-            $evtName = if ($currentEvent) { $currentEvent } else { 'message' }
-            $evtData = $dataLines -join "`n"
-            & $dispatchSseEvent $evtName $evtData
         }
     }
     finally {
         $sr.Dispose()
     }
 }
-catch [System.IO.IOException], [System.Net.WebException], [Exception] {
+catch {
     if ($null -eq $finalOutcome -or $null -eq $finalExitCode) {
         Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic ("SIDECAR_UNAVAILABLE (1203): SSE stream interrupted: {0}" -f $_.Exception.Message)
     }
@@ -819,7 +807,6 @@ finally {
         $resp.Close()
     }
 }
-
 if ($null -ne $finalOutcome -and $null -ne $finalExitCode) {
     $diag = ''
     if ($finalOutcome -ne 'COMPLETED' -and $finalExitCode -ne 0 -and -not [string]::IsNullOrWhiteSpace($finalMessage)) {
