@@ -24,7 +24,7 @@ $installerPath = Join-Path $RepoRoot 'Install-ElevationRunner.ps1'
 . $runnerPath
 Initialize-RunnerNativeTypes
 . $helperPath
-Initialize-PreflightNative
+Initialize-BrokerHelperTypes
 # Re-pin repo runner path after dot-sourcing broker_helper.ps1 (whose -RunnerPath param overwrites $runnerPath).
 $runnerPath = Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1'
 
@@ -499,8 +499,8 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         'Verified real Test-RunnerPathSecurity (S-1-3-0 InheritOnly + S-1-15-2-2) and Test-RunnerTmpDirectory'
     }
 
-    Invoke-TestCase -Id 'A6-T1-04' -Name 'Real New-HardenedPipeSecurity SDDL exactness and NamedPipeServerStream (inBuffer=65536)' -Body {
-        $ps = New-HardenedPipeSecurity
+    Invoke-TestCase -Id 'A6-T1-04' -Name 'Real PipeSecurityFactory.CreateHardenedPipeSecurity SDDL exactness and NamedPipeServerStream (inBuffer=65536)' -Body {
+        $ps = [AgentElevation.PipeSecurityFactory]::CreateHardenedPipeSecurity()
         $sddl = $ps.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
         if ($sddl -cne $expectedPipeSddl) { throw "SDDL mismatch: expected=$expectedPipeSddl actual=$sddl" }
 
@@ -512,7 +512,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         )
         try { if (-not $server) { throw 'Failed to create NamedPipeServerStream' } }
         finally { $server.Dispose() }
-        "Exact SDDL verified and NamedPipeServerStream($pipeName) created via New-HardenedPipeSecurity"
+        "Exact SDDL verified and NamedPipeServerStream($pipeName) created via PipeSecurityFactory.CreateHardenedPipeSecurity"
     }
 
     Invoke-TestCase -Id 'A6-T2-01' -Name 'Real Evaluate-PreflightState negative BVA (Session 0, exebox-*, Disconnected, Locked, UNKNOWN, AccessDenied)' -Body {
@@ -645,7 +645,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         'Both runner and helper rejected intermediate junction segment cleanly'
     }
 
-    Invoke-TestCase -Id 'A6-T2-06' -Name 'PipeSecurity negative check and FILE_FLAG_FIRST_PIPE_INSTANCE (maxInstances=1) via New-HardenedPipeSecurity' -Body {
+    Invoke-TestCase -Id 'A6-T2-06' -Name 'PipeSecurity negative check and FILE_FLAG_FIRST_PIPE_INSTANCE (maxInstances=1) via PipeSecurityFactory.CreateHardenedPipeSecurity' -Body {
         $weakPs = New-Object System.IO.Pipes.PipeSecurity
         $weakPs.SetAccessRuleProtection($true, $false)
         $weakPs.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-3-4')), [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
@@ -653,7 +653,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
             throw 'Weak PipeSecurity matched expected hardened SDDL'
         }
 
-        $hardPs = New-HardenedPipeSecurity
+        $hardPs = [AgentElevation.PipeSecurityFactory]::CreateHardenedPipeSecurity()
         $pipeName = 'ag-elev-' + ([Guid]::NewGuid().ToString('N'))
         $s1 = New-Object System.IO.Pipes.NamedPipeServerStream($pipeName, [System.IO.Pipes.PipeDirection]::In, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 65536, 0, $hardPs)
         try {
@@ -680,7 +680,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         if (Test-Path -LiteralPath $staleHelperDll) { throw 'Stale helper DLL was not pruned' }
 
         # Warm load in fresh PS child: single assembly for both PreflightNative & BrokerEngine, Location == '', ScopeName == AgentElevation.Helper.*
-        $warmRes = Invoke-Child -PsText ". '$($helperPath -replace "'", "''")'; Initialize-PreflightNative -CacheDir '$($cacheDir -replace "'", "''")'; `$a1 = [AgentElevation.PreflightNative].Assembly; `$a2 = [AgentElevation.BrokerEngine].Assembly; Write-Output ('SAME=' + (`$a1 -eq `$a2) + '|LOC=' + `$a1.Location + '|MOD=' + `$a1.ManifestModule.ScopeName)" -TimeoutMs 15000
+        $warmRes = Invoke-Child -PsText ". '$($helperPath -replace "'", "''")'; Initialize-BrokerHelperTypes -CacheDir '$($cacheDir -replace "'", "''")'; `$a1 = [AgentElevation.PreflightNative].Assembly; `$a2 = [AgentElevation.BrokerEngine].Assembly; Write-Output ('SAME=' + (`$a1 -eq `$a2) + '|LOC=' + `$a1.Location + '|MOD=' + `$a1.ManifestModule.ScopeName)" -TimeoutMs 15000
         if ($warmRes.ExitCode -ne 0 -or $warmRes.Stdout.Trim() -notmatch '^SAME=True\|LOC=\|MOD=AgentElevation\.Helper\.') {
             throw "Expected single precompiled byte-loaded assembly, got exit=$($warmRes.ExitCode) out=$($warmRes.Stdout) err=$($warmRes.Stderr)"
         }
@@ -692,7 +692,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         $modCs = ([System.IO.File]::ReadAllText($helperCsPath, $Utf8Strict)) + "`nnamespace AgentElevation { public static class HelperProbeMarker { public const int Magic = 7373; } }`n"
         [System.IO.File]::WriteAllText((Join-Path $modHelperDir 'BrokerHelper.cs'), $modCs, $Utf8Bom)
         $modHelperPs = Join-Path $modHelperDir 'broker_helper.ps1'
-        $fbHelperScript = ". '$($modHelperPs -replace "'", "''")'; Initialize-PreflightNative -CacheDir '$($cacheDir -replace "'", "''")'; `$mod = [AgentElevation.PreflightNative].Assembly.ManifestModule.ScopeName; `$t = 'AgentElevation.HelperProbeMarker' -as [type]; `$mg = if (`$null -ne `$t) { `$t::Magic } else { -1 }; Write-Output ('MOD=' + `$mod + '|MAGIC=' + `$mg)"
+        $fbHelperScript = ". '$($modHelperPs -replace "'", "''")'; Initialize-BrokerHelperTypes -CacheDir '$($cacheDir -replace "'", "''")'; `$mod = [AgentElevation.PreflightNative].Assembly.ManifestModule.ScopeName; `$t = 'AgentElevation.HelperProbeMarker' -as [type]; `$mg = if (`$null -ne `$t) { `$t::Magic } else { -1 }; Write-Output ('MOD=' + `$mod + '|MAGIC=' + `$mg)"
         $fbRes = Invoke-Child -PsText $fbHelperScript -TimeoutMs 20000
         if ($fbRes.ExitCode -ne 0 -or $fbRes.Stdout.Trim() -match '^MOD=AgentElevation\.Helper\.' -or $fbRes.Stdout.Trim() -notmatch '\|MAGIC=7373$') {
             throw "Expected Add-Type fallback on hash mismatch, got exit=$($fbRes.ExitCode) out=$($fbRes.Stdout) err=$($fbRes.Stderr)"
@@ -917,24 +917,23 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . $HelperPath
-Initialize-InteractiveBrokerTypes
+Initialize-BrokerHelperTypes
 Add-Type -TypeDefinition ([System.IO.File]::ReadAllText($CsPath, [System.Text.Encoding]::UTF8)) -Language CSharp
 
 $stdinReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
-$pf = { param($rp) [pscustomobject]@{ ok = $true; code = 'OK'; exitCode = 0; detail = 'Regression test mock preflight' } }
-$ul = { param($reqData, $pipeName, $pipeSec, $hwnd) return 1223 }
+$pf = [AgentElevation.PreflightResult]::Pass('Regression test mock preflight')
 
 [AgentElevation.BrokerEngine]::EmitJson([AeBrokerVisProbe.Native]::GetStartupInfoDict())
 
 # Phase 1: Click1Form
-$e1 = New-BrokerEngine -PreflightOverride $pf -UacLauncherOverride $ul
+$e1 = New-BrokerEngine -PreflightResult $pf -UacExitCode 1223
 $p1 = New-Object AeBrokerVisProbe.StdinProxyReader($stdinReader, 'Elevation Request')
 $e1.StartStdinReaderThread($p1)
 $rc1 = $e1.RunMainLoop()
 if ($rc1 -ne 0) { exit $rc1 }
 
 # Phase 2: ReminderForm in same windowsHide:true PS process
-$e2 = New-BrokerEngine -PreflightOverride $pf -UacLauncherOverride $ul
+$e2 = New-BrokerEngine -PreflightResult $pf -UacExitCode 1223
 $p2 = New-Object AeBrokerVisProbe.StdinProxyReader($stdinReader, 'Pending Elevation Queue')
 $e2.StartStdinReaderThread($p2)
 [AgentElevation.BrokerEngine]::EmitJson((New-Object 'System.Collections.Generic.Dictionary[string,object]' | ForEach-Object { $_['event'] = 'engine2_ready'; $_ }))
@@ -1045,7 +1044,7 @@ $ErrorActionPreference = 'Stop'
 
 $targetRunnerPath = $RunnerPath
 . $HelperPath
-Initialize-InteractiveBrokerTypes
+Initialize-BrokerHelperTypes
 if ($DpiAware -ne 0) {
     . $targetRunnerPath
     Initialize-RunnerNativeTypes
@@ -1057,8 +1056,8 @@ $minPreviewScaled = [int][Math]::Ceiling(140 * $dpiScale)
 
 function New-StubEngine {
     New-BrokerEngine `
-        -PreflightOverride { param($rp) [pscustomobject]@{ ok = $true; code = 'OK'; exitCode = 0; detail = 'STA probe' } } `
-        -UacLauncherOverride { param($reqData, $pipeName, $pipeSec, $hwnd) return 1223 }
+        -PreflightResult ([AgentElevation.PreflightResult]::Pass('STA probe')) `
+        -UacExitCode 1223
 }
 
 function Get-AllDescendants([System.Windows.Forms.Control]$Root) {
@@ -1272,7 +1271,7 @@ if ($DpiAware -eq 0) {
     # Subcase 3: DialogTheme palette resolution & ABGR parsing
     Run-SubCase 'themePalette' {
         $hc = [AgentElevation.DialogTheme]::FromRegistryValues($true, [int]0, [int]-2852864)
-        if ($hc.Mode -ne [AgentElevation.DialogThemeMode]::HighContrast -or $hc.IsDark -or -not $hc.IsHighContrast -or $hc.UseDarkChrome -or $hc.UseFlatButtons) {
+        if ($hc.Mode -ne [AgentElevation.DialogThemeMode]::HighContrast -or $hc.IsDark -or -not $hc.IsHighContrast) {
             throw "HighContrast flags invalid: Mode=$($hc.Mode)"
         }
         Assert-ColorEq $hc.FormBackColor ([System.Drawing.SystemColors]::Control) 'HC FormBackColor'
@@ -1285,7 +1284,7 @@ if ($DpiAware -eq 0) {
 
         foreach ($lightVal in @([int]1, $null, '0', 'invalid')) {
             $lt = [AgentElevation.DialogTheme]::FromRegistryValues($false, $lightVal, $null)
-            if ($lt.Mode -ne [AgentElevation.DialogThemeMode]::Light -or $lt.IsDark -or $lt.UseDarkChrome) { throw "Light fallback failed for '$lightVal'" }
+            if ($lt.Mode -ne [AgentElevation.DialogThemeMode]::Light -or $lt.IsDark) { throw "Light fallback failed for '$lightVal'" }
             Assert-ColorHex $lt.ReasonAccentColor '#007ACC' 'Light fallback ReasonAccentColor'
             Assert-ColorHex $lt.ReasonBannerBackColor '#F0F6FC' 'Light ReasonBannerBackColor'
             Assert-ColorHex $lt.ReasonCaptionForeColor '#005FA8' 'Light ReasonCaptionForeColor'
@@ -1294,7 +1293,7 @@ if ($DpiAware -eq 0) {
         }
         foreach ($badAccent in @($null, [int]0, 'not-a-dword')) {
             $dk = [AgentElevation.DialogTheme]::FromRegistryValues($false, [int]0, $badAccent)
-            if ($dk.Mode -ne [AgentElevation.DialogThemeMode]::Dark -or -not $dk.IsDark -or -not $dk.UseDarkChrome -or -not $dk.UseFlatButtons) { throw "Dark flags failed for '$badAccent'" }
+            if ($dk.Mode -ne [AgentElevation.DialogThemeMode]::Dark -or -not $dk.IsDark) { throw "Dark flags failed for '$badAccent'" }
             Assert-ColorHex $dk.FormBackColor '#202020' 'Dark FormBackColor'
             Assert-ColorHex $dk.PreviewBackColor '#1A1A1A' 'Dark PreviewBackColor'
             Assert-ColorHex $dk.FormForeColor '#F3F3F3' 'Dark FormForeColor'

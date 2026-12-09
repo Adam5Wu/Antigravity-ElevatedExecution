@@ -1,18 +1,18 @@
 ﻿using System;
-using System.Diagnostics;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -20,6 +20,92 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AgentElevation
 {
+    /// <summary>Single UTF-8 stdout writer + JSON codec shared by every phase (broker JSONL protocol).</summary>
+    public static class HelperIo
+    {
+        private static readonly object Gate = new object();
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
+        private static Stream _out;
+
+        public static void WriteLine(string line)
+        {
+            byte[] bytes = Utf8NoBom.GetBytes((line ?? string.Empty) + "\n");
+            lock (Gate)
+            {
+                if (_out == null) _out = Console.OpenStandardOutput();
+                _out.Write(bytes, 0, bytes.Length);
+                _out.Flush();
+            }
+        }
+
+        public static void WriteJson(Dictionary<string, object> payload)
+        {
+            string line;
+            lock (Gate) { line = Json.Serialize(payload); }
+            WriteLine(line);
+        }
+
+        public static object Parse(string json)
+        {
+            lock (Gate) { return Json.DeserializeObject(json); }
+        }
+
+        public static void Flush()
+        {
+            lock (Gate)
+            {
+                if (_out != null) { try { _out.Flush(); } catch { } }
+            }
+        }
+    }
+
+    public sealed class PreflightResult
+    {
+        public bool Ok { get; private set; }
+        public string Code { get; private set; }
+        public int ExitCode { get; private set; }
+        public string Detail { get; private set; }
+
+        private PreflightResult() { }
+
+        public static PreflightResult Pass(string detail)
+        {
+            return new PreflightResult { Ok = true, Code = "OK", ExitCode = 0, Detail = detail ?? string.Empty };
+        }
+
+        public static PreflightResult Fail(string code, int exitCode, string detail)
+        {
+            return new PreflightResult { Ok = false, Code = code, ExitCode = exitCode, Detail = detail ?? string.Empty };
+        }
+
+        /// <summary>Runner invalid / unverifiable (E_RUNNER_INVALID, 1204).</summary>
+        public static PreflightResult RunnerInvalid(string detail)
+        {
+            return Fail("E_RUNNER_INVALID", 1204, detail);
+        }
+
+        public static PreflightResult NotInteractive(string detail)
+        {
+            return Fail("E_SESSION_NOT_INTERACTIVE", 1202, detail);
+        }
+
+        public Dictionary<string, object> ToDictionary()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["ok"] = Ok;
+            d["code"] = Code;
+            d["exitCode"] = ExitCode;
+            d["detail"] = Detail;
+            return d;
+        }
+
+        public string ToJson()
+        {
+            return new JavaScriptSerializer().Serialize(ToDictionary());
+        }
+    }
+
     public sealed class PreflightWin32State
     {
         public int SessionId;
@@ -36,8 +122,41 @@ namespace AgentElevation
         public int InputDesktopError;
     }
 
+    /// <summary>Medium-IL pre-flight gate: interactive-session probe plus the runner ACL / manifest walk.</summary>
     public static class PreflightNative
     {
+        public const string DefaultRunnerPath = @"C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1";
+        public const int ExpectedRunnerProtocol = 2;
+
+        // SYSTEM, Administrators, NT SERVICE\TrustedInstaller.
+        public static readonly string[] TrustedAdminSids =
+        {
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        };
+
+        // Generic / maximum-allowed access bits that a granted ACE may carry unmapped.
+        private const long RightMaximumAllowed = 0x02000000;
+        private const long RightGenericAll = 0x10000000;
+        private const long RightGenericWrite = 0x40000000;
+        private const string CreatorOwnerSid = "S-1-3-0";
+        private const int MaxManifestBytes = 65536;
+        private const string OutdatedRunnerMessage = "Runner outdated or incomplete: re-run Install-ElevationRunner.ps1";
+
+        private static readonly long DangerousRightsMask =
+            (long)FileSystemRights.WriteData |
+            (long)FileSystemRights.AppendData |
+            (long)FileSystemRights.WriteExtendedAttributes |
+            (long)FileSystemRights.DeleteSubdirectoriesAndFiles |
+            (long)FileSystemRights.WriteAttributes |
+            (long)FileSystemRights.Delete |
+            (long)FileSystemRights.ChangePermissions |
+            (long)FileSystemRights.TakeOwnership |
+            RightMaximumAllowed | RightGenericAll | RightGenericWrite;
+
+        private const AccessControlSections AclSections = AccessControlSections.Owner | AccessControlSections.Access;
+
         private const int UOI_NAME = 2;
         private const int WTS_CURRENT_SESSION = -1;
         private const int WTSConnectState = 8;
@@ -47,10 +166,6 @@ namespace AgentElevation
         private const uint FILE_SHARE_ALL = 0x00000007;
         private const uint OPEN_EXISTING = 3;
         private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-
-        private static readonly object StdoutLock = new object();
-        private static Stream StdoutStream;
-        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr GetProcessWindowStation();
@@ -68,64 +183,36 @@ namespace AgentElevation
         private static extern bool CloseDesktop(IntPtr hDesktop);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool GetUserObjectInformationW(
-            IntPtr hObj,
-            int nIndex,
-            byte[] pvInfo,
-            uint nLength,
-            out uint lpnLengthNeeded);
+        private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, uint nLength, out uint lpnLengthNeeded);
 
         [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool WTSQuerySessionInformationW(
-            IntPtr hServer,
-            int sessionId,
-            int wtsInfoClass,
-            out IntPtr ppBuffer,
-            out uint pBytesReturned);
+        private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
 
         [DllImport("wtsapi32.dll")]
         private static extern void WTSFreeMemory(IntPtr pMemory);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileW(
-            string lpFileName,
-            uint dwDesiredAccess,
-            uint dwShareMode,
-            IntPtr lpSecurityAttributes,
-            uint dwCreationDisposition,
-            uint dwFlagsAndAttributes,
-            IntPtr hTemplateFile);
+        private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
+
+        // ---------------------------------------------------------------- session probe
 
         private static string GetUserObjectName(IntPtr hObj)
         {
             if (hObj == IntPtr.Zero) return string.Empty;
             byte[] buf = new byte[512];
-            uint needed = 0;
+            uint needed;
             if (!GetUserObjectInformationW(hObj, UOI_NAME, buf, (uint)buf.Length, out needed))
             {
-                if (needed > (uint)buf.Length && needed <= 65536)
-                {
-                    buf = new byte[needed];
-                    if (!GetUserObjectInformationW(hObj, UOI_NAME, buf, (uint)buf.Length, out needed))
-                    {
-                        return string.Empty;
-                    }
-                }
-                else
-                {
-                    return string.Empty;
-                }
+                if (needed <= (uint)buf.Length || needed > 65536) return string.Empty;
+                buf = new byte[needed];
+                if (!GetUserObjectInformationW(hObj, UOI_NAME, buf, (uint)buf.Length, out needed)) return string.Empty;
             }
             int charBytes = (int)needed;
-            if (charBytes >= 2 && buf[charBytes - 2] == 0 && buf[charBytes - 1] == 0)
-            {
-                charBytes -= 2;
-            }
-            if (charBytes <= 0) return string.Empty;
-            return Encoding.Unicode.GetString(buf, 0, charBytes);
+            if (charBytes >= 2 && buf[charBytes - 2] == 0 && buf[charBytes - 1] == 0) charBytes -= 2;
+            return charBytes <= 0 ? string.Empty : Encoding.Unicode.GetString(buf, 0, charBytes);
         }
 
         public static PreflightWin32State ProbeSessionState()
@@ -140,14 +227,7 @@ namespace AgentElevation
             try
             {
                 st.ConnectOk = WTSQuerySessionInformationW(IntPtr.Zero, WTS_CURRENT_SESSION, WTSConnectState, out pConn, out connBytes);
-                if (st.ConnectOk && pConn != IntPtr.Zero && connBytes >= 4)
-                {
-                    st.ConnectState = Marshal.ReadInt32(pConn, 0);
-                }
-                else
-                {
-                    st.ConnectState = -1;
-                }
+                st.ConnectState = (st.ConnectOk && pConn != IntPtr.Zero && connBytes >= 4) ? Marshal.ReadInt32(pConn, 0) : -1;
             }
             finally
             {
@@ -160,16 +240,9 @@ namespace AgentElevation
             {
                 st.InfoExOk = WTSQuerySessionInformationW(IntPtr.Zero, WTS_CURRENT_SESSION, WTSSessionInfoEx, out pEx, out exBytes);
                 st.InfoExBytes = unchecked((int)exBytes);
-                if (st.InfoExOk && pEx != IntPtr.Zero && exBytes >= 20)
-                {
-                    st.Level = Marshal.ReadInt32(pEx, 0);
-                    st.SessionFlags = Marshal.ReadInt32(pEx, 16);
-                }
-                else
-                {
-                    st.Level = -1;
-                    st.SessionFlags = -1;
-                }
+                bool usable = st.InfoExOk && pEx != IntPtr.Zero && exBytes >= 20;
+                st.Level = usable ? Marshal.ReadInt32(pEx, 0) : -1;
+                st.SessionFlags = usable ? Marshal.ReadInt32(pEx, 16) : -1;
             }
             finally
             {
@@ -189,88 +262,296 @@ namespace AgentElevation
                 {
                     st.InputDesktopOk = true;
                     st.InputDesktopName = GetUserObjectName(hInput);
-                    st.InputDesktopError = 0;
                 }
                 finally
                 {
                     CloseDesktop(hInput);
                 }
             }
-
             return st;
         }
+
+        public static PreflightResult EvaluateSession(PreflightWin32State s)
+        {
+            if (s.SessionId == 0)
+                return PreflightResult.NotInteractive("SessionId is 0 (non-interactive Services session).");
+            if (!string.Equals(s.WinSta, "WinSta0", StringComparison.Ordinal))
+                return PreflightResult.NotInteractive("Window station is '" + s.WinSta + "' (expected 'WinSta0').");
+            if (!string.Equals(s.ThreadDesktop, "Default", StringComparison.Ordinal))
+                return PreflightResult.NotInteractive("Thread desktop is '" + s.ThreadDesktop + "' (expected 'Default').");
+            if (!s.ConnectOk || s.ConnectState != 0)
+                return PreflightResult.NotInteractive("WTSConnectState is " + s.ConnectState + " (ok=" + s.ConnectOk + "; expected 0 WTSActive).");
+            if (!s.InfoExOk || s.InfoExBytes < 20 || s.Level != 1 || s.SessionFlags != 1)
+            {
+                string flags = s.SessionFlags == 0 ? "0 (WTS_SESSIONSTATE_LOCK)"
+                    : s.SessionFlags == -1 ? "0xFFFFFFFF (WTS_SESSIONSTATE_UNKNOWN)"
+                    : s.SessionFlags.ToString(CultureInfo.InvariantCulture);
+                return PreflightResult.NotInteractive("WTSSessionInfoEx validation failed (ok=" + s.InfoExOk + ", bytes=" + s.InfoExBytes + ", level=" + s.Level + ", sessionFlags=" + flags + ").");
+            }
+            if (!s.InputDesktopOk || !string.Equals(s.InputDesktopName, "Default", StringComparison.Ordinal))
+            {
+                string note = s.InputDesktopError == 5
+                    ? "ERROR_ACCESS_DENIED (5): input desktop is locked on Winlogon or another Secure Desktop"
+                    : "name='" + s.InputDesktopName + "', err=" + s.InputDesktopError;
+                return PreflightResult.NotInteractive("OpenInputDesktop check failed (" + note + ").");
+            }
+            return PreflightResult.Pass("Interactive WinSta0\\Default unlocked.");
+        }
+
+        /// <summary>Session-only gate (no ACL walk): used by the reminder.</summary>
+        public static PreflightResult CheckSession()
+        {
+            return EvaluateSession(ProbeSessionState());
+        }
+
+        /// <summary>Full gate: interactive session, then the runner path / ACL / manifest verification.</summary>
+        public static PreflightResult Check(string runnerPath)
+        {
+            try
+            {
+                PreflightResult session = CheckSession();
+                if (!session.Ok) return session;
+                PreflightResult runner = CheckRunner(runnerPath, TrustedAdminSids, TrustedAdminSids, DefaultProgramFilesDirs(), ExpectedRunnerProtocol);
+                return runner.Ok ? PreflightResult.Pass("Interactive WinSta0\\Default unlocked and runner ACL verified.") : runner;
+            }
+            catch (Exception ex)
+            {
+                return PreflightResult.RunnerInvalid("Preflight check failed: " + ex.Message);
+            }
+        }
+
+        private static string[] DefaultProgramFilesDirs()
+        {
+            return new string[]
+            {
+                Environment.GetEnvironmentVariable("ProgramFiles"),
+                Environment.GetEnvironmentVariable("ProgramFiles(x86)")
+            };
+        }
+
+        // ---------------------------------------------------------------- runner ACL walk
 
         public static bool HasZoneIdentifier(string filePath)
         {
             if (string.IsNullOrEmpty(filePath)) return false;
             IntPtr h = CreateFileW(filePath + ":Zone.Identifier", GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-            if (h != INVALID_HANDLE_VALUE && h != IntPtr.Zero)
+            if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero) return false;
+            CloseHandle(h);
+            return true;
+        }
+
+        /// <summary>
+        /// Verifies the runner path (canonical local drive path, no reparse points, trusted owners, no non-admin
+        /// write/ACL ACEs, no Deny ACEs, no Zone.Identifier ADS) and the runner.json protocol / SHA-256 manifest.
+        /// Trusted SID sets and Program Files roots are parameters so tests can inject them.
+        /// </summary>
+        public static PreflightResult CheckRunner(string runnerPath, string[] trustedOwnerSids, string[] trustedWriteSids, string[] programFilesDirs, int expectedProtocol)
+        {
+            try
             {
-                CloseHandle(h);
-                return true;
+                string error = ValidateRunner(runnerPath, trustedOwnerSids ?? TrustedAdminSids, trustedWriteSids ?? TrustedAdminSids, programFilesDirs ?? DefaultProgramFilesDirs(), expectedProtocol);
+                return error == null
+                    ? PreflightResult.Pass("Runner path, ancestry, raw-SID ACLs, and protocol manifest verified.")
+                    : PreflightResult.RunnerInvalid(error);
+            }
+            catch (Exception ex)
+            {
+                return PreflightResult.RunnerInvalid("RunnerPath '" + runnerPath + "' validation error: " + ex.Message);
+            }
+        }
+
+        private static bool IsDriveLetter(char c)
+        {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        }
+
+        private static bool ContainsSid(string[] sids, string sid)
+        {
+            foreach (string s in sids)
+            {
+                if (string.Equals(s, sid, StringComparison.OrdinalIgnoreCase)) return true;
             }
             return false;
         }
 
-        public static void WriteStdoutUtf8Line(string line)
+        private static string ValidateRunner(string path, string[] ownerSids, string[] writeSids, string[] programFilesDirs, int expectedProtocol)
         {
-            byte[] payload = Utf8NoBom.GetBytes((line ?? string.Empty) + "\n");
-            lock (StdoutLock)
+            string q = "RunnerPath '" + path + "' ";
+            if (string.IsNullOrWhiteSpace(path)) return "RunnerPath must not be empty.";
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return q + "must not be a UNC or device path.";
+            if (path.Length < 3 || !IsDriveLetter(path[0]) || path[1] != ':' || path[2] != '\\')
+                return q + @"must be an absolute local drive path (e.g. C:\...).";
+            string tail = path.Substring(2);
+            if (path.Length > 3 && tail.Contains(@"\\")) return q + @"must not contain redundant '\\' separators.";
+            if (path.Length > 2 && tail.Contains(":")) return q + "must not contain extra ':' characters or alternate data stream suffixes.";
+            if (path.Contains("/")) return q + "must use canonical backslashes only.";
+            if (path.Length > 3 && path.EndsWith("\\", StringComparison.Ordinal)) return q + "must not end with a trailing backslash.";
+
+            string[] rawParts = path.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string part in rawParts)
             {
-                if (StdoutStream == null)
+                if (part == ".." || part == ".") return q + "must not contain '.' or '..' traversal segments.";
+            }
+            foreach (string part in rawParts)
+            {
+                // Also covers a trailing space/dot on the whole path (it is always on the last segment).
+                if (part != part.TrimEnd(' ', '.')) return q + "must not contain path segments with trailing spaces or dots.";
+            }
+
+            string fullPath = Path.GetFullPath(path).TrimEnd('\\');
+            string root = Path.GetPathRoot(fullPath);
+            if (root.Length != 3 || !IsDriveLetter(root[0]) || root[1] != ':' || root[2] != '\\')
+                return "Unsupported drive root '" + root + "' for " + q.TrimEnd() + ".";
+            DriveType driveType = new DriveInfo(root).DriveType;
+            if (driveType == DriveType.Network || driveType == DriveType.Unknown)
+                return q + "resides on disallowed drive type '" + driveType + "'.";
+
+            List<string> segments = new List<string>();
+            segments.Add(root);
+            string acc = root.TrimEnd('\\');
+            foreach (string part in fullPath.Substring(root.Length).Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                acc = acc + "\\" + part;
+                segments.Add(acc);
+            }
+            if (segments.Count < 2) return q + "cannot be a drive root.";
+
+            List<string> programFiles = new List<string>();
+            foreach (string pf in programFilesDirs)
+            {
+                if (!string.IsNullOrWhiteSpace(pf)) programFiles.Add(pf.TrimEnd('\\'));
+            }
+
+            for (int i = 0; i < segments.Count; i++)
+            {
+                string seg = segments[i];
+                bool isRoot = (i == 0);
+                bool isLeaf = (i == segments.Count - 1);
+                bool isImmediateParent = (i == segments.Count - 2);
+
+                if (isLeaf)
                 {
-                    StdoutStream = Console.OpenStandardOutput();
+                    if (!File.Exists(seg)) return "Runner file does not exist: '" + seg + "'.";
+                    string leafError = CheckLeaf(seg, ownerSids, writeSids);
+                    if (leafError != null) return leafError;
+                    continue;
                 }
-                StdoutStream.Write(payload, 0, payload.Length);
-                StdoutStream.Flush();
+
+                if (!Directory.Exists(seg)) return "Runner ancestor directory does not exist: '" + seg + "'.";
+                if ((File.GetAttributes(seg) & FileAttributes.ReparsePoint) != 0)
+                    return "ReparsePoint detected at path segment '" + seg + "'.";
+
+                DirectorySecurity acl = Directory.GetAccessControl(seg, AclSections);
+                string ownerSid = acl.GetOwner(typeof(SecurityIdentifier)).Value;
+                if (!ContainsSid(ownerSids, ownerSid)) return "Untrusted owner SID '" + ownerSid + "' on '" + seg + "'.";
+                if (isImmediateParent && !acl.AreAccessRulesProtected)
+                    return "ACL inheritance must be disabled on immediate parent directory '" + seg + "'.";
+
+                foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    string sid = rule.IdentityReference.Value;
+                    if (rule.AccessControlType != AccessControlType.Allow)
+                        return "Disallowed " + rule.AccessControlType + " ACE for SID '" + sid + "' on '" + seg + "'.";
+                    if (isRoot && segments.Count > 2) continue;
+                    if (ContainsSid(writeSids, sid)) continue;
+                    if (!isImmediateParent && !isRoot && sid == CreatorOwnerSid &&
+                        (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 &&
+                        ContainsSid(programFiles.ToArray(), seg.TrimEnd('\\')))
+                        continue;
+                    if ((RightsOf(rule) & DangerousRightsMask) != 0)
+                        return "Non-admin write/ACL ACE for SID '" + sid + "' (" + rule.FileSystemRights + ") on '" + seg + "'.";
+                }
+            }
+
+            return CheckManifest(fullPath, ownerSids, writeSids, expectedProtocol);
+        }
+
+        private static long RightsOf(FileSystemAccessRule rule)
+        {
+            return unchecked((uint)(int)rule.FileSystemRights);
+        }
+
+        /// <summary>Leaf file checks (runner, RunnerNative.cs, runner.json): no reparse point, trusted owner, no write ACEs, no ADS.</summary>
+        private static string CheckLeaf(string leafPath, string[] ownerSids, string[] writeSids)
+        {
+            FileAttributes attrs = File.GetAttributes(leafPath);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return "ReparsePoint detected at path segment '" + leafPath + "'.";
+            if ((attrs & FileAttributes.Directory) != 0) return "Runner artifact '" + leafPath + "' is unexpectedly a directory.";
+
+            FileSecurity acl = File.GetAccessControl(leafPath, AclSections);
+            string owner = acl.GetOwner(typeof(SecurityIdentifier)).Value;
+            if (!ContainsSid(ownerSids, owner)) return "Untrusted owner SID '" + owner + "' on '" + leafPath + "'.";
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                string sid = rule.IdentityReference.Value;
+                if (rule.AccessControlType != AccessControlType.Allow)
+                    return "Disallowed " + rule.AccessControlType + " ACE for SID '" + sid + "' on '" + leafPath + "'.";
+                if (ContainsSid(writeSids, sid)) continue;
+                if ((RightsOf(rule) & DangerousRightsMask) != 0)
+                    return "Non-admin write/ACL ACE for SID '" + sid + "' (" + rule.FileSystemRights + ") on '" + leafPath + "'.";
+            }
+            if (HasZoneIdentifier(leafPath)) return "Runner file '" + leafPath + "' has blocked Zone.Identifier alternate data stream.";
+            return null;
+        }
+
+        private static bool IsSha256Hex(string s)
+        {
+            if (s == null || s.Length != 64) return false;
+            foreach (char c in s)
+            {
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+            }
+            return true;
+        }
+
+        private static string Sha256Hex(string path)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(path))).Replace("-", string.Empty);
             }
         }
 
-        public static string EscapeJsonString(string s)
+        /// <summary>runner.json completeness + protocol match + SHA-256 of the runner and RunnerNative.cs.</summary>
+        private static string CheckManifest(string runnerFullPath, string[] ownerSids, string[] writeSids, int expectedProtocol)
         {
-            if (s == null) return "null";
-            StringBuilder sb = new StringBuilder(s.Length + 8);
-            sb.Append('"');
-            for (int i = 0; i < s.Length; i++)
-            {
-                char c = s[i];
-                switch (c)
-                {
-                    case '"': sb.Append("\\\""); break;
-                    case '\\': sb.Append("\\\\"); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < 0x20)
-                        {
-                            sb.AppendFormat("\\u{0:x4}", (int)c);
-                        }
-                        else
-                        {
-                            sb.Append(c);
-                        }
-                        break;
-                }
-            }
-            sb.Append('"');
-            return sb.ToString();
-        }
+            string runnerDir = Path.GetDirectoryName(runnerFullPath);
+            string nativeCsPath = Path.Combine(runnerDir, "RunnerNative.cs");
+            string manifestPath = Path.Combine(runnerDir, "runner.json");
+            if (!File.Exists(nativeCsPath) || !File.Exists(manifestPath)) return OutdatedRunnerMessage;
 
-        public static string FormatPreflightJson(bool ok, string code, int exitCode, string detail)
-        {
-            return string.Concat(
-                "{\"ok\":", ok ? "true" : "false",
-                ",\"code\":", EscapeJsonString(code ?? string.Empty),
-                ",\"exitCode\":", exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ",\"detail\":", EscapeJsonString(detail ?? string.Empty),
-                "}"
-            );
+            foreach (string sibling in new string[] { nativeCsPath, manifestPath })
+            {
+                string siblingError = CheckLeaf(sibling, ownerSids, writeSids);
+                if (siblingError != null) return siblingError;
+            }
+
+            byte[] manifestBytes = File.ReadAllBytes(manifestPath);
+            if (manifestBytes.Length == 0 || manifestBytes.Length > MaxManifestBytes) return OutdatedRunnerMessage;
+            Dictionary<string, object> manifest;
+            try
+            {
+                manifest = HelperIo.Parse(new UTF8Encoding(false, true).GetString(manifestBytes)) as Dictionary<string, object>;
+            }
+            catch
+            {
+                return OutdatedRunnerMessage;
+            }
+            object protocol, runnerSha, nativeSha;
+            if (manifest == null ||
+                !manifest.TryGetValue("protocol", out protocol) ||
+                !manifest.TryGetValue("runnerSha256", out runnerSha) ||
+                !manifest.TryGetValue("nativeSha256", out nativeSha))
+                return OutdatedRunnerMessage;
+            if (!(protocol is int || protocol is long) || Convert.ToInt64(protocol, CultureInfo.InvariantCulture) != expectedProtocol)
+                return OutdatedRunnerMessage;
+            if (!IsSha256Hex(runnerSha as string) || !IsSha256Hex(nativeSha as string)) return OutdatedRunnerMessage;
+            if (!string.Equals(Sha256Hex(runnerFullPath), (string)runnerSha, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Sha256Hex(nativeCsPath), (string)nativeSha, StringComparison.OrdinalIgnoreCase))
+                return OutdatedRunnerMessage;
+            return null;
         }
     }
-
 
     public enum DialogThemeMode
     {
@@ -281,11 +562,13 @@ namespace AgentElevation
 
     public sealed class DialogTheme
     {
+        private static readonly Color DarkAccent = Color.FromArgb(76, 194, 255);
+        private static readonly Color LightAccent = Color.FromArgb(0, 122, 204);
+
         public DialogThemeMode Mode { get; private set; }
+        /// <summary>Dark palette: also drives the dark title bar / scrollbars and flat owner-drawn buttons.</summary>
         public bool IsDark { get { return Mode == DialogThemeMode.Dark; } }
         public bool IsHighContrast { get { return Mode == DialogThemeMode.HighContrast; } }
-        public bool UseDarkChrome { get { return Mode == DialogThemeMode.Dark; } }
-        public bool UseFlatButtons { get { return Mode == DialogThemeMode.Dark; } }
 
         public Color FormBackColor { get; private set; }
         public Color FormForeColor { get; private set; }
@@ -310,96 +593,42 @@ namespace AgentElevation
 
         private DialogTheme() { }
 
+        private static bool TryInt64(object v, out long result)
+        {
+            result = 0;
+            if (v is int || v is uint || v is long) { result = Convert.ToInt64(v, CultureInfo.InvariantCulture); return true; }
+            if (v is ulong) { result = unchecked((long)(ulong)v); return true; }
+            return false;
+        }
+
         public static bool TryParseDwmAccentAbgr(object rawValue, out Color color)
         {
             color = Color.Empty;
-            if (rawValue == null) return false;
-
-            uint abgr;
-            if (rawValue is int)
-            {
-                abgr = unchecked((uint)(int)rawValue);
-            }
-            else if (rawValue is uint)
-            {
-                abgr = (uint)rawValue;
-            }
-            else if (rawValue is long)
-            {
-                abgr = unchecked((uint)(long)rawValue);
-            }
-            else if (rawValue is ulong)
-            {
-                abgr = unchecked((uint)(ulong)rawValue);
-            }
-            else
-            {
-                return false;
-            }
-
-            int r = (int)(abgr & 0xFFu);
-            int g = (int)((abgr >> 8) & 0xFFu);
-            int b = (int)((abgr >> 16) & 0xFFu);
-            if (r == 0 && g == 0 && b == 0)
-            {
-                return false;
-            }
+            long raw;
+            if (!TryInt64(rawValue, out raw)) return false;
+            uint abgr = unchecked((uint)raw);
+            int r = (int)(abgr & 0xFFu), g = (int)((abgr >> 8) & 0xFFu), b = (int)((abgr >> 16) & 0xFFu);
+            if (r == 0 && g == 0 && b == 0) return false;
             color = Color.FromArgb(r, g, b);
             return true;
         }
 
         public static DialogTheme Create(DialogThemeMode mode)
         {
-            Color defaultAccent = (mode == DialogThemeMode.HighContrast)
-                ? SystemColors.Highlight
-                : (mode == DialogThemeMode.Dark ? Color.FromArgb(76, 194, 255) : Color.FromArgb(0, 122, 204));
-            return CreateCore(mode, defaultAccent);
+            return Create(mode, Color.Empty);
         }
 
-        public static DialogTheme Create(DialogThemeMode mode, Color accentColor)
+        /// <summary>Builds a palette; an empty or pure-black accent falls back to the mode default (HighContrast always uses SystemColors.Highlight).</summary>
+        public static DialogTheme Create(DialogThemeMode mode, Color accent)
         {
-            if (mode == DialogThemeMode.HighContrast)
-            {
-                return CreateCore(mode, SystemColors.Highlight);
-            }
-            Color fallback = (mode == DialogThemeMode.Dark) ? Color.FromArgb(76, 194, 255) : Color.FromArgb(0, 122, 204);
-            Color effectiveAccent = (accentColor.IsEmpty || (accentColor.R == 0 && accentColor.G == 0 && accentColor.B == 0))
-                ? fallback
-                : Color.FromArgb(accentColor.R, accentColor.G, accentColor.B);
-            return CreateCore(mode, effectiveAccent);
-        }
+            bool dark = (mode == DialogThemeMode.Dark);
+            Color effectiveAccent = (accent.IsEmpty || (accent.R == 0 && accent.G == 0 && accent.B == 0))
+                ? (dark ? DarkAccent : LightAccent)
+                : Color.FromArgb(accent.R, accent.G, accent.B);
 
-        private static DialogTheme CreateCore(DialogThemeMode mode, Color accentColor)
-        {
             DialogTheme t = new DialogTheme();
             t.Mode = mode;
-
-            if (mode == DialogThemeMode.HighContrast)
-            {
-                t.FormBackColor = SystemColors.Control;
-                t.FormForeColor = SystemColors.ControlText;
-                t.MutedForeColor = SystemColors.ControlText;
-                t.PreviewBackColor = SystemColors.Window;
-                t.PreviewForeColor = SystemColors.WindowText;
-                t.PreviewBorderColor = SystemColors.ControlDark;
-                t.ReasonAccentColor = SystemColors.Highlight;
-                t.ReasonBannerBackColor = SystemColors.Control;
-                t.ReasonCaptionForeColor = SystemColors.ControlText;
-                t.ReasonTextForeColor = SystemColors.ControlText;
-                t.TargetSignedForeColor = SystemColors.ControlText;
-                t.TargetUnsignedForeColor = SystemColors.ControlText;
-                t.ButtonBackColor = SystemColors.Control;
-                t.ButtonForeColor = SystemColors.ControlText;
-                t.ButtonBorderColor = SystemColors.ControlDark;
-                t.ButtonHoverBackColor = SystemColors.Control;
-                t.ButtonDownBackColor = SystemColors.Control;
-                t.ButtonDisabledBackColor = SystemColors.Control;
-                t.ButtonDisabledBorderColor = SystemColors.ControlDark;
-                t.ButtonDisabledForeColor = SystemColors.GrayText;
-                return t;
-            }
-
-            if (mode == DialogThemeMode.Dark)
+            if (dark)
             {
                 t.FormBackColor = Color.FromArgb(32, 32, 32);
                 t.FormForeColor = Color.FromArgb(243, 243, 243);
@@ -407,7 +636,6 @@ namespace AgentElevation
                 t.PreviewBackColor = Color.FromArgb(26, 26, 26);
                 t.PreviewForeColor = Color.FromArgb(243, 243, 243);
                 t.PreviewBorderColor = Color.FromArgb(63, 63, 70);
-                t.ReasonAccentColor = accentColor;
                 t.ReasonBannerBackColor = Color.FromArgb(29, 39, 51);
                 t.ReasonCaptionForeColor = Color.FromArgb(96, 205, 255);
                 t.ReasonTextForeColor = Color.FromArgb(243, 243, 243);
@@ -421,16 +649,18 @@ namespace AgentElevation
                 t.ButtonDisabledBackColor = Color.FromArgb(36, 36, 39);
                 t.ButtonDisabledBorderColor = Color.FromArgb(60, 60, 64);
                 t.ButtonDisabledForeColor = Color.FromArgb(148, 148, 156);
+                t.ReasonAccentColor = effectiveAccent;
                 return t;
             }
 
+            // Light palette (also the base of HighContrast).
             t.FormBackColor = SystemColors.Control;
             t.FormForeColor = SystemColors.ControlText;
             t.MutedForeColor = SystemColors.ControlText;
             t.PreviewBackColor = SystemColors.Window;
             t.PreviewForeColor = SystemColors.WindowText;
             t.PreviewBorderColor = SystemColors.ControlDark;
-            t.ReasonAccentColor = accentColor;
+            t.ReasonAccentColor = effectiveAccent;
             t.ReasonBannerBackColor = Color.FromArgb(240, 246, 252);
             t.ReasonCaptionForeColor = Color.FromArgb(0, 95, 168);
             t.ReasonTextForeColor = SystemColors.ControlText;
@@ -444,62 +674,46 @@ namespace AgentElevation
             t.ButtonDisabledBackColor = SystemColors.Control;
             t.ButtonDisabledBorderColor = SystemColors.ControlDark;
             t.ButtonDisabledForeColor = SystemColors.GrayText;
+            if (mode == DialogThemeMode.HighContrast)
+            {
+                t.ReasonAccentColor = SystemColors.Highlight;
+                t.ReasonBannerBackColor = SystemColors.Control;
+                t.ReasonCaptionForeColor = SystemColors.ControlText;
+                t.TargetSignedForeColor = SystemColors.ControlText;
+                t.TargetUnsignedForeColor = SystemColors.ControlText;
+            }
             return t;
         }
 
         public static DialogTheme FromRegistryValues(bool isHighContrast, object appsUseLightThemeValue, object dwmAccentAbgrValue)
         {
-            if (isHighContrast)
-            {
-                return Create(DialogThemeMode.HighContrast);
-            }
+            if (isHighContrast) return Create(DialogThemeMode.HighContrast);
 
-            DialogThemeMode mode = DialogThemeMode.Light;
-            if ((appsUseLightThemeValue is int && (int)appsUseLightThemeValue == 0) ||
-                (appsUseLightThemeValue is uint && (uint)appsUseLightThemeValue == 0u) ||
-                (appsUseLightThemeValue is long && (long)appsUseLightThemeValue == 0L))
-            {
-                mode = DialogThemeMode.Dark;
-            }
-
+            long appsUseLight;
+            DialogThemeMode mode = (TryInt64(appsUseLightThemeValue, out appsUseLight) && appsUseLight == 0)
+                ? DialogThemeMode.Dark
+                : DialogThemeMode.Light;
             Color accent;
-            if (TryParseDwmAccentAbgr(dwmAccentAbgrValue, out accent))
-            {
-                return Create(mode, accent);
-            }
-            return Create(mode);
+            return Create(mode, TryParseDwmAccentAbgr(dwmAccentAbgrValue, out accent) ? accent : Color.Empty);
+        }
+
+        private static object ReadRegistry(string key, string name)
+        {
+            try { return Registry.GetValue(key, name, null); } catch { return null; }
         }
 
         public static DialogTheme ResolveSystem()
         {
             bool highContrast = false;
-            try
-            {
-                highContrast = SystemInformation.HighContrast;
-            }
-            catch { }
-
-            if (highContrast)
-            {
-                return Create(DialogThemeMode.HighContrast);
-            }
-
-            object appsUseLight = null;
-            object dwmAccent = null;
-            try
-            {
-                appsUseLight = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", null);
-            }
-            catch { }
-            try
-            {
-                dwmAccent = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM", "AccentColor", null);
-            }
-            catch { }
-
-            return FromRegistryValues(false, appsUseLight, dwmAccent);
+            try { highContrast = SystemInformation.HighContrast; } catch { }
+            return FromRegistryValues(
+                highContrast,
+                ReadRegistry(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme"),
+                ReadRegistry(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM", "AccentColor"));
         }
     }
+
+    /// <summary>Wait handle over a raw handle that is NOT closed on dispose (e.g. a ShellExecuteEx process handle).</summary>
     public sealed class NonOwningWaitHandle : WaitHandle
     {
         public NonOwningWaitHandle(IntPtr rawHandle)
@@ -516,16 +730,10 @@ namespace AgentElevation
         {
             PipeSecurity ps = new PipeSecurity();
             ps.SetAccessRuleProtection(true, false);
-
-            SecurityIdentifier sidNetwork = new SecurityIdentifier("S-1-5-2");
-            SecurityIdentifier sidOwnerRights = new SecurityIdentifier("S-1-3-4");
-            SecurityIdentifier sidSystem = new SecurityIdentifier("S-1-5-18");
-            SecurityIdentifier sidAdmins = new SecurityIdentifier("S-1-5-32-544");
-
-            ps.AddAccessRule(new PipeAccessRule(sidNetwork, PipeAccessRights.FullControl, AccessControlType.Deny));
-            ps.AddAccessRule(new PipeAccessRule(sidOwnerRights, PipeAccessRights.Synchronize, AccessControlType.Allow));
-            ps.AddAccessRule(new PipeAccessRule(sidSystem, PipeAccessRights.FullControl, AccessControlType.Allow));
-            ps.AddAccessRule(new PipeAccessRule(sidAdmins, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-2"), PipeAccessRights.FullControl, AccessControlType.Deny));
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-3-4"), PipeAccessRights.Synchronize, AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-18"), PipeAccessRights.FullControl, AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-32-544"), PipeAccessRights.ReadWrite, AccessControlType.Allow));
 
             string sddl = ps.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
             if (!string.Equals(sddl, ExpectedSddl, StringComparison.Ordinal))
@@ -537,23 +745,14 @@ namespace AgentElevation
 
         public static NamedPipeServerStream CreateHardenedServer(string pipeName)
         {
-            PipeSecurity ps = CreateHardenedPipeSecurity();
-            return new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.In,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous,
-                65536,
-                0,
-                ps);
+            return new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 0, CreateHardenedPipeSecurity());
         }
     }
 
     public sealed class BrokerRequestData
     {
         public string RequestId = string.Empty;
-        public string RunnerPath = @"C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1";
+        public string RunnerPath = PreflightNative.DefaultRunnerPath;
         public string ManifestFile = string.Empty;
         public string ManifestSha256 = string.Empty;
         public bool NormalWindow = false;
@@ -586,15 +785,33 @@ namespace AgentElevation
 
         private const int SW_HIDE = 0;
         private const int SW_SHOWNORMAL = 1;
+        private const int SW_SHOWMINNOACTIVE = 7;
         private const int SW_RESTORE = 9;
         private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
         private const uint SEE_MASK_NOASYNC = 0x00000100;
         private const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
-        private const uint WAIT_OBJECT_0 = 0x00000000;
         private const int ERROR_CANCELLED = 1223;
         private const int ASFW_ANY = -1;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: forms are sized from the system DPI (GetDpiForSystem) with
+        // AutoScaleMode.None, so a per-monitor context would mis-size them on a secondary monitor with a
+        // different DPI. System-aware is the safe choice: Windows bitmap-scales instead of cropping.
+        private const int DPI_CONTEXT_SYSTEM_AWARE = -2;
+        private const int MaxFramePayload = 16777216;
+
+        private static class Fonts
+        {
+            public static readonly Font Body = new Font("Segoe UI", 9.5F, FontStyle.Regular);
+            public static readonly Font Bold8 = new Font("Segoe UI", 8F, FontStyle.Bold);
+            public static readonly Font Bold9 = new Font("Segoe UI", 9F, FontStyle.Bold);
+            public static readonly Font Bold95 = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            public static readonly Font Bold105 = new Font("Segoe UI", 10.5F, FontStyle.Bold);
+            public static readonly Font Bold11 = new Font("Segoe UI", 11F, FontStyle.Bold);
+            public static readonly Font Header = new Font("Segoe UI", 12F, FontStyle.Bold);
+            public static readonly Font Mono9 = new Font("Consolas", 9F, FontStyle.Regular);
+            public static readonly Font Mono95 = new Font("Consolas", 9.5F, FontStyle.Regular);
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct SHELLEXECUTEINFOW
@@ -644,12 +861,7 @@ namespace AgentElevation
         private static extern IntPtr GetCurrentProcess();
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetProcessTimes(
-            IntPtr hProcess,
-            out long lpCreationTime,
-            out long lpExitTime,
-            out long lpKernelTime,
-            out long lpUserTime);
+        private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
@@ -666,89 +878,14 @@ namespace AgentElevation
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
 
-        private static void ApplyDarkTitleBar(Form form, DialogTheme theme)
-        {
-            if (form == null || theme == null || !theme.UseDarkChrome) return;
-            form.HandleCreated += (s, e) =>
-            {
-                try
-                {
-                    if (form.IsDisposed) return;
-                    int useDark = 1;
-                    int hr = DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
-                    if (hr != 0)
-                    {
-                        DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDark, sizeof(int));
-                    }
-                }
-                catch { }
-            };
-        }
-
-        private static void ApplyDarkControlScrollbars(Control ctrl, DialogTheme theme)
-        {
-            if (ctrl == null || theme == null || !theme.UseDarkChrome) return;
-            ctrl.HandleCreated += (s, e) =>
-            {
-                try
-                {
-                    if (!ctrl.IsDisposed)
-                    {
-                        SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null);
-                    }
-                }
-                catch { }
-            };
-        }
-
-        private static void ApplyThemedButton(Button btn, DialogTheme theme)
-        {
-            if (btn == null || theme == null) return;
-            if (theme.UseFlatButtons)
-            {
-                btn.UseVisualStyleBackColor = false;
-                btn.FlatStyle = FlatStyle.Flat;
-                btn.BackColor = theme.ButtonBackColor;
-                btn.ForeColor = theme.ButtonForeColor;
-                btn.FlatAppearance.BorderSize = 1;
-                btn.FlatAppearance.BorderColor = theme.ButtonBorderColor;
-                btn.FlatAppearance.MouseOverBackColor = theme.ButtonHoverBackColor;
-                btn.FlatAppearance.MouseDownBackColor = theme.ButtonDownBackColor;
-                btn.Paint += (s, e) =>
-                {
-                    if (!btn.Enabled)
-                    {
-                        Rectangle rect = btn.ClientRectangle;
-                        using (SolidBrush bgBrush = new SolidBrush(theme.ButtonDisabledBackColor))
-                        {
-                            e.Graphics.FillRectangle(bgBrush, rect);
-                        }
-                        if (rect.Width > 1 && rect.Height > 1)
-                        {
-                            using (Pen borderPen = new Pen(theme.ButtonDisabledBorderColor, 1F))
-                            {
-                                e.Graphics.DrawRectangle(borderPen, 0, 0, rect.Width - 1, rect.Height - 1);
-                            }
-                        }
-                        TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix;
-                        TextRenderer.DrawText(e.Graphics, btn.Text, btn.Font, rect, theme.ButtonDisabledForeColor, flags);
-                    }
-                };
-            }
-            else
-            {
-                btn.FlatStyle = FlatStyle.Standard;
-                btn.UseVisualStyleBackColor = true;
-            }
-        }
-
         private static int _dpiInitialized = 0;
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
-        private readonly Func<string, object[]> _preflightCallback;
-        private readonly Func<BrokerRequestData, string, PipeSecurity, IntPtr, int> _customUacLauncher;
+        private readonly Func<string, PreflightResult> _runnerCheck;
+        private readonly Func<PreflightResult> _sessionCheck;
+        private readonly Func<BrokerRequestData, string, PipeSecurity, IntPtr, int> _uacLauncher;
 
-        private readonly ConcurrentQueue<Dictionary<string, object>> _workQueue =
-            new ConcurrentQueue<Dictionary<string, object>>();
+        private readonly ConcurrentQueue<Dictionary<string, object>> _workQueue = new ConcurrentQueue<Dictionary<string, object>>();
         private readonly AutoResetEvent _workEvent = new AutoResetEvent(false);
         private readonly ManualResetEventSlim _doneEvent = new ManualResetEventSlim(false);
         private readonly ManualResetEventSlim _shutdownOrEofEvent = new ManualResetEventSlim(false);
@@ -758,10 +895,6 @@ namespace AgentElevation
         private readonly object _pipeLock = new object();
         private readonly object _formLock = new object();
         private IntPtr _proceedModalHwnd = IntPtr.Zero;
-        private static readonly object _stdoutLock = new object();
-        private static Stream _stdoutStream = null;
-        private static readonly UTF8Encoding _utf8NoBom = new UTF8Encoding(false);
-        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         private NamedPipeServerStream _activePipe = null;
         private Form _click1Form = null;
@@ -783,19 +916,35 @@ namespace AgentElevation
         private int _shuttingDown = 0;
         private int _reminderOpen = 0;
 
-        public BrokerEngine(
-            Func<string, object[]> preflightCallback,
-            Func<BrokerRequestData, string, PipeSecurity, IntPtr, int> customUacLauncher)
+        public BrokerEngine() : this(null, null) { }
+
+        /// <param name="runnerCheck">Full pre-flight for a runner path (default: PreflightNative.Check). When supplied it also
+        /// replaces the reminder's session-only check (called with null).</param>
+        /// <param name="uacLauncher">Replaces the ShellExecuteEx UAC launcher (test seam; default null = real UAC).</param>
+        public BrokerEngine(Func<string, PreflightResult> runnerCheck, Func<BrokerRequestData, string, PipeSecurity, IntPtr, int> uacLauncher)
         {
-            _preflightCallback = preflightCallback;
-            _customUacLauncher = customUacLauncher;
+            _runnerCheck = runnerCheck ?? PreflightNative.Check;
+            _sessionCheck = (runnerCheck != null) ? (Func<PreflightResult>)(() => runnerCheck(null)) : PreflightNative.CheckSession;
+            _uacLauncher = uacLauncher;
         }
+
+        public static Func<string, PreflightResult> ConstantPreflight(PreflightResult result)
+        {
+            return rp => result;
+        }
+
+        public static Func<BrokerRequestData, string, PipeSecurity, IntPtr, int> ConstantUacLauncher(int exitCode)
+        {
+            return (req, pipe, security, hwnd) => exitCode;
+        }
+
+        // ------------------------------------------------------------------ process helpers
 
         public static void EnsureDpiAwareness()
         {
             if (Interlocked.CompareExchange(ref _dpiInitialized, 1, 0) == 0)
             {
-                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+                try { SetProcessDpiAwarenessContext(new IntPtr(DPI_CONTEXT_SYSTEM_AWARE)); } catch { }
                 try { Application.EnableVisualStyles(); } catch { }
                 try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
             }
@@ -806,20 +955,14 @@ namespace AgentElevation
             try
             {
                 uint dpi = GetDpiForSystem();
-                if (dpi >= 96u)
-                {
-                    return dpi / 96.0F;
-                }
+                if (dpi >= 96u) return dpi / 96.0F;
             }
             catch { }
             try
             {
                 using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
                 {
-                    if (g.DpiX >= 96.0F)
-                    {
-                        return g.DpiX / 96.0F;
-                    }
+                    if (g.DpiX >= 96.0F) return g.DpiX / 96.0F;
                 }
             }
             catch { }
@@ -834,8 +977,7 @@ namespace AgentElevation
         private static int ScalePx(int px, float dpiScale)
         {
             if (px <= 0) return 0;
-            float s = (dpiScale < 1.0F) ? 1.0F : dpiScale;
-            return (int)Math.Ceiling(px * s);
+            return (int)Math.Ceiling(px * (dpiScale < 1.0F ? 1.0F : dpiScale));
         }
 
         public static long GetCurrentProcessCreationFileTime()
@@ -851,23 +993,12 @@ namespace AgentElevation
         public static string QuoteArg(string arg)
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
-            bool needs = false;
-            for (int i = 0; i < arg.Length; i++)
-            {
-                char ch = arg[i];
-                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '"')
-                {
-                    needs = true;
-                    break;
-                }
-            }
-            if (!needs) return arg;
+            if (arg.IndexOfAny(new char[] { ' ', '\t', '\n', '\r', '\v', '"' }) < 0) return arg;
             StringBuilder sb = new StringBuilder();
             sb.Append('"');
             int bs = 0;
-            for (int i = 0; i < arg.Length; i++)
+            foreach (char ch in arg)
             {
-                char ch = arg[i];
                 if (ch == '\\') { bs++; }
                 else if (ch == '"')
                 {
@@ -886,51 +1017,167 @@ namespace AgentElevation
             return sb.ToString();
         }
 
+        // ------------------------------------------------------------------ events
+
         public static void EmitJson(Dictionary<string, object> payload)
         {
-            JavaScriptSerializer ser = new JavaScriptSerializer();
-            ser.MaxJsonLength = 16777216;
-            string line = ser.Serialize(payload);
-            byte[] bytes = _utf8NoBom.GetBytes((line ?? string.Empty) + "\n");
-            lock (_stdoutLock)
-            {
-                if (_stdoutStream == null)
-                {
-                    _stdoutStream = Console.OpenStandardOutput();
-                }
-                _stdoutStream.Write(bytes, 0, bytes.Length);
-                _stdoutStream.Flush();
-            }
+            HelperIo.WriteJson(payload);
         }
 
-        private void EmitClick1Shown(string requestId, long? click1DeadlineAt)
-        {
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["event"] = "click1_shown";
-            if (!string.IsNullOrEmpty(requestId)) d["requestId"] = requestId;
-            if (click1DeadlineAt.HasValue && click1DeadlineAt.Value > 0)
-            {
-                d["click1DeadlineAt"] = click1DeadlineAt.Value;
-            }
-            EmitJson(d);
-        }
-
-        private void EmitSimpleEvent(string ev, string requestId)
+        /// <summary>Emits one JSONL event; <paramref name="kv"/> is a flat key, value, key, value... list.</summary>
+        private static void Emit(string ev, string requestId, params object[] kv)
         {
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["event"] = ev;
             if (!string.IsNullOrEmpty(requestId)) d["requestId"] = requestId;
-            EmitJson(d);
+            for (int i = 0; i + 1 < kv.Length; i += 2) d[(string)kv[i]] = kv[i + 1];
+            HelperIo.WriteJson(d);
         }
+
+        private static void EmitRunnerError(string requestId, string code, string detail)
+        {
+            Emit("runner_error", requestId, "code", code, "detail", detail);
+        }
+
+        private static void EmitPreflight(string requestId, PreflightResult pf)
+        {
+            Emit("preflight_result", requestId, "ok", pf.Ok, "code", pf.Code, "exitCode", pf.ExitCode, "detail", pf.Detail);
+        }
+
+        private void EmitClick1Decision(string requestId, string decision)
+        {
+            if (decision == "deny" || decision == "timeout") TryClaimTerminal();
+            Emit("click1_decision", requestId, "decision", decision);
+            if (decision != "proceed") _doneEvent.Set();
+        }
+
+        // ------------------------------------------------------------------ state predicates
 
         private bool TryClaimTerminal()
         {
             return Interlocked.CompareExchange(ref _terminalEmitted, 1, 0) == 0;
         }
 
+        private bool IsStopping()
+        {
+            return Volatile.Read(ref _shuttingDown) != 0 || Volatile.Read(ref _cancelled) != 0;
+        }
+
+        private static bool IsTerminalDecision(int dec)
+        {
+            return dec == DECISION_DENY || dec == DECISION_CANCEL || dec == DECISION_TIMEOUT;
+        }
+
+        /// <summary>Shutting down, cancelled, or the operator already denied / cancelled / timed out.</summary>
+        private bool IsAborted()
+        {
+            return IsStopping() || IsTerminalDecision(Volatile.Read(ref _decisionState));
+        }
+
+        // ------------------------------------------------------------------ form plumbing
+
+        private Form CurrentForm(ref Form field)
+        {
+            lock (_formLock) { return field; }
+        }
+
+        /// <summary>Marshals an action onto the form's UI thread; no-op when the form is gone.</summary>
+        private static void PostToForm(Form f, Action action)
+        {
+            if (f == null || f.IsDisposed || !f.IsHandleCreated) return;
+            try { f.BeginInvoke(action); } catch { }
+        }
+
+        private static void CloseFormAsync(Form f, Action beforeClose)
+        {
+            PostToForm(f, delegate()
+            {
+                if (beforeClose != null) beforeClose();
+                if (!f.IsDisposed)
+                {
+                    try { f.Close(); } catch { }
+                }
+            });
+        }
+
+        private void CloseClick1FormAsync()
+        {
+            CloseFormAsync(CurrentForm(ref _click1Form), delegate()
+            {
+                _allowClick1Close = true;
+                if (_countdownTimer != null)
+                {
+                    try { _countdownTimer.Stop(); } catch { }
+                }
+            });
+        }
+
+        private void CloseReminderFormAsync()
+        {
+            CloseFormAsync(CurrentForm(ref _reminderForm), null);
+        }
+
+        private static void BringToFront(Form f)
+        {
+            IntPtr h = f.Handle;
+            if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+            else if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNORMAL);
+            try
+            {
+                SetForegroundWindow(h);
+                f.Activate();
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Runs a modal form on its own STA thread: DPI awareness, build, handle creation, abort re-check under
+        /// the form lock, SW_HIDE (consumes a one-shot STARTUPINFO.wShowWindow, e.g. from Node windowsHide:true,
+        /// before Application.Run shows the form), message loop and disposal.
+        /// </summary>
+        private void StartStaModal(string threadName, Func<bool> aborted, Func<Form> build, Action<Form> register, Action onExit)
+        {
+            Thread t = new Thread(delegate()
+            {
+                Form f = null;
+                try
+                {
+                    if (aborted()) return;
+                    EnsureDpiAwareness();
+                    f = build();
+                    IntPtr hwnd = f.Handle;
+                    lock (_formLock)
+                    {
+                        if (aborted())
+                        {
+                            f.Dispose();
+                            f = null;
+                            return;
+                        }
+                        register(f);
+                    }
+                    ShowWindow(hwnd, SW_HIDE);
+                    Application.Run(f);
+                }
+                finally
+                {
+                    lock (_formLock) { register(null); }
+                    if (f != null && !f.IsDisposed)
+                    {
+                        try { f.Dispose(); } catch { }
+                    }
+                    onExit();
+                }
+            });
+            t.Name = threadName;
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
+
         public void DisposeActivePipe()
         {
-            NamedPipeServerStream pipe = null;
+            NamedPipeServerStream pipe;
             lock (_pipeLock)
             {
                 pipe = _activePipe;
@@ -939,51 +1186,6 @@ namespace AgentElevation
             if (pipe != null)
             {
                 try { pipe.Dispose(); } catch { }
-            }
-        }
-
-        private void CloseClick1FormAsync()
-        {
-            Form f;
-            lock (_formLock) { f = _click1Form; }
-            if (f != null && !f.IsDisposed && f.IsHandleCreated)
-            {
-                try
-                {
-                    f.BeginInvoke(new Action(() =>
-                    {
-                        _allowClick1Close = true;
-                        if (_countdownTimer != null)
-                        {
-                            try { _countdownTimer.Stop(); } catch { }
-                        }
-                        if (!f.IsDisposed)
-                        {
-                            try { f.Close(); } catch { }
-                        }
-                    }));
-                }
-                catch { }
-            }
-        }
-
-        private void CloseReminderFormAsync()
-        {
-            Form f;
-            lock (_formLock) { f = _reminderForm; }
-            if (f != null && !f.IsDisposed && f.IsHandleCreated)
-            {
-                try
-                {
-                    f.BeginInvoke(new Action(() =>
-                    {
-                        if (!f.IsDisposed)
-                        {
-                            try { f.Close(); } catch { }
-                        }
-                    }));
-                }
-                catch { }
             }
         }
 
@@ -1002,16 +1204,15 @@ namespace AgentElevation
             _workEvent.Set();
         }
 
+        // ------------------------------------------------------------------ stdin
+
         public void StartStdinReaderThread(TextReader customReader)
         {
-            Thread t = new Thread(() =>
+            Thread t = new Thread(delegate()
             {
                 try
                 {
                     TextReader reader = customReader ?? new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
-                    ser.MaxJsonLength = 16777216;
-
                     while (true)
                     {
                         string line = reader.ReadLine();
@@ -1023,23 +1224,13 @@ namespace AgentElevation
                         string trimmed = line.Trim();
                         if (trimmed.Length == 0) continue;
 
-                        Dictionary<string, object> msg = null;
-                        try
-                        {
-                            msg = ser.DeserializeObject(trimmed) as Dictionary<string, object>;
-                        }
-                        catch
-                        {
-                            continue;
-                        }
+                        Dictionary<string, object> msg;
+                        try { msg = HelperIo.Parse(trimmed) as Dictionary<string, object>; }
+                        catch { continue; }
                         if (msg == null) continue;
 
-                        string cmd = GetDictString(msg, "cmd");
-                        HandleStdinCommand(cmd, msg);
-                        if (Volatile.Read(ref _shuttingDown) != 0)
-                        {
-                            break;
-                        }
+                        HandleStdinCommand(GetDictString(msg, "cmd"), msg);
+                        if (Volatile.Read(ref _shuttingDown) != 0) break;
                     }
                 }
                 catch
@@ -1056,6 +1247,7 @@ namespace AgentElevation
         {
             string reqId = GetDictString(msg, "requestId");
             BrokerRequestData active = Volatile.Read(ref _activeRequest);
+            bool match = active != null && (reqId.Length == 0 || string.Equals(reqId, active.RequestId, StringComparison.Ordinal));
             switch (cmd)
             {
                 case "shutdown":
@@ -1063,13 +1255,10 @@ namespace AgentElevation
                     break;
 
                 case "start_request":
-                {
-                    BrokerRequestData parsed = ParseRequestData(msg);
-                    Interlocked.CompareExchange(ref _activeRequest, parsed, null);
+                    Interlocked.CompareExchange(ref _activeRequest, ParseRequestData(msg), null);
                     _workQueue.Enqueue(msg);
                     _workEvent.Set();
                     break;
-                }
 
                 case "show_reminder":
                     _workQueue.Enqueue(msg);
@@ -1077,98 +1266,54 @@ namespace AgentElevation
                     break;
 
                 case "approve":
-                    if (active != null && (string.IsNullOrEmpty(reqId) || string.Equals(reqId, active.RequestId, StringComparison.Ordinal)))
+                    if (match && Interlocked.CompareExchange(ref _decisionState, DECISION_PROCEED, DECISION_NONE) == DECISION_NONE)
                     {
-                        if (Interlocked.CompareExchange(ref _decisionState, DECISION_PROCEED, DECISION_NONE) == DECISION_NONE)
-                        {
-                            CloseWaitFormUpdateOnProceed(true);
-                        }
+                        CloseWaitFormUpdateOnProceed(true);
                     }
                     break;
 
                 case "deny":
-                    if (active != null && (string.IsNullOrEmpty(reqId) || string.Equals(reqId, active.RequestId, StringComparison.Ordinal)))
+                    if (match && Interlocked.CompareExchange(ref _decisionState, DECISION_DENY, DECISION_NONE) == DECISION_NONE)
                     {
-                        if (Interlocked.CompareExchange(ref _decisionState, DECISION_DENY, DECISION_NONE) == DECISION_NONE)
-                        {
-                            EmitClick1Decision(active.RequestId, "deny");
-                            CloseClick1FormAsync();
-                        }
+                        EmitClick1Decision(active.RequestId, "deny");
+                        CloseClick1FormAsync();
                     }
                     break;
 
                 case "cancel":
-                    if (active != null && (string.IsNullOrEmpty(reqId) || string.Equals(reqId, active.RequestId, StringComparison.Ordinal)))
-                    {
-                        Interlocked.Exchange(ref _cancelled, 1);
-                        Interlocked.CompareExchange(ref _decisionState, DECISION_CANCEL, DECISION_NONE);
-                        DisposeActivePipe();
-                        if (TryClaimTerminal())
-                        {
-                            EmitSimpleEvent("cancelled", active.RequestId);
-                        }
-                        CloseClick1FormAsync();
-                        _doneEvent.Set();
-                    }
+                    if (match) AbortActive(ref _cancelled, DECISION_CANCEL, "cancelled", active);
                     break;
 
                 case "kill":
-                    if (active != null && (string.IsNullOrEmpty(reqId) || string.Equals(reqId, active.RequestId, StringComparison.Ordinal)))
-                    {
-                        Interlocked.Exchange(ref _killed, 1);
-                        DisposeActivePipe();
-                        if (TryClaimTerminal())
-                        {
-                            EmitSimpleEvent("killed", active.RequestId);
-                        }
-                        CloseClick1FormAsync();
-                        _doneEvent.Set();
-                    }
+                    if (match) AbortActive(ref _killed, DECISION_NONE, "killed", active);
                     break;
             }
+        }
+
+        private void AbortActive(ref int flag, int decision, string ev, BrokerRequestData active)
+        {
+            Interlocked.Exchange(ref flag, 1);
+            Interlocked.CompareExchange(ref _decisionState, decision, DECISION_NONE);
+            DisposeActivePipe();
+            if (TryClaimTerminal()) Emit(ev, active.RequestId);
+            CloseClick1FormAsync();
+            _doneEvent.Set();
         }
 
         private void CloseWaitFormUpdateOnProceed(bool fromSidePanel)
         {
-            Form f;
-            lock (_formLock) { f = _click1Form; }
-            if (f != null && !f.IsDisposed && f.IsHandleCreated)
+            Form f = CurrentForm(ref _click1Form);
+            PostToForm(f, delegate()
             {
-                try
+                if (!f.IsDisposed && _click1ShownFired && !IsStopping() &&
+                    Interlocked.CompareExchange(ref _proceedUiHandled, 1, 0) == 0)
                 {
-                    f.BeginInvoke(new Action(() =>
-                    {
-                        if (!f.IsDisposed &&
-                            _click1ShownFired &&
-                            Volatile.Read(ref _shuttingDown) == 0 &&
-                            Volatile.Read(ref _cancelled) == 0 &&
-                            Interlocked.CompareExchange(ref _proceedUiHandled, 1, 0) == 0)
-                        {
-                            OnProceedWonOnUiThread(fromSidePanel);
-                        }
-                    }));
+                    OnProceedWonOnUiThread(fromSidePanel);
                 }
-                catch { }
-            }
+            });
         }
 
-        private void EmitClick1Decision(string requestId, string decision)
-        {
-            if (string.Equals(decision, "deny", StringComparison.Ordinal) ||
-                string.Equals(decision, "timeout", StringComparison.Ordinal))
-            {
-                TryClaimTerminal();
-            }
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["event"] = "click1_decision";
-            d["requestId"] = requestId;
-            d["decision"] = decision;
-            EmitJson(d);
-            if (!string.Equals(decision, "proceed", StringComparison.Ordinal))
-            {
-                _doneEvent.Set();
-            }
-        }
+        // ------------------------------------------------------------------ main loop
 
         public int RunMainLoop()
         {
@@ -1191,34 +1336,20 @@ namespace AgentElevation
                         hasRequest = true;
                         activeReq = Volatile.Read(ref _activeRequest) ?? ParseRequestData(msg);
                         Volatile.Write(ref _activeRequest, activeReq);
-                        bool completedImmediately;
-                        StartRequestInitialPhase(activeReq, uiDone, out completedImmediately);
-                        if (completedImmediately)
-                        {
-                            requestCompleted = true;
-                        }
+                        if (!StartRequestInitialPhase(activeReq, uiDone)) requestCompleted = true;
                     }
                     else if (cmd == "show_reminder")
                     {
                         bool startedModal = StartShowReminderPhase(msg);
                         if (!hasRequest)
                         {
-                            if (startedModal)
-                            {
-                                standaloneReminderStarted = true;
-                            }
-                            else if (Volatile.Read(ref _reminderOpen) == 0)
-                            {
-                                standaloneReminderSkipped = true;
-                            }
+                            if (startedModal) standaloneReminderStarted = true;
+                            else if (Volatile.Read(ref _reminderOpen) == 0) standaloneReminderSkipped = true;
                         }
                     }
                 }
 
-                if (Volatile.Read(ref _shuttingDown) != 0)
-                {
-                    break;
-                }
+                if (Volatile.Read(ref _shuttingDown) != 0) break;
 
                 if (hasRequest && !requestCompleted && !preUacStarted && _proceedSignal.IsSet)
                 {
@@ -1228,43 +1359,23 @@ namespace AgentElevation
 
                 if (hasRequest && !requestCompleted && _doneEvent.IsSet)
                 {
-                    bool isPreConnectCancel = (Volatile.Read(ref _cancelled) != 0 && Volatile.Read(ref _runnerConnected) == 0);
-                    if (isPreConnectCancel)
+                    if (Volatile.Read(ref _cancelled) != 0 && Volatile.Read(ref _runnerConnected) == 0)
                     {
                         if (!uiDone.IsSet) uiDone.Wait(250);
                         requestCompleted = true;
                     }
-                    else if (!preUacStarted)
+                    else if (uiDone.IsSet && (!preUacStarted || _uacDoneEvent.IsSet))
                     {
-                        if (uiDone.IsSet)
-                        {
-                            requestCompleted = true;
-                        }
-                    }
-                    else
-                    {
-                        if (_uacDoneEvent.IsSet && uiDone.IsSet)
-                        {
-                            requestCompleted = true;
-                        }
+                        requestCompleted = true;
                     }
                 }
 
-                if (requestCompleted)
+                if (requestCompleted) break;
+
+                if (!hasRequest && Volatile.Read(ref _reminderOpen) == 0 &&
+                    (standaloneReminderStarted ? _reminderClosedEvent.IsSet : standaloneReminderSkipped))
                 {
                     break;
-                }
-
-                if (!hasRequest)
-                {
-                    if (standaloneReminderStarted && _reminderClosedEvent.IsSet && Volatile.Read(ref _reminderOpen) == 0)
-                    {
-                        break;
-                    }
-                    if (!standaloneReminderStarted && standaloneReminderSkipped && Volatile.Read(ref _reminderOpen) == 0)
-                    {
-                        break;
-                    }
                 }
 
                 List<WaitHandle> waits = new List<WaitHandle>(6);
@@ -1281,7 +1392,6 @@ namespace AgentElevation
                 {
                     waits.Add(_reminderClosedEvent.WaitHandle);
                 }
-
                 WaitHandle.WaitAny(waits.ToArray());
             }
 
@@ -1290,102 +1400,48 @@ namespace AgentElevation
                 // Brief grace so caller can send shutdown or close stdin without broken-pipe race
                 _shutdownOrEofEvent.Wait(200);
             }
-            lock (_stdoutLock)
-            {
-                if (_stdoutStream != null)
-                {
-                    try { _stdoutStream.Flush(); } catch { }
-                }
-            }
+            HelperIo.Flush();
             return 0;
         }
 
-        private object[] RunPreflight(string runnerPath)
+        private static PreflightResult RunCheck(Func<PreflightResult> check)
         {
             try
             {
-                object[] res = _preflightCallback(runnerPath);
-                if (res != null && res.Length >= 4)
-                {
-                    return res;
-                }
-                return new object[] { false, "E_RUNNER_INVALID", 1204, "Preflight returned an invalid result." };
+                return check() ?? PreflightResult.RunnerInvalid("Preflight returned an invalid result.");
             }
             catch (Exception ex)
             {
-                return new object[] { false, "E_RUNNER_INVALID", 1204, "Preflight check failed: " + ex.Message };
+                return PreflightResult.RunnerInvalid("Preflight check failed: " + ex.Message);
             }
         }
 
-        private void EmitPreflightEvent(string requestId, object[] res)
-        {
-            bool ok = Convert.ToBoolean(res[0]);
-            string code = Convert.ToString(res[1]) ?? string.Empty;
-            int exitCode = Convert.ToInt32(res[2]);
-            string detail = Convert.ToString(res[3]) ?? string.Empty;
-
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["event"] = "preflight_result";
-            d["requestId"] = requestId;
-            d["ok"] = ok;
-            d["code"] = code;
-            d["exitCode"] = exitCode;
-            d["detail"] = detail;
-            EmitJson(d);
-        }
+        // ------------------------------------------------------------------ reminder
 
         private bool StartShowReminderPhase(Dictionary<string, object> msg)
         {
             string activeSummary = GetDictString(msg, "activeSummary");
             int queueCount = GetDictInt(msg, "queueCount", 1);
 
-            object[] pf = RunPreflight(null);
-            bool ok = Convert.ToBoolean(pf[0]);
-            string detail = Convert.ToString(pf[3]) ?? string.Empty;
-            if (!ok)
+            PreflightResult session = RunCheck(_sessionCheck);
+            if (!session.Ok)
             {
-                Dictionary<string, object> skip = new Dictionary<string, object>();
-                skip["event"] = "reminder_skipped";
-                skip["detail"] = detail;
-                EmitJson(skip);
+                Emit("reminder_skipped", null, "detail", session.Detail);
                 return false;
             }
-
             if (Interlocked.CompareExchange(ref _reminderOpen, 1, 0) != 0)
             {
-                Dictionary<string, object> skip = new Dictionary<string, object>();
-                skip["event"] = "reminder_skipped";
-                skip["detail"] = "Reminder modal is already open.";
-                EmitJson(skip);
+                Emit("reminder_skipped", null, "detail", "Reminder modal is already open.");
                 return false;
             }
 
             _reminderClosedEvent.Reset();
-            Thread reminderThread = new Thread(() =>
-            {
-                Form rf = null;
-                try
+            StartStaModal(
+                "BrokerReminderUi",
+                delegate() { return Volatile.Read(ref _shuttingDown) != 0; },
+                delegate()
                 {
-                    if (Volatile.Read(ref _shuttingDown) != 0)
-                    {
-                        return;
-                    }
-                    EnsureDpiAwareness();
-                    rf = BuildReminderForm(activeSummary, queueCount);
-                    IntPtr createdHwnd = rf.Handle;
-                    lock (_formLock)
-                    {
-                        if (Volatile.Read(ref _shuttingDown) != 0)
-                        {
-                            rf.Dispose();
-                            rf = null;
-                            return;
-                        }
-                        _reminderForm = rf;
-                    }
-                    // Consume any one-shot STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide:true)
-                    // before Application.Run(rf) calls ShowWindow(Handle, SW_SHOWNORMAL).
-                    ShowWindow(createdHwnd, SW_HIDE);
+                    Form rf = BuildReminderForm(activeSummary, queueCount);
                     rf.Shown += (s, e) =>
                     {
                         if (Volatile.Read(ref _shuttingDown) != 0)
@@ -1393,111 +1449,43 @@ namespace AgentElevation
                             try { rf.Close(); } catch { }
                             return;
                         }
-                        if (!IsWindowVisible(rf.Handle))
-                        {
-                            ShowWindow(rf.Handle, SW_SHOWNORMAL);
-                        }
-                        try
-                        {
-                            SetForegroundWindow(rf.Handle);
-                            rf.Activate();
-                        }
-                        catch { }
-                        EmitSimpleEvent("reminder_shown", null);
+                        BringToFront(rf);
+                        Emit("reminder_shown", null);
                     };
                     rf.FormClosed += (s, e) =>
                     {
                         Interlocked.Exchange(ref _reminderOpen, 0);
-                        if (Volatile.Read(ref _shuttingDown) == 0)
-                        {
-                            EmitSimpleEvent("reminder_dismissed", null);
-                        }
+                        if (Volatile.Read(ref _shuttingDown) == 0) Emit("reminder_dismissed", null);
                     };
-                    Application.Run(rf);
-                }
-                finally
+                    return rf;
+                },
+                delegate(Form f) { _reminderForm = f; },
+                delegate()
                 {
                     Interlocked.Exchange(ref _reminderOpen, 0);
-                    lock (_formLock) { _reminderForm = null; }
-                    if (rf != null && !rf.IsDisposed)
-                    {
-                        try { rf.Dispose(); } catch { }
-                    }
                     _reminderClosedEvent.Set();
-                }
-            });
-            reminderThread.IsBackground = true;
-            reminderThread.SetApartmentState(ApartmentState.STA);
-            reminderThread.Start();
+                });
             return true;
         }
 
-        private void ProcessShowReminder(Dictionary<string, object> msg)
+        // ------------------------------------------------------------------ request: Click-1 phase
+
+        /// <returns>true when the Click-1 UI was started; false when the request completed immediately.</returns>
+        private bool StartRequestInitialPhase(BrokerRequestData req, ManualResetEventSlim uiDone)
         {
-            bool started = StartShowReminderPhase(msg);
-            if (started)
-            {
-                while (!_reminderClosedEvent.Wait(100))
-                {
-                    if (Volatile.Read(ref _shuttingDown) != 0)
-                    {
-                        CloseReminderFormAsync();
-                        _reminderClosedEvent.Wait(500);
-                        break;
-                    }
-                }
-            }
-            if (Volatile.Read(ref _activeRequest) == null)
-            {
-                _doneEvent.Set();
-            }
-        }
+            Func<bool> finish = delegate() { _doneEvent.Set(); uiDone.Set(); return false; };
 
-        private void StartRequestInitialPhase(BrokerRequestData req, ManualResetEventSlim uiDone, out bool completedImmediately)
-        {
-            completedImmediately = false;
-            int preDec = Volatile.Read(ref _decisionState);
-            if (Volatile.Read(ref _shuttingDown) != 0 ||
-                Volatile.Read(ref _cancelled) != 0 ||
-                preDec == DECISION_DENY ||
-                preDec == DECISION_CANCEL)
-            {
-                _doneEvent.Set();
-                uiDone.Set();
-                completedImmediately = true;
-                return;
-            }
+            if (IsAborted()) return finish();
+            PreflightResult pf = RunCheck(() => _runnerCheck(req.RunnerPath));
+            if (IsStopping()) return finish();
 
-            object[] pf = RunPreflight(req.RunnerPath);
-            if (Volatile.Read(ref _shuttingDown) != 0 || Volatile.Read(ref _cancelled) != 0)
-            {
-                _doneEvent.Set();
-                uiDone.Set();
-                completedImmediately = true;
-                return;
-            }
-
-            EmitPreflightEvent(req.RequestId, pf);
-            if (!Convert.ToBoolean(pf[0]))
+            EmitPreflight(req.RequestId, pf);
+            if (!pf.Ok)
             {
                 TryClaimTerminal();
-                _doneEvent.Set();
-                uiDone.Set();
-                completedImmediately = true;
-                return;
+                return finish();
             }
-
-            int afterPfDec = Volatile.Read(ref _decisionState);
-            if (afterPfDec == DECISION_DENY ||
-                afterPfDec == DECISION_CANCEL ||
-                Volatile.Read(ref _cancelled) != 0 ||
-                Volatile.Read(ref _shuttingDown) != 0)
-            {
-                _doneEvent.Set();
-                uiDone.Set();
-                completedImmediately = true;
-                return;
-            }
+            if (IsAborted()) return finish();
 
             _proceedSignal.Reset();
             _uacDoneEvent.Set();
@@ -1505,85 +1493,39 @@ namespace AgentElevation
             _proceedUiHandled = 0;
             _click1ShownFired = false;
 
-            Thread uiThread = new Thread(() =>
-            {
-                Form f = null;
-                try
+            StartStaModal(
+                "BrokerClick1Ui",
+                IsAborted,
+                delegate() { return BuildClick1Form(req); },
+                delegate(Form f) { _click1Form = f; },
+                delegate()
                 {
-                    int dec0 = Volatile.Read(ref _decisionState);
-                    if (Volatile.Read(ref _shuttingDown) != 0 ||
-                        Volatile.Read(ref _cancelled) != 0 ||
-                        dec0 == DECISION_DENY ||
-                        dec0 == DECISION_CANCEL ||
-                        dec0 == DECISION_TIMEOUT)
-                    {
-                        return;
-                    }
-                    EnsureDpiAwareness();
-                    f = BuildClick1Form(req);
-                    IntPtr createdHwnd = f.Handle;
-                    lock (_formLock)
-                    {
-                        int dec1 = Volatile.Read(ref _decisionState);
-                        if (Volatile.Read(ref _shuttingDown) != 0 ||
-                            Volatile.Read(ref _cancelled) != 0 ||
-                            dec1 == DECISION_DENY ||
-                            dec1 == DECISION_CANCEL ||
-                            dec1 == DECISION_TIMEOUT)
-                        {
-                            _allowClick1Close = true;
-                            f.Dispose();
-                            f = null;
-                            return;
-                        }
-                        _click1Form = f;
-                    }
-                    // Consume any one-shot STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide:true)
-                    // before Application.Run(f) calls ShowWindow(Handle, SW_SHOWNORMAL).
-                    ShowWindow(createdHwnd, SW_HIDE);
-                    Application.Run(f);
-                }
-                finally
-                {
-                    lock (_formLock) { _click1Form = null; }
-                    if (f != null && !f.IsDisposed)
-                    {
-                        try { f.Dispose(); } catch { }
-                    }
                     if (!_proceedSignal.IsSet && !_doneEvent.IsSet)
                     {
-                        if (Volatile.Read(ref _decisionState) == DECISION_NONE)
+                        if (Volatile.Read(ref _decisionState) == DECISION_NONE && TryClaimTerminal())
                         {
-                            if (TryClaimTerminal())
-                            {
-                                EmitRunnerError(req.RequestId, "RUNNER_ERROR", "Click-1 UI exited unexpectedly.");
-                            }
+                            EmitRunnerError(req.RequestId, "RUNNER_ERROR", "Click-1 UI exited unexpectedly.");
                         }
                         _doneEvent.Set();
                     }
                     uiDone.Set();
-                }
-            });
-            uiThread.IsBackground = true;
-            uiThread.SetApartmentState(ApartmentState.STA);
-            uiThread.Start();
+                });
+            return true;
         }
 
         private void LaunchPreUacAndBackgroundUac(BrokerRequestData req)
         {
-            // Run preflight re-check strictly on the PowerShell main thread (safe Runspace)
             try { AllowSetForegroundWindow(ASFW_ANY); } catch { }
 
-            object[] pf2 = RunPreflight(req.RunnerPath);
-            if (Volatile.Read(ref _cancelled) != 0 || Volatile.Read(ref _shuttingDown) != 0)
+            PreflightResult pf = RunCheck(() => _runnerCheck(req.RunnerPath));
+            if (IsStopping())
             {
                 CloseClick1FormAsync();
                 _doneEvent.Set();
                 return;
             }
-
-            EmitPreflightEvent(req.RequestId, pf2);
-            if (!Convert.ToBoolean(pf2[0]) || Volatile.Read(ref _cancelled) != 0 || Volatile.Read(ref _shuttingDown) != 0)
+            EmitPreflight(req.RequestId, pf);
+            if (!pf.Ok || IsStopping())
             {
                 TryClaimTerminal();
                 CloseClick1FormAsync();
@@ -1593,66 +1535,34 @@ namespace AgentElevation
 
             _uacDoneEvent.Reset();
             IntPtr hwndForUac = _proceedModalHwnd;
+            Thread uacThread = new Thread(delegate()
+            {
+                try
+                {
+                    if (_uacLauncher != null) RunCustomLauncher(req, hwndForUac);
+                    else RunUacAndPipeLifecycle(req, hwndForUac);
+                }
+                catch (Exception ex)
+                {
+                    if (!IsStopping() && TryClaimTerminal()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", ex.Message);
+                }
+                finally
+                {
+                    CloseClick1FormAsync();
+                    _doneEvent.Set();
+                    _uacDoneEvent.Set();
+                }
+            });
+            uacThread.IsBackground = true;
+            uacThread.SetApartmentState(ApartmentState.STA);
+            uacThread.Start();
+        }
 
-            if (_customUacLauncher != null)
-            {
-                string testPipe = "ag-elev-" + Guid.NewGuid().ToString("N");
-                EmitUacStarted(req.RequestId, testPipe);
-                Thread uacThread = new Thread(() =>
-                {
-                    System.Management.Automation.Runspaces.Runspace rs = null;
-                    try
-                    {
-                        rs = System.Management.Automation.Runspaces.RunspaceFactory.CreateRunspace();
-                        rs.Open();
-                        System.Management.Automation.Runspaces.Runspace.DefaultRunspace = rs;
-                        _customUacLauncher(req, testPipe, PipeSecurityFactory.CreateHardenedPipeSecurity(), hwndForUac);
-                    }
-                    catch (Exception ex)
-                    {
-                        if (Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _shuttingDown) == 0)
-                        {
-                            if (TryClaimTerminal()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", ex.Message);
-                        }
-                    }
-                    finally
-                    {
-                        if (rs != null) { try { rs.Dispose(); } catch { } }
-                        CloseClick1FormAsync();
-                        _doneEvent.Set();
-                        _uacDoneEvent.Set();
-                    }
-                });
-                uacThread.IsBackground = true;
-                uacThread.SetApartmentState(ApartmentState.STA);
-                uacThread.Start();
-            }
-            else
-            {
-                Thread uacThread = new Thread(() =>
-                {
-                    try
-                    {
-                        RunUacAndPipeLifecycle(req, hwndForUac);
-                    }
-                    catch (Exception ex)
-                    {
-                        if (Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _shuttingDown) == 0)
-                        {
-                            if (TryClaimTerminal()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", ex.Message);
-                        }
-                        CloseClick1FormAsync();
-                        _doneEvent.Set();
-                    }
-                    finally
-                    {
-                        _uacDoneEvent.Set();
-                    }
-                });
-                uacThread.IsBackground = true;
-                uacThread.SetApartmentState(ApartmentState.STA);
-                uacThread.Start();
-            }
+        private void RunCustomLauncher(BrokerRequestData req, IntPtr modalHwnd)
+        {
+            string pipeName = "ag-elev-" + Guid.NewGuid().ToString("N");
+            Emit("uac_started", req.RequestId, "pipeName", pipeName);
+            _uacLauncher(req, pipeName, PipeSecurityFactory.CreateHardenedPipeSecurity(), modalHwnd);
         }
 
         private static void SendWinRtToastBestEffort(string reason)
@@ -1668,8 +1578,7 @@ namespace AgentElevation
                 string bodyRaw = string.IsNullOrEmpty(reason)
                     ? "Windows UAC approval prompt is ready on your desktop."
                     : "Windows UAC approval prompt is ready (" + reason + ").";
-                string body = System.Security.SecurityElement.Escape(bodyRaw);
-                string xml = "<toast><visual><binding template='ToastGeneric'><text>" + title + "</text><text>" + body + "</text></binding></visual></toast>";
+                string xml = "<toast><visual><binding template='ToastGeneric'><text>" + title + "</text><text>" + System.Security.SecurityElement.Escape(bodyRaw) + "</text></binding></visual></toast>";
 
                 object doc = Activator.CreateInstance(tXml);
                 System.Reflection.MethodInfo mLoad = tXml.GetMethod("LoadXml", new Type[] { typeof(string) });
@@ -1697,57 +1606,38 @@ namespace AgentElevation
             if (_denyButton != null) _denyButton.Enabled = false;
             if (_statusLabel != null) _statusLabel.Text = "Waiting for Windows UAC...";
 
-            Form f;
-            lock (_formLock) { f = _click1Form; }
+            Form f = CurrentForm(ref _click1Form);
             IntPtr modalHwnd = IntPtr.Zero;
             if (f != null && !f.IsDisposed)
             {
                 modalHwnd = f.Handle;
                 f.TopMost = false;
-                if (fromSidePanel)
-                {
-                    try
-                    {
-                        if (IsIconic(modalHwnd)) ShowWindow(modalHwnd, SW_RESTORE);
-                        SetForegroundWindow(modalHwnd);
-                        f.Activate();
-                    }
-                    catch { }
-                }
+                if (fromSidePanel) BringToFront(f);
             }
 
             BrokerRequestData proceedReq = _activeRequest;
-            if (proceedReq == null)
-            {
-                return;
-            }
+            if (proceedReq == null) return;
 
             if (fromSidePanel)
             {
-                string rsn = proceedReq.Reason;
-                Thread toastThread = new Thread(() =>
-                {
-                    SendWinRtToastBestEffort(rsn);
-                });
+                string reason = proceedReq.Reason;
+                Thread toastThread = new Thread(() => SendWinRtToastBestEffort(reason));
                 toastThread.IsBackground = true;
                 toastThread.Start();
             }
 
             EmitClick1Decision(proceedReq.RequestId, "proceed");
 
-            // Signal the main PowerShell thread to run pre-flight re-check and spawn STA UAC/Pipe thread
+            // Signal the main loop to run the pre-flight re-check and spawn the STA UAC/pipe thread
             _proceedModalHwnd = modalHwnd;
             _proceedSignal.Set();
         }
 
+        // ------------------------------------------------------------------ UAC + pipe lifecycle
+
         private void RunUacAndPipeLifecycle(BrokerRequestData req, IntPtr modalHwnd)
         {
-            if (Volatile.Read(ref _cancelled) != 0 || Volatile.Read(ref _shuttingDown) != 0)
-            {
-                CloseClick1FormAsync();
-                _doneEvent.Set();
-                return;
-            }
+            if (IsStopping()) return;
 
             string pipeName = "ag-elev-" + Guid.NewGuid().ToString("N");
             NamedPipeServerStream pipeServer = null;
@@ -1758,29 +1648,24 @@ namespace AgentElevation
                 pipeServer = PipeSecurityFactory.CreateHardenedServer(pipeName);
                 lock (_pipeLock)
                 {
-                    if (Volatile.Read(ref _cancelled) != 0 || Volatile.Read(ref _shuttingDown) != 0)
+                    if (IsStopping())
                     {
                         pipeServer.Dispose();
-                        pipeServer = null;
-                        CloseClick1FormAsync();
-                        _doneEvent.Set();
                         return;
                     }
                     _activePipe = pipeServer;
                 }
 
-                EmitUacStarted(req.RequestId, pipeName);
+                Emit("uac_started", req.RequestId, "pipeName", pipeName);
 
-                int callerPid = Process.GetCurrentProcess().Id;
-                long callerStart = GetCurrentProcessCreationFileTime();
                 string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
                 string parameters = string.Format(
                     CultureInfo.InvariantCulture,
                     "-NoProfile -InputFormat None -OutputFormat Text -ExecutionPolicy Bypass -File {0} -PipeName {1} -CallerPid {2} -CallerStart {3} -ManifestFile {4} -ManifestSha256 {5}",
                     QuoteArg(req.RunnerPath),
                     QuoteArg(pipeName),
-                    callerPid,
-                    callerStart,
+                    Process.GetCurrentProcess().Id,
+                    GetCurrentProcessCreationFileTime(),
                     QuoteArg(req.ManifestFile),
                     QuoteArg(req.ManifestSha256));
 
@@ -1792,167 +1677,92 @@ namespace AgentElevation
                 sei.lpFile = psExe;
                 sei.lpParameters = parameters;
                 sei.lpDirectory = Environment.SystemDirectory;
-                sei.nShow = req.NormalWindow ? 1 : 7;
+                sei.nShow = req.NormalWindow ? SW_SHOWNORMAL : SW_SHOWMINNOACTIVE;
 
                 bool launched = ShellExecuteExW(ref sei);
                 hProcess = sei.hProcess;
-
                 if (!launched)
                 {
                     int winErr = Marshal.GetLastWin32Error();
                     DisposeActivePipe();
-                    if (Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _shuttingDown) == 0)
+                    if (!IsStopping() && TryClaimTerminal())
                     {
-                        if (winErr == ERROR_CANCELLED)
-                        {
-                            if (TryClaimTerminal()) EmitSimpleEvent("uac_denied", req.RequestId);
-                        }
-                        else
-                        {
-                            if (TryClaimTerminal()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", "ShellExecuteExW failed with Win32 error " + winErr);
-                        }
+                        if (winErr == ERROR_CANCELLED) Emit("uac_denied", req.RequestId);
+                        else EmitRunnerError(req.RequestId, "RUNNER_ERROR", "ShellExecuteExW failed with Win32 error " + winErr);
                     }
-                    CloseClick1FormAsync();
-                    _doneEvent.Set();
                     return;
                 }
 
-                // Race WaitForConnectionAsync ONLY against sei.hProcess pre-connect exit (or cancel disposal)
-                Task connectTask = pipeServer.WaitForConnectionAsync();
-                bool connected = false;
+                // Race the pipe connect ONLY against pre-connect exit of the elevated process (or cancel disposal).
+                IAsyncResult connectAr = pipeServer.BeginWaitForConnection(null, null);
                 bool preconnectExited = false;
-
-                if (hProcess != IntPtr.Zero)
+                NonOwningWaitHandle processHandle = (hProcess != IntPtr.Zero) ? new NonOwningWaitHandle(hProcess) : null;
+                try
                 {
-                    TaskCompletionSource<bool> procExitedTcs = new TaskCompletionSource<bool>();
-                    NonOwningWaitHandle waitHandle = new NonOwningWaitHandle(hProcess);
-                    RegisteredWaitHandle reg = null;
-                    try
-                    {
-                        reg = ThreadPool.RegisterWaitForSingleObject(
-                            waitHandle,
-                            (state, timedOut) => procExitedTcs.TrySetResult(true),
-                            null,
-                            Timeout.Infinite,
-                            true);
-
-                        Task winner = Task.WhenAny(connectTask, procExitedTcs.Task).GetAwaiter().GetResult();
-                        if (winner == connectTask)
-                        {
-                            try
-                            {
-                                connectTask.GetAwaiter().GetResult();
-                                connected = pipeServer.IsConnected;
-                            }
-                            catch
-                            {
-                                connected = false;
-                            }
-                        }
-                        else
-                        {
-                            // Process exited; allow tiny grace in case connect completed concurrently
-                            try
-                            {
-                                if (connectTask.Wait(50))
-                                {
-                                    connected = pipeServer.IsConnected;
-                                }
-                                else
-                                {
-                                    preconnectExited = true;
-                                }
-                            }
-                            catch
-                            {
-                                connected = false;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (reg != null) try { reg.Unregister(null); } catch { }
-                        waitHandle.Dispose();
-                    }
+                    WaitHandle[] waits = (processHandle != null)
+                        ? new WaitHandle[] { connectAr.AsyncWaitHandle, processHandle }
+                        : new WaitHandle[] { connectAr.AsyncWaitHandle };
+                    // Process exited first: allow a tiny grace in case the connect completed concurrently.
+                    preconnectExited = (WaitHandle.WaitAny(waits) == 1) && !connectAr.AsyncWaitHandle.WaitOne(50);
                 }
-                else
+                finally
+                {
+                    if (processHandle != null) processHandle.Dispose();
+                }
+
+                bool connected = false;
+                if (!preconnectExited)
                 {
                     try
                     {
-                        connectTask.GetAwaiter().GetResult();
+                        pipeServer.EndWaitForConnection(connectAr);
                         connected = pipeServer.IsConnected;
                     }
-                    catch
-                    {
-                        connected = false;
-                    }
+                    catch { }
                 }
 
                 if (!connected)
                 {
                     DisposeActivePipe();
-                    if (preconnectExited && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _shuttingDown) == 0)
+                    if (preconnectExited && !IsStopping())
                     {
-                        int preCode = 1204;
-                        if (hProcess != IntPtr.Zero)
-                        {
-                            uint rawExit = 0;
-                            if (GetExitCodeProcess(hProcess, out rawExit))
-                            {
-                                preCode = unchecked((int)rawExit);
-                            }
-                        }
-                        if (TryClaimTerminal())
-                        {
-                            Dictionary<string, object> d = new Dictionary<string, object>();
-                            d["event"] = "runner_preconnect_exit";
-                            d["requestId"] = req.RequestId;
-                            d["exitCode"] = preCode;
-                            EmitJson(d);
-                        }
+                        uint rawExit;
+                        int preCode = (hProcess != IntPtr.Zero && GetExitCodeProcess(hProcess, out rawExit)) ? unchecked((int)rawExit) : 1204;
+                        if (TryClaimTerminal()) Emit("runner_preconnect_exit", req.RequestId, "exitCode", preCode);
                     }
-                    CloseClick1FormAsync();
-                    _doneEvent.Set();
                     return;
                 }
 
                 Interlocked.Exchange(ref _runnerConnected, 1);
-                EmitSimpleEvent("runner_connected", req.RequestId);
+                Emit("runner_connected", req.RequestId);
                 CloseClick1FormAsync();
-
                 PumpPipeStreamToEof(pipeServer, req.RequestId, hProcess);
             }
             finally
             {
                 DisposeActivePipe();
-                if (hProcess != IntPtr.Zero)
-                {
-                    CloseHandle(hProcess);
-                }
+                if (hProcess != IntPtr.Zero) CloseHandle(hProcess);
                 CloseClick1FormAsync();
                 _doneEvent.Set();
             }
         }
 
-        private void EmitUacStarted(string requestId, string pipeName)
+        private static bool ReadExact(Stream s, byte[] buf, int count)
         {
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["event"] = "uac_started";
-            d["requestId"] = requestId;
-            d["pipeName"] = pipeName;
-            EmitJson(d);
+            int total = 0;
+            while (total < count)
+            {
+                int n = s.Read(buf, total, count - total);
+                if (n <= 0) return false;
+                total += n;
+            }
+            return true;
         }
 
-        private void EmitRunnerError(string requestId, string code, string detail)
-        {
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["event"] = "runner_error";
-            d["requestId"] = requestId;
-            d["code"] = code;
-            d["detail"] = detail;
-            EmitJson(d);
-        }
-
+        /// <summary>
+        /// Pumps runner frames (type byte + LE uint32 length + payload) to JSONL events until EOF and returns
+        /// the final exit code (1201 cancelled/shutdown, 1207 killed, 1204 runner error / broken pipe, 1205 SHA mismatch).
+        /// </summary>
         public int PumpPipeStreamToEof(Stream pipeStream, string requestId, IntPtr hProcess)
         {
             bool hasFrameExit = false;
@@ -1964,96 +1774,50 @@ namespace AgentElevation
             byte[] hdr = new byte[5];
             try
             {
-                while (true)
+                while (ReadExact(pipeStream, hdr, 5))
                 {
-                    int hdrRead = ReadExactOrEofAsync(pipeStream, hdr, 0, 5).GetAwaiter().GetResult();
-                    if (hdrRead == 0)
-                    {
-                        break; // Clean EOF
-                    }
-                    if (hdrRead < 5)
-                    {
-                        break; // Truncated header on EOF
-                    }
-
                     byte frameType = hdr[0];
-                    uint payloadLenU = (uint)hdr[1]
-                        | ((uint)hdr[2] << 8)
-                        | ((uint)hdr[3] << 16)
-                        | ((uint)hdr[4] << 24);
-
-                    if (payloadLenU > 16777216u)
+                    uint payloadLenU = BitConverter.ToUInt32(hdr, 1);
+                    if (payloadLenU > MaxFramePayload)
                     {
                         throw new InvalidDataException("Frame payload length exceeds 16 MiB: " + payloadLenU);
                     }
-
-                    int payloadLen = unchecked((int)payloadLenU);
-                    byte[] payload = (payloadLen > 0) ? new byte[payloadLen] : new byte[0];
-                    if (payloadLen > 0)
-                    {
-                        int bodyRead = ReadExactOrEofAsync(pipeStream, payload, 0, payloadLen).GetAwaiter().GetResult();
-                        if (bodyRead < payloadLen)
-                        {
-                            break; // Unexpected EOF mid-frame
-                        }
-                    }
+                    byte[] payload = new byte[(int)payloadLenU];
+                    if (payload.Length > 0 && !ReadExact(pipeStream, payload, payload.Length)) break; // EOF mid-frame
 
                     switch (frameType)
                     {
-                        case 0:
-                            // Heartbeat
-                            break;
                         case 1:
-                            {
-                                string txt = Encoding.UTF8.GetString(payload);
-                                Dictionary<string, object> d = new Dictionary<string, object>();
-                                d["event"] = "stdout";
-                                d["requestId"] = requestId;
-                                d["text"] = txt;
-                                EmitJson(d);
-                                break;
-                            }
                         case 2:
-                            {
-                                string txt = Encoding.UTF8.GetString(payload);
-                                Dictionary<string, object> d = new Dictionary<string, object>();
-                                d["event"] = "stderr";
-                                d["requestId"] = requestId;
-                                d["text"] = txt;
-                                EmitJson(d);
-                                break;
-                            }
+                            Emit(frameType == 1 ? "stdout" : "stderr", requestId, "text", Encoding.UTF8.GetString(payload));
+                            break;
                         case 3:
-                            if (payloadLen >= 4)
+                            if (payload.Length >= 4)
                             {
-                                uint u = (uint)payload[0]
-                                    | ((uint)payload[1] << 8)
-                                    | ((uint)payload[2] << 16)
-                                    | ((uint)payload[3] << 24);
-                                frameExitCode = unchecked((int)u);
+                                frameExitCode = BitConverter.ToInt32(payload, 0);
                                 hasFrameExit = true;
                             }
                             break;
                         case 4:
                             {
                                 string rawErr = Encoding.UTF8.GetString(payload);
-                                string eCode = "RUNNER_ERROR";
-                                string eDetail = rawErr;
-                                if (rawErr.StartsWith("SHA256_MISMATCH:", StringComparison.Ordinal))
+                                string code = "RUNNER_ERROR";
+                                string detail = rawErr;
+                                foreach (string known in new string[] { "SHA256_MISMATCH", "RUNNER_ERROR" })
                                 {
-                                    eCode = "SHA256_MISMATCH";
-                                    eDetail = rawErr.Substring("SHA256_MISMATCH:".Length);
-                                }
-                                else if (rawErr.StartsWith("RUNNER_ERROR:", StringComparison.Ordinal))
-                                {
-                                    eCode = "RUNNER_ERROR";
-                                    eDetail = rawErr.Substring("RUNNER_ERROR:".Length);
+                                    if (rawErr.StartsWith(known + ":", StringComparison.Ordinal))
+                                    {
+                                        code = known;
+                                        detail = rawErr.Substring(known.Length + 1);
+                                        break;
+                                    }
                                 }
                                 hasErrorFrame = true;
-                                errorCode = eCode;
-                                EmitRunnerError(requestId, eCode, eDetail);
+                                errorCode = code;
+                                EmitRunnerError(requestId, code, detail);
                                 break;
                             }
+                        // case 0: heartbeat
                     }
                 }
             }
@@ -2066,17 +1830,15 @@ namespace AgentElevation
                 pipeBroken = true;
             }
 
-            if (Volatile.Read(ref _killed) != 0 || Volatile.Read(ref _cancelled) != 0 || Volatile.Read(ref _shuttingDown) != 0)
-            {
-                return (Volatile.Read(ref _killed) != 0) ? 1207 : 1201;
-            }
+            if (Volatile.Read(ref _killed) != 0) return 1207;
+            if (IsStopping()) return 1201;
 
             bool hasProcExit = false;
             int procExit = 0;
             if (hProcess != IntPtr.Zero)
             {
                 WaitForSingleObject(hProcess, 10000);
-                uint rawProcExit = 0;
+                uint rawProcExit;
                 if (GetExitCodeProcess(hProcess, out rawProcExit))
                 {
                     procExit = unchecked((int)rawProcExit);
@@ -2085,58 +1847,160 @@ namespace AgentElevation
             }
 
             int finalExit;
-            if (hasFrameExit)
-            {
-                finalExit = frameExitCode;
-            }
-            else if (hasErrorFrame)
-            {
-                if (string.Equals(errorCode, "SHA256_MISMATCH", StringComparison.Ordinal))
-                {
-                    finalExit = 1205;
-                }
-                else if (hasProcExit)
-                {
-                    finalExit = procExit;
-                }
-                else
-                {
-                    finalExit = 1204;
-                }
-            }
-            else if (hasProcExit)
-            {
-                finalExit = procExit;
-            }
-            else
-            {
-                finalExit = pipeBroken ? 1204 : 0;
-            }
+            if (hasFrameExit) finalExit = frameExitCode;
+            else if (hasErrorFrame && errorCode == "SHA256_MISMATCH") finalExit = 1205;
+            else if (hasProcExit) finalExit = procExit;
+            else finalExit = (hasErrorFrame || pipeBroken) ? 1204 : 0;
 
-            if (TryClaimTerminal())
-            {
-                Dictionary<string, object> ex = new Dictionary<string, object>();
-                ex["event"] = "exit";
-                ex["requestId"] = requestId;
-                ex["exitCode"] = finalExit;
-                EmitJson(ex);
-            }
+            if (TryClaimTerminal()) Emit("exit", requestId, "exitCode", finalExit);
             return finalExit;
         }
 
-        private static async Task<int> ReadExactOrEofAsync(Stream s, byte[] buf, int offset, int count)
+        // ------------------------------------------------------------------ WinForms factories
+
+        private static void ApplyDarkTitleBar(Form form, DialogTheme theme)
         {
-            int total = 0;
-            while (total < count)
+            if (!theme.IsDark) return;
+            form.HandleCreated += (s, e) =>
             {
-                int n = await s.ReadAsync(buf, offset + total, count - total).ConfigureAwait(false);
-                if (n <= 0)
+                try
                 {
-                    return total;
+                    if (form.IsDisposed) return;
+                    int useDark = 1;
+                    if (DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int)) != 0)
+                    {
+                        DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDark, sizeof(int));
+                    }
                 }
-                total += n;
+                catch { }
+            };
+        }
+
+        private static void ApplyDarkControlScrollbars(Control ctrl, DialogTheme theme)
+        {
+            if (!theme.IsDark) return;
+            ctrl.HandleCreated += (s, e) =>
+            {
+                try
+                {
+                    if (!ctrl.IsDisposed) SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null);
+                }
+                catch { }
+            };
+        }
+
+        private static void ApplyThemedButton(Button btn, DialogTheme theme)
+        {
+            if (!theme.IsDark)
+            {
+                btn.FlatStyle = FlatStyle.Standard;
+                btn.UseVisualStyleBackColor = true;
+                return;
             }
-            return total;
+            btn.UseVisualStyleBackColor = false;
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.BackColor = theme.ButtonBackColor;
+            btn.ForeColor = theme.ButtonForeColor;
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = theme.ButtonBorderColor;
+            btn.FlatAppearance.MouseOverBackColor = theme.ButtonHoverBackColor;
+            btn.FlatAppearance.MouseDownBackColor = theme.ButtonDownBackColor;
+            btn.Paint += (s, e) =>
+            {
+                if (btn.Enabled) return;
+                Rectangle rect = btn.ClientRectangle;
+                using (SolidBrush bgBrush = new SolidBrush(theme.ButtonDisabledBackColor))
+                {
+                    e.Graphics.FillRectangle(bgBrush, rect);
+                }
+                if (rect.Width > 1 && rect.Height > 1)
+                {
+                    using (Pen borderPen = new Pen(theme.ButtonDisabledBorderColor, 1F))
+                    {
+                        e.Graphics.DrawRectangle(borderPen, 0, 0, rect.Width - 1, rect.Height - 1);
+                    }
+                }
+                TextRenderer.DrawText(e.Graphics, btn.Text, btn.Font, rect, theme.ButtonDisabledForeColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix);
+            };
+        }
+
+        private static Form NewThemedForm(string name, string title, DialogTheme theme)
+        {
+            Form form = new Form();
+            form.SuspendLayout();
+            form.Name = name;
+            form.Text = title;
+            form.TopMost = true;
+            form.AutoScaleMode = AutoScaleMode.None;
+            form.StartPosition = FormStartPosition.CenterScreen;
+            form.MinimizeBox = false;
+            form.Font = Fonts.Body;
+            form.BackColor = theme.FormBackColor;
+            form.ForeColor = theme.FormForeColor;
+            ApplyDarkTitleBar(form, theme);
+            return form;
+        }
+
+        /// <summary>Auto-sizing label; UseCompatibleTextRendering is set here because tests build forms without EnsureDpiAwareness.</summary>
+        private static Label NewLabel(string name, string text, Color fore, Padding margin, Font font, int maxWidth)
+        {
+            Label l = new Label();
+            l.UseCompatibleTextRendering = false;
+            l.Name = name;
+            l.Text = text;
+            l.ForeColor = fore;
+            l.AutoSize = true;
+            l.Margin = margin;
+            if (font != null) l.Font = font;
+            if (maxWidth > 0) l.MaximumSize = new Size(maxWidth, 0);
+            return l;
+        }
+
+        private static Button NewButton(string name, string text, Size minSize, Padding padding, DialogTheme theme)
+        {
+            Button b = new Button();
+            b.UseCompatibleTextRendering = false;
+            b.Name = name;
+            b.Text = text;
+            b.AutoSize = true;
+            b.MinimumSize = minSize;
+            b.Padding = padding;
+            ApplyThemedButton(b, theme);
+            return b;
+        }
+
+        private static void ParseTrackSpec(string spec, Action<SizeType, float> add)
+        {
+            foreach (string token in spec.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (token == "a") add(SizeType.AutoSize, 0F);
+                else if (token == "*") add(SizeType.Percent, 100F);
+                else add(SizeType.Absolute, int.Parse(token, CultureInfo.InvariantCulture));
+            }
+        }
+
+        /// <summary>
+        /// Layout table from compact track specs: "a" = auto, "*" = 100%, a number = absolute px
+        /// (e.g. cols "4 *", rows "a a *"). <paramref name="autoSize"/> null = fixed size.
+        /// </summary>
+        private static TableLayoutPanel NewAutoTable(string name, DockStyle dock, AutoSizeMode? autoSize, Padding margin, string cols, string rows)
+        {
+            TableLayoutPanel t = new TableLayoutPanel();
+            t.SuspendLayout();
+            t.Name = name;
+            t.Dock = dock;
+            t.Margin = margin;
+            if (autoSize.HasValue)
+            {
+                t.AutoSize = true;
+                t.AutoSizeMode = autoSize.Value;
+            }
+            ParseTrackSpec(cols, (type, v) => t.ColumnStyles.Add(new ColumnStyle(type, v)));
+            ParseTrackSpec(rows, (type, v) => t.RowStyles.Add(new RowStyle(type, v)));
+            t.ColumnCount = t.ColumnStyles.Count;
+            t.RowCount = t.RowStyles.Count;
+            return t;
         }
 
         public static string FormatSha256Grouped(string sha)
@@ -2155,17 +2019,12 @@ namespace AgentElevation
         {
             string actor;
             if (req.IsSubagent)
-            {
                 actor = string.IsNullOrEmpty(req.AttributionRole) ? "Subagent" : "Subagent (" + req.AttributionRole + ")";
-            }
             else if (!string.IsNullOrEmpty(req.AttributionAgentLabel))
-            {
                 actor = req.AttributionAgentLabel;
-            }
             else
-            {
                 actor = "Main Agent";
-            }
+
             List<string> meta = new List<string>();
             if (!string.IsNullOrEmpty(req.ConversationId)) meta.Add("conv " + req.ConversationId);
             if (!string.IsNullOrEmpty(req.StepIndex)) meta.Add("step " + req.StepIndex);
@@ -2175,58 +2034,39 @@ namespace AgentElevation
             return actor + wsStr + metaStr + " wants to execute elevated:";
         }
 
-        public Form BuildClick1Form(BrokerRequestData req)
+        private static string FormatCountdown(int sec)
         {
-            return BuildClick1FormWithScale(req, GetSystemDpiScale(), null);
+            if (sec < 0) sec = 0;
+            return string.Format(CultureInfo.InvariantCulture, "Auto-cancels in {0:D2}:{1:D2}", sec / 60, sec % 60);
         }
 
-        public Form BuildClick1Form(BrokerRequestData req, DialogTheme theme)
+        private static Label AddMetaRow(TableLayoutPanel panel, int row, string key, string val, Font valFont, float dpiScale, DialogTheme theme, out Label keyLabel)
         {
-            return BuildClick1FormWithScale(req, GetSystemDpiScale(), theme);
+            Func<int, int> S = delegate(int px) { return ScalePx(px, dpiScale); };
+            string idx = row.ToString(CultureInfo.InvariantCulture);
+            keyLabel = NewLabel("metaKey_" + idx, key, theme.MutedForeColor, new Padding(0, S(2), S(10), S(2)), Fonts.Bold9, 0);
+            Label vLbl = NewLabel("metaVal_" + idx, val, theme.FormForeColor, new Padding(0, S(2), 0, S(2)), valFont, S(580));
+            panel.Controls.Add(keyLabel, 0, row);
+            panel.Controls.Add(vLbl, 1, row);
+            return vLbl;
         }
 
-        public Form BuildClick1FormWithScale(BrokerRequestData req, float dpiScale)
+        /// <summary>Click-1 approval form. <paramref name="theme"/> null = system theme; <paramref name="dpiScale"/> 0 = system DPI.</summary>
+        public Form BuildClick1Form(BrokerRequestData req, DialogTheme theme = null, float dpiScale = 0F)
         {
-            return BuildClick1FormWithScale(req, dpiScale, null);
-        }
-
-        public Form BuildClick1FormWithScale(BrokerRequestData req, float dpiScale, DialogTheme theme)
-        {
-            DialogTheme effectiveTheme = theme ?? DialogTheme.ResolveSystem();
-            float effectiveScale = (dpiScale < 1.0F) ? 1.0F : dpiScale;
-            Func<int, int> S = delegate(int px) { return ScalePx(px, effectiveScale); };
+            DialogTheme t = theme ?? DialogTheme.ResolveSystem();
+            float scale = (dpiScale > 0F) ? dpiScale : GetSystemDpiScale();
+            Func<int, int> S = delegate(int px) { return ScalePx(px, scale); };
 
             _allowClick1Close = false;
             _countdownTimer = null;
 
-            Form form = new Form();
-            form.SuspendLayout();
-            form.Name = "Click1Form";
-            form.Text = "Elevation Request — Google Antigravity";
-            form.TopMost = true;
-            form.AutoScaleMode = AutoScaleMode.None;
-            form.StartPosition = FormStartPosition.CenterScreen;
+            Padding none = new Padding(0);
+            Form form = NewThemedForm("Click1Form", "Elevation Request — Google Antigravity", t);
             form.MinimumSize = new Size(S(680), S(560));
-            form.MinimizeBox = false;
-            form.ShowInTaskbar = true;
-            form.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
-            form.BackColor = effectiveTheme.FormBackColor;
-            form.ForeColor = effectiveTheme.FormForeColor;
-            ApplyDarkTitleBar(form, effectiveTheme);
 
-            TableLayoutPanel root = new TableLayoutPanel();
-            root.SuspendLayout();
-            root.Name = "root";
-            root.Dock = DockStyle.Fill;
+            TableLayoutPanel root = NewAutoTable("root", DockStyle.Fill, null, none, "*", "a a * a a");
             root.Padding = new Padding(S(14));
-            root.ColumnCount = 1;
-            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            root.RowCount = 5;
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 0: topScrollHost (Header + Attribution + ReasonBanner + Meta)
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 1: Preview label
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); // 2: Script preview box
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 3: Status + Countdown
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 4: Buttons
 
             Panel topScrollHost = new Panel();
             topScrollHost.SuspendLayout();
@@ -2234,171 +2074,72 @@ namespace AgentElevation
             topScrollHost.Dock = DockStyle.Fill;
             topScrollHost.AutoSize = true;
             topScrollHost.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            topScrollHost.Margin = new Padding(0);
-            ApplyDarkControlScrollbars(topScrollHost, effectiveTheme);
+            topScrollHost.Margin = none;
+            ApplyDarkControlScrollbars(topScrollHost, t);
 
-            TableLayoutPanel topPanel = new TableLayoutPanel();
-            topPanel.SuspendLayout();
-            topPanel.Name = "topPanel";
-            topPanel.Dock = DockStyle.Top;
-            topPanel.AutoSize = true;
-            topPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            topPanel.Margin = new Padding(0);
-            topPanel.ColumnCount = 1;
-            topPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            topPanel.RowCount = 4;
-            topPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 0: lblHeader
-            topPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 1: lblAttr
-            topPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 2: reasonBanner
-            topPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 3: metaPanel
+            TableLayoutPanel topPanel = NewAutoTable("topPanel", DockStyle.Top, AutoSizeMode.GrowAndShrink, none, "*", "a a a a");
 
-            Label lblHeader = new Label();
-            lblHeader.UseCompatibleTextRendering = false;
-            lblHeader.Name = "lblHeader";
-            lblHeader.Text = "Elevation Request — Google Antigravity";
-            lblHeader.Font = new Font("Segoe UI", 12F, FontStyle.Bold);
-            lblHeader.ForeColor = effectiveTheme.FormForeColor;
-            lblHeader.AutoSize = true;
-            lblHeader.Margin = new Padding(0, 0, 0, S(6));
+            Label lblHeader = NewLabel("lblHeader", "Elevation Request — Google Antigravity", t.FormForeColor, new Padding(0, 0, 0, S(6)), Fonts.Header, 0);
             topPanel.Controls.Add(lblHeader, 0, 0);
-
-            Label lblAttr = new Label();
-            lblAttr.UseCompatibleTextRendering = false;
-            lblAttr.Name = "lblAttr";
-            lblAttr.Text = BuildAttributionLine(req);
-            lblAttr.ForeColor = effectiveTheme.MutedForeColor;
-            lblAttr.AutoSize = true;
-            lblAttr.MaximumSize = new Size(S(730), 0);
-            lblAttr.Margin = new Padding(0, 0, 0, S(8));
+            Label lblAttr = NewLabel("lblAttr", BuildAttributionLine(req), t.MutedForeColor, new Padding(0, 0, 0, S(8)), null, S(730));
             topPanel.Controls.Add(lblAttr, 0, 1);
 
-            TableLayoutPanel reasonBanner = new TableLayoutPanel();
-            reasonBanner.SuspendLayout();
-            reasonBanner.Name = "reasonBanner";
-            reasonBanner.Dock = DockStyle.Top;
-            reasonBanner.AutoSize = true;
-            reasonBanner.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            reasonBanner.Margin = new Padding(0, 0, 0, S(10));
-            reasonBanner.Padding = new Padding(0);
+            TableLayoutPanel reasonBanner = NewAutoTable("reasonBanner", DockStyle.Top, AutoSizeMode.GrowAndShrink, new Padding(0, 0, 0, S(10)), S(4) + " *", "a");
             reasonBanner.CellBorderStyle = TableLayoutPanelCellBorderStyle.None;
-            reasonBanner.ColumnCount = 2;
-            reasonBanner.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(4)));
-            reasonBanner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            reasonBanner.RowCount = 1;
-            reasonBanner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
             Panel reasonAccent = new Panel();
             reasonAccent.Name = "reasonAccent";
             reasonAccent.Dock = DockStyle.Fill;
-            reasonAccent.BackColor = effectiveTheme.ReasonAccentColor;
-            reasonAccent.Margin = new Padding(0);
+            reasonAccent.BackColor = t.ReasonAccentColor;
+            reasonAccent.Margin = none;
             reasonBanner.Controls.Add(reasonAccent, 0, 0);
 
-            TableLayoutPanel reasonContent = new TableLayoutPanel();
-            reasonContent.SuspendLayout();
-            reasonContent.Name = "reasonContent";
-            reasonContent.Dock = DockStyle.Fill;
-            reasonContent.AutoSize = true;
-            reasonContent.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            reasonContent.BackColor = effectiveTheme.ReasonBannerBackColor;
+            TableLayoutPanel reasonContent = NewAutoTable("reasonContent", DockStyle.Fill, AutoSizeMode.GrowAndShrink, none, "*", "a a");
+            reasonContent.BackColor = t.ReasonBannerBackColor;
             reasonContent.Padding = new Padding(S(10), S(8), S(10), S(8));
-            reasonContent.Margin = new Padding(0);
-            reasonContent.ColumnCount = 1;
-            reasonContent.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            reasonContent.RowCount = 2;
-            reasonContent.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            reasonContent.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            Label lblReasonCaption = new Label();
-            lblReasonCaption.UseCompatibleTextRendering = false;
-            lblReasonCaption.Name = "lblReasonCaption";
-            lblReasonCaption.Text = "REASON FOR ELEVATION";
-            lblReasonCaption.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
-            lblReasonCaption.ForeColor = effectiveTheme.ReasonCaptionForeColor;
-            lblReasonCaption.AutoSize = true;
-            lblReasonCaption.Margin = new Padding(0, 0, 0, S(2));
+            Label lblReasonCaption = NewLabel("lblReasonCaption", "REASON FOR ELEVATION", t.ReasonCaptionForeColor, new Padding(0, 0, 0, S(2)), Fonts.Bold8, 0);
             reasonContent.Controls.Add(lblReasonCaption, 0, 0);
-
-            Label lblReason = new Label();
-            lblReason.UseCompatibleTextRendering = false;
-            lblReason.Name = "lblReason";
-            lblReason.Text = string.IsNullOrEmpty(req.Reason) ? "(none)" : req.Reason;
-            lblReason.Font = new Font("Segoe UI", 10.5F, FontStyle.Bold);
-            lblReason.ForeColor = effectiveTheme.ReasonTextForeColor;
-            lblReason.AutoSize = true;
-            lblReason.MaximumSize = new Size(S(700), 0);
-            lblReason.Margin = new Padding(0);
+            Label lblReason = NewLabel("lblReason", string.IsNullOrEmpty(req.Reason) ? "(none)" : req.Reason, t.ReasonTextForeColor, none, Fonts.Bold105, S(700));
             reasonContent.Controls.Add(lblReason, 0, 1);
-
             reasonBanner.Controls.Add(reasonContent, 1, 0);
             topPanel.Controls.Add(reasonBanner, 0, 2);
 
-            TableLayoutPanel metaPanel = new TableLayoutPanel();
-            metaPanel.SuspendLayout();
-            metaPanel.Name = "metaPanel";
-            metaPanel.Dock = DockStyle.Top;
-            metaPanel.AutoSize = true;
-            metaPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            metaPanel.Margin = new Padding(0);
-            metaPanel.ColumnCount = 2;
-            metaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            metaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-
+            TableLayoutPanel metaPanel = NewAutoTable("metaPanel", DockStyle.Top, AutoSizeMode.GrowAndShrink, none, "a *", "");
             List<Label> metaKeyLabels = new List<Label>();
             List<Label> metaValLabels = new List<Label>();
-            int rowIdx = 0;
-
-            Label lblWorkDirKey;
-            Label lblWorkDirVal = AddMetaRow(metaPanel, rowIdx++, "WorkDir:", string.IsNullOrEmpty(req.WorkDir) ? "(default)" : req.WorkDir, false, effectiveScale, effectiveTheme, out lblWorkDirKey);
-            metaKeyLabels.Add(lblWorkDirKey);
-            metaValLabels.Add(lblWorkDirVal);
-
-            string argsText = (req.Args != null && req.Args.Length > 0) ? string.Join(" ", req.Args) : "(none)";
-            Label lblArgsKey;
-            Label lblArgsVal = AddMetaRow(metaPanel, rowIdx++, "Args:", argsText, false, effectiveScale, effectiveTheme, out lblArgsKey);
-            metaKeyLabels.Add(lblArgsKey);
-            metaValLabels.Add(lblArgsVal);
-
+            Action<string, string, Font, Color?> addMeta = delegate(string key, string val, Font valFont, Color? valColor)
+            {
+                Label keyLabel;
+                Label valLabel = AddMetaRow(metaPanel, metaKeyLabels.Count, key, val, valFont, scale, t, out keyLabel);
+                if (valColor.HasValue) valLabel.ForeColor = valColor.Value;
+                metaKeyLabels.Add(keyLabel);
+                metaValLabels.Add(valLabel);
+            };
+            addMeta("WorkDir:", string.IsNullOrEmpty(req.WorkDir) ? "(default)" : req.WorkDir, null, null);
+            addMeta("Args:", (req.Args != null && req.Args.Length > 0) ? string.Join(" ", req.Args) : "(none)", null, null);
             if (req.HasTargetMeta)
             {
                 string pub = string.IsNullOrEmpty(req.TargetPublisher) ? "Unsigned / Unknown" : req.TargetPublisher;
                 string sub = string.IsNullOrEmpty(req.TargetSubsystem) ? "" : " [" + req.TargetSubsystem + "]";
-                string badgeText = string.Format("{0}{1} — Publisher: {2}", req.TargetPath, sub, pub);
-                Label lblTargetKey;
-                Label lblBadge = AddMetaRow(metaPanel, rowIdx++, "Target:", badgeText, true, effectiveScale, effectiveTheme, out lblTargetKey);
-                lblBadge.ForeColor = string.IsNullOrEmpty(req.TargetPublisher) ? effectiveTheme.TargetUnsignedForeColor : effectiveTheme.TargetSignedForeColor;
-                metaKeyLabels.Add(lblTargetKey);
-                metaValLabels.Add(lblBadge);
+                addMeta("Target:", string.Format("{0}{1} — Publisher: {2}", req.TargetPath, sub, pub), Fonts.Bold95,
+                    string.IsNullOrEmpty(req.TargetPublisher) ? t.TargetUnsignedForeColor : t.TargetSignedForeColor);
             }
-
-            Label lblShaKey;
-            Label lblSha = AddMetaRow(metaPanel, rowIdx++, "ManifestSha256:", FormatSha256Grouped(req.ManifestSha256), false, effectiveScale, effectiveTheme, out lblShaKey);
-            lblSha.Font = new Font("Consolas", 9F, FontStyle.Regular);
-            metaKeyLabels.Add(lblShaKey);
-            metaValLabels.Add(lblSha);
+            addMeta("ManifestSha256:", FormatSha256Grouped(req.ManifestSha256), Fonts.Mono9, null);
 
             int metaKeyColW = 0;
-            for (int i = 0; i < metaKeyLabels.Count; i++)
+            foreach (Label kl in metaKeyLabels)
             {
-                Label kl = metaKeyLabels[i];
-                int kw = kl.PreferredSize.Width + kl.Margin.Horizontal;
-                if (kw > metaKeyColW) metaKeyColW = kw;
+                metaKeyColW = Math.Max(metaKeyColW, kl.PreferredSize.Width + kl.Margin.Horizontal);
             }
 
             topPanel.Controls.Add(metaPanel, 0, 3);
             topScrollHost.Controls.Add(topPanel);
             root.Controls.Add(topScrollHost, 0, 0);
 
-            string previewHdrText = req.ScriptTruncated
-                ? "Frozen Script Preview (truncated above 64 KB — inspect the full script in the Elevated Execution Side Panel):"
-                : "Frozen Script Preview (verbatim UTF-8):";
-            Label lblPreviewHdr = new Label();
-            lblPreviewHdr.UseCompatibleTextRendering = false;
-            lblPreviewHdr.Name = "lblPreviewHdr";
-            lblPreviewHdr.Text = previewHdrText;
-            lblPreviewHdr.ForeColor = effectiveTheme.MutedForeColor;
-            lblPreviewHdr.AutoSize = true;
-            lblPreviewHdr.Margin = new Padding(0, S(8), 0, S(4));
+            Label lblPreviewHdr = NewLabel("lblPreviewHdr",
+                req.ScriptTruncated
+                    ? "Frozen Script Preview (truncated above 64 KB — inspect the full script in the Elevated Execution Side Panel):"
+                    : "Frozen Script Preview (verbatim UTF-8):",
+                t.MutedForeColor, new Padding(0, S(8), 0, S(4)), null, 0);
             root.Controls.Add(lblPreviewHdr, 0, 1);
 
             string normPreview = (req.ScriptPreview ?? string.Empty).Replace("\r\n", "\n").Replace("\n", "\r\n");
@@ -2412,8 +2153,8 @@ namespace AgentElevation
             previewWrapper.Name = "previewWrapper";
             previewWrapper.Dock = DockStyle.Fill;
             previewWrapper.Padding = new Padding(1);
-            previewWrapper.Margin = new Padding(0);
-            previewWrapper.BackColor = effectiveTheme.PreviewBorderColor;
+            previewWrapper.Margin = none;
+            previewWrapper.BackColor = t.PreviewBorderColor;
             previewWrapper.MinimumSize = new Size(0, S(140) + previewWrapper.Padding.Vertical);
 
             TextBox txtPreview = new TextBox();
@@ -2423,58 +2164,29 @@ namespace AgentElevation
             txtPreview.ReadOnly = true;
             txtPreview.ScrollBars = ScrollBars.Both;
             txtPreview.WordWrap = false;
-            txtPreview.Font = new Font("Consolas", 9.5F, FontStyle.Regular);
-            txtPreview.BackColor = effectiveTheme.PreviewBackColor;
-            txtPreview.ForeColor = effectiveTheme.PreviewForeColor;
+            txtPreview.Font = Fonts.Mono95;
+            txtPreview.BackColor = t.PreviewBackColor;
+            txtPreview.ForeColor = t.PreviewForeColor;
             txtPreview.Dock = DockStyle.Fill;
-            txtPreview.Margin = new Padding(0);
+            txtPreview.Margin = none;
             txtPreview.MinimumSize = new Size(0, S(140));
             txtPreview.Text = normPreview;
             txtPreview.SelectionStart = 0;
             txtPreview.SelectionLength = 0;
-            ApplyDarkControlScrollbars(txtPreview, effectiveTheme);
+            ApplyDarkControlScrollbars(txtPreview, t);
             previewWrapper.Controls.Add(txtPreview);
             previewWrapper.ResumeLayout(false);
             root.Controls.Add(previewWrapper, 0, 2);
 
-            TableLayoutPanel statusPanel = new TableLayoutPanel();
-            statusPanel.SuspendLayout();
-            statusPanel.Name = "statusPanel";
-            statusPanel.Dock = DockStyle.Fill;
-            statusPanel.AutoSize = true;
-            statusPanel.ColumnCount = 2;
-            statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            statusPanel.Margin = new Padding(0, S(8), 0, S(8));
-
-            _statusLabel = new Label();
-            _statusLabel.UseCompatibleTextRendering = false;
-            _statusLabel.Name = "lblStatus";
-            _statusLabel.Text = "Review the script and details above before proceeding.";
-            _statusLabel.ForeColor = effectiveTheme.MutedForeColor;
-            _statusLabel.AutoSize = true;
+            TableLayoutPanel statusPanel = NewAutoTable("statusPanel", DockStyle.Fill, AutoSizeMode.GrowOnly, new Padding(0, S(8), 0, S(8)), "* a", "a");
+            _statusLabel = NewLabel("lblStatus", "Review the script and details above before proceeding.", t.MutedForeColor, new Padding(3), null, 0);
             _statusLabel.Anchor = AnchorStyles.Left;
-
-            Label lblCountdown = new Label();
-            lblCountdown.UseCompatibleTextRendering = false;
-            lblCountdown.Name = "lblCountdown";
-            lblCountdown.ForeColor = effectiveTheme.FormForeColor;
-            lblCountdown.AutoSize = true;
+            Label lblCountdown = NewLabel("lblCountdown", string.Empty, t.FormForeColor, new Padding(3), Fonts.Bold95, 0);
             lblCountdown.Anchor = AnchorStyles.Right;
-            lblCountdown.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-
             int timeoutSec = req.Click1TimeoutSeconds;
             int lastRenderedSec = timeoutSec;
             long click1DeadlineMs = 0;
-            if (timeoutSec > 0)
-            {
-                lblCountdown.Text = FormatCountdown(timeoutSec);
-            }
-            else
-            {
-                lblCountdown.Text = "No timeout";
-            }
-
+            lblCountdown.Text = (timeoutSec > 0) ? FormatCountdown(timeoutSec) : "No timeout";
             statusPanel.Controls.Add(_statusLabel, 0, 0);
             statusPanel.Controls.Add(lblCountdown, 1, 0);
             root.Controls.Add(statusPanel, 0, 3);
@@ -2486,27 +2198,11 @@ namespace AgentElevation
             btnPanel.FlowDirection = FlowDirection.RightToLeft;
             btnPanel.AutoSize = true;
             btnPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            btnPanel.Margin = new Padding(0);
+            btnPanel.Margin = none;
 
-            _denyButton = new Button();
-            _denyButton.UseCompatibleTextRendering = false;
-            _denyButton.Name = "btnDeny";
-            _denyButton.Text = "Deny";
-            _denyButton.AutoSize = true;
-            _denyButton.MinimumSize = new Size(S(110), S(34));
-            _denyButton.Padding = new Padding(S(8), S(4), S(8), S(4));
-            ApplyThemedButton(_denyButton, effectiveTheme);
-
-            _proceedButton = new Button();
-            _proceedButton.UseCompatibleTextRendering = false;
-            _proceedButton.Name = "btnProceed";
-            _proceedButton.Text = "Proceed → Windows UAC";
-            _proceedButton.AutoSize = true;
-            _proceedButton.MinimumSize = new Size(S(190), S(34));
-            _proceedButton.Padding = new Padding(S(10), S(4), S(10), S(4));
+            _denyButton = NewButton("btnDeny", "Deny", new Size(S(110), S(34)), new Padding(S(8), S(4), S(8), S(4)), t);
+            _proceedButton = NewButton("btnProceed", "Proceed → Windows UAC", new Size(S(190), S(34)), new Padding(S(10), S(4), S(10), S(4)), t);
             _proceedButton.Enabled = false; // 300 ms guard against accidental Enter mash
-            ApplyThemedButton(_proceedButton, effectiveTheme);
-
             btnPanel.Controls.Add(_denyButton);
             btnPanel.Controls.Add(_proceedButton);
             root.Controls.Add(btnPanel, 0, 4);
@@ -2534,10 +2230,7 @@ namespace AgentElevation
                     lblReason.MaximumSize = new Size(reasonWrapW, 0);
 
                     int metaValW = Math.Max(S(200), safeTopW - metaKeyColW - S(16));
-                    for (int i = 0; i < metaValLabels.Count; i++)
-                    {
-                        metaValLabels[i].MaximumSize = new Size(metaValW, 0);
-                    }
+                    foreach (Label vl in metaValLabels) vl.MaximumSize = new Size(metaValW, 0);
                     bool perform = form.IsHandleCreated;
                     metaPanel.ResumeLayout(perform);
                     reasonContent.ResumeLayout(perform);
@@ -2555,32 +2248,33 @@ namespace AgentElevation
                 }
             };
 
+            // Height of everything below the top block at a given content width (preview at its minimum height).
+            Func<int, int> reservedBottomH = delegate(int w)
+            {
+                Size probe = new Size(w, 0);
+                return root.Padding.Vertical
+                    + lblPreviewHdr.GetPreferredSize(probe).Height + lblPreviewHdr.Margin.Vertical
+                    + S(140) + previewWrapper.Padding.Vertical + previewWrapper.Margin.Vertical
+                    + statusPanel.GetPreferredSize(probe).Height + statusPanel.Margin.Vertical
+                    + btnPanel.GetPreferredSize(probe).Height + btnPanel.Margin.Vertical;
+            };
+
             bool updatingLayout = false;
             Action updateLayout = delegate()
             {
-                if (updatingLayout || form.IsDisposed) return;
-                if (form.WindowState == FormWindowState.Minimized) return;
+                if (updatingLayout || form.IsDisposed || form.WindowState == FormWindowState.Minimized) return;
                 updatingLayout = true;
                 try
                 {
                     int cw = (form.ClientSize.Width > 0) ? form.ClientSize.Width : S(780);
                     int ch = (form.ClientSize.Height > 0) ? form.ClientSize.Height : S(680);
                     int availW = Math.Max(S(240), cw - root.Padding.Horizontal);
-
                     applyWrapWidths(availW, availW);
 
-                    int prevHdrH = lblPreviewHdr.GetPreferredSize(new Size(availW, 0)).Height + lblPreviewHdr.Margin.Vertical;
-                    int prevMinH = S(140) + previewWrapper.Padding.Vertical + previewWrapper.Margin.Vertical;
-                    int statusH = statusPanel.GetPreferredSize(new Size(availW, 0)).Height + statusPanel.Margin.Vertical;
-                    int btnH = btnPanel.GetPreferredSize(new Size(availW, 0)).Height + btnPanel.Margin.Vertical;
-                    int reservedBottomH = root.Padding.Vertical + prevHdrH + prevMinH + statusH + btnH;
-                    int maxTopH = Math.Max(S(120), ch - reservedBottomH);
-
-                    int topPrefH = topPanel.GetPreferredSize(new Size(availW, 0)).Height;
-                    if (topPrefH > maxTopH)
+                    int maxTopH = Math.Max(S(120), ch - reservedBottomH(availW));
+                    if (topPanel.GetPreferredSize(new Size(availW, 0)).Height > maxTopH)
                     {
-                        int scrollAvailW = Math.Max(S(240), availW - SystemInformation.VerticalScrollBarWidth);
-                        applyWrapWidths(scrollAvailW, availW);
+                        applyWrapWidths(Math.Max(S(240), availW - SystemInformation.VerticalScrollBarWidth), availW);
                         topScrollHost.AutoScroll = true;
                         topScrollHost.MaximumSize = new Size(0, maxTopH);
                     }
@@ -2596,31 +2290,14 @@ namespace AgentElevation
                 }
             };
 
+            // Initial size: content-driven height, then one updateLayout pass (wrap widths + scroll clamp).
             int initClientW = S(780);
             int initAvailW = Math.Max(S(240), initClientW - root.Padding.Horizontal);
             applyWrapWidths(initAvailW, initAvailW);
-            int initPrevHdrH = lblPreviewHdr.GetPreferredSize(new Size(initAvailW, 0)).Height + lblPreviewHdr.Margin.Vertical;
-            int initStatusH = statusPanel.GetPreferredSize(new Size(initAvailW, 0)).Height + statusPanel.Margin.Vertical;
-            int initBtnH = btnPanel.GetPreferredSize(new Size(initAvailW, 0)).Height + btnPanel.Margin.Vertical;
-            int initNonTopH = root.Padding.Vertical + initPrevHdrH + previewWrapper.Padding.Vertical + previewWrapper.Margin.Vertical + initStatusH + initBtnH;
             int initTopH = topPanel.GetPreferredSize(new Size(initAvailW, 0)).Height;
             int maxClientH = Math.Max(S(560), (int)(Screen.PrimaryScreen.WorkingArea.Height * 0.85));
-            int initClientH = Math.Min(maxClientH, Math.Max(S(680), initTopH + initNonTopH + S(200)));
-            form.ClientSize = new Size(initClientW, initClientH);
-
-            int initMaxTopH = Math.Max(S(120), initClientH - (initNonTopH + S(140)));
-            if (initTopH > initMaxTopH)
-            {
-                int scrollAvailW = Math.Max(S(240), initAvailW - SystemInformation.VerticalScrollBarWidth);
-                applyWrapWidths(scrollAvailW, initAvailW);
-                topScrollHost.AutoScroll = true;
-                topScrollHost.MaximumSize = new Size(0, initMaxTopH);
-            }
-            else
-            {
-                topScrollHost.AutoScroll = false;
-                topScrollHost.MaximumSize = new Size(0, 0);
-            }
+            form.ClientSize = new Size(initClientW, Math.Min(maxClientH, Math.Max(S(680), initTopH + reservedBottomH(initAvailW) + S(60))));
+            updateLayout();
 
             btnPanel.ResumeLayout(false);
             statusPanel.ResumeLayout(false);
@@ -2632,18 +2309,10 @@ namespace AgentElevation
             root.ResumeLayout(false);
             form.ResumeLayout(false);
 
-            int lastLayoutW = initClientW;
-            int lastLayoutH = initClientH;
             form.SizeChanged += (s, e) =>
             {
-                if (updatingLayout || form.IsDisposed) return;
-                if (form.WindowState == FormWindowState.Minimized) return;
-                int cw = form.ClientSize.Width;
-                int ch = form.ClientSize.Height;
-                if (cw <= 0 || ch <= 0) return;
-                if (cw == lastLayoutW && ch == lastLayoutH) return;
-                lastLayoutW = cw;
-                lastLayoutH = ch;
+                if (updatingLayout || form.IsDisposed || form.WindowState == FormWindowState.Minimized) return;
+                if (form.ClientSize.Width <= 0 || form.ClientSize.Height <= 0) return;
                 root.SuspendLayout();
                 topScrollHost.SuspendLayout();
                 updateLayout();
@@ -2671,7 +2340,6 @@ namespace AgentElevation
                 {
                     if (click1DeadlineMs <= 0) return;
                     long remMs = Math.Max(0L, click1DeadlineMs - GetUtcNowMs());
-                    int remSec = (remMs > 0L) ? (int)Math.Ceiling(remMs / 1000.0) : 0;
                     if (remMs <= 0L)
                     {
                         _countdownTimer.Stop();
@@ -2688,6 +2356,7 @@ namespace AgentElevation
                         }
                         return;
                     }
+                    int remSec = (int)Math.Ceiling(remMs / 1000.0);
                     if (remSec != lastRenderedSec)
                     {
                         lastRenderedSec = remSec;
@@ -2698,12 +2367,10 @@ namespace AgentElevation
 
             _proceedButton.Click += (s, e) =>
             {
-                if (Interlocked.CompareExchange(ref _decisionState, DECISION_PROCEED, DECISION_NONE) == DECISION_NONE)
+                if (Interlocked.CompareExchange(ref _decisionState, DECISION_PROCEED, DECISION_NONE) == DECISION_NONE &&
+                    Interlocked.CompareExchange(ref _proceedUiHandled, 1, 0) == 0)
                 {
-                    if (Interlocked.CompareExchange(ref _proceedUiHandled, 1, 0) == 0)
-                    {
-                        OnProceedWonOnUiThread(false);
-                    }
+                    OnProceedWonOnUiThread(false);
                 }
             };
 
@@ -2719,39 +2386,26 @@ namespace AgentElevation
 
             form.Shown += (s, e) =>
             {
-                int dec = Volatile.Read(ref _decisionState);
-                if (Volatile.Read(ref _shuttingDown) != 0 ||
-                    Volatile.Read(ref _cancelled) != 0 ||
-                    dec == DECISION_DENY ||
-                    dec == DECISION_CANCEL ||
-                    dec == DECISION_TIMEOUT)
+                if (IsAborted())
                 {
                     _allowClick1Close = true;
                     try { form.Close(); } catch { }
                     return;
                 }
 
-                if (!IsWindowVisible(form.Handle))
-                {
-                    ShowWindow(form.Handle, SW_SHOWNORMAL);
-                }
-                try
-                {
-                    SetForegroundWindow(form.Handle);
-                    form.Activate();
-                }
-                catch { }
-
+                BringToFront(form);
                 _click1ShownFired = true;
-                long? deadlineToEmit = null;
                 if (timeoutSec > 0)
                 {
                     click1DeadlineMs = GetUtcNowMs() + (long)timeoutSec * 1000L;
-                    deadlineToEmit = click1DeadlineMs;
+                    Emit("click1_shown", req.RequestId, "click1DeadlineAt", click1DeadlineMs);
                 }
-                EmitClick1Shown(req.RequestId, deadlineToEmit);
+                else
+                {
+                    Emit("click1_shown", req.RequestId);
+                }
 
-                if (dec == DECISION_PROCEED)
+                if (Volatile.Read(ref _decisionState) == DECISION_PROCEED)
                 {
                     if (Interlocked.CompareExchange(ref _proceedUiHandled, 1, 0) == 0)
                     {
@@ -2766,15 +2420,9 @@ namespace AgentElevation
 
             form.FormClosing += (s, e) =>
             {
-                if (_allowClick1Close || Volatile.Read(ref _shuttingDown) != 0 || Volatile.Read(ref _cancelled) != 0)
-                {
-                    return;
-                }
+                if (_allowClick1Close || IsStopping()) return;
                 int current = Volatile.Read(ref _decisionState);
-                if (current == DECISION_DENY || current == DECISION_CANCEL || current == DECISION_TIMEOUT)
-                {
-                    return;
-                }
+                if (IsTerminalDecision(current)) return;
                 if (current == DECISION_NONE)
                 {
                     if (Interlocked.CompareExchange(ref _decisionState, DECISION_DENY, DECISION_NONE) == DECISION_NONE)
@@ -2801,157 +2449,52 @@ namespace AgentElevation
                     _countdownTimer = null;
                 }
             };
-
-            form.FormClosed += (s, e) => { disposeTimers(); };
-            form.Disposed += (s, e) => { disposeTimers(); };
+            form.FormClosed += (s, e) => disposeTimers();
+            form.Disposed += (s, e) => disposeTimers();
 
             return form;
         }
 
-        private static Label AddMetaRow(TableLayoutPanel panel, int row, string key, string val, bool boldVal, float dpiScale, DialogTheme theme, out Label kLblOut)
+        /// <summary>Reminder form. <paramref name="theme"/> null = system theme; <paramref name="dpiScale"/> 0 = system DPI.</summary>
+        public Form BuildReminderForm(string activeSummary, int queueCount, DialogTheme theme = null, float dpiScale = 0F)
         {
-            Func<int, int> S = delegate(int px) { return ScalePx(px, dpiScale); };
+            DialogTheme t = theme ?? DialogTheme.ResolveSystem();
+            float scale = (dpiScale > 0F) ? dpiScale : GetSystemDpiScale();
+            Func<int, int> S = delegate(int px) { return ScalePx(px, scale); };
 
-            Label kLbl = new Label();
-            kLbl.UseCompatibleTextRendering = false;
-            kLbl.Name = "metaKey_" + row.ToString(CultureInfo.InvariantCulture);
-            kLbl.Text = key;
-            kLbl.ForeColor = theme.MutedForeColor;
-            kLbl.AutoSize = true;
-            kLbl.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
-            kLbl.Margin = new Padding(0, S(2), S(10), S(2));
-
-            Label vLbl = new Label();
-            vLbl.UseCompatibleTextRendering = false;
-            vLbl.Name = "metaVal_" + row.ToString(CultureInfo.InvariantCulture);
-            vLbl.Text = val;
-            vLbl.ForeColor = theme.FormForeColor;
-            vLbl.AutoSize = true;
-            vLbl.MaximumSize = new Size(S(580), 0);
-            if (boldVal) vLbl.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            vLbl.Margin = new Padding(0, S(2), 0, S(2));
-
-            panel.Controls.Add(kLbl, 0, row);
-            panel.Controls.Add(vLbl, 1, row);
-            kLblOut = kLbl;
-            return vLbl;
-        }
-
-        private static string FormatCountdown(int sec)
-        {
-            if (sec < 0) sec = 0;
-            int m = sec / 60;
-            int s = sec % 60;
-            return string.Format(CultureInfo.InvariantCulture, "Auto-cancels in {0:D2}:{1:D2}", m, s);
-        }
-
-        public Form BuildReminderForm(string activeSummary, int queueCount)
-        {
-            return BuildReminderFormWithScale(activeSummary, queueCount, GetSystemDpiScale(), null);
-        }
-
-        public Form BuildReminderForm(string activeSummary, int queueCount, DialogTheme theme)
-        {
-            return BuildReminderFormWithScale(activeSummary, queueCount, GetSystemDpiScale(), theme);
-        }
-
-        public Form BuildReminderFormWithScale(string activeSummary, int queueCount, float dpiScale)
-        {
-            return BuildReminderFormWithScale(activeSummary, queueCount, dpiScale, null);
-        }
-
-        public Form BuildReminderFormWithScale(string activeSummary, int queueCount, float dpiScale, DialogTheme theme)
-        {
-            DialogTheme effectiveTheme = theme ?? DialogTheme.ResolveSystem();
-            float effectiveScale = (dpiScale < 1.0F) ? 1.0F : dpiScale;
-            Func<int, int> S = delegate(int px) { return ScalePx(px, effectiveScale); };
-
-            Form form = new Form();
-            form.SuspendLayout();
-            form.Name = "ReminderForm";
-            form.Text = "Pending Elevation Queue — Google Antigravity";
-            form.TopMost = true;
-            form.AutoScaleMode = AutoScaleMode.None;
-            form.StartPosition = FormStartPosition.CenterScreen;
+            Padding none = new Padding(0);
+            Form form = NewThemedForm("ReminderForm", "Pending Elevation Queue — Google Antigravity", t);
             form.FormBorderStyle = FormBorderStyle.FixedDialog;
             form.MaximizeBox = false;
-            form.MinimizeBox = false;
-            form.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
-            form.BackColor = effectiveTheme.FormBackColor;
-            form.ForeColor = effectiveTheme.FormForeColor;
-            ApplyDarkTitleBar(form, effectiveTheme);
 
             int targetClientW = S(500);
             int wrapW = targetClientW - S(32);
 
-            TableLayoutPanel root = new TableLayoutPanel();
-            root.SuspendLayout();
-            root.Name = "root";
-            root.Dock = DockStyle.Fill;
+            TableLayoutPanel root = NewAutoTable("root", DockStyle.Fill, null, none, "*", "* a");
             root.Padding = new Padding(S(16));
-            root.ColumnCount = 1;
-            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            root.RowCount = 2;
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); // 0: scrollHost
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 1: btnPanel (pinned outside scrollHost)
 
-            // Host scrollable TableLayoutPanel inside a plain Panel to avoid the .NET 4.8
-            // TableLayoutPanel AutoScroll last-row height explosion bug when clamped.
+            // Host the scrollable table inside a plain Panel to avoid the .NET 4.8 TableLayoutPanel
+            // AutoScroll last-row height explosion bug when clamped.
             Panel scrollHost = new Panel();
             scrollHost.SuspendLayout();
             scrollHost.Name = "scrollHost";
             scrollHost.Dock = DockStyle.Fill;
-            scrollHost.Margin = new Padding(0);
-            scrollHost.Padding = new Padding(0);
+            scrollHost.Margin = none;
+            scrollHost.Padding = none;
             scrollHost.AutoScroll = false;
-            ApplyDarkControlScrollbars(scrollHost, effectiveTheme);
+            ApplyDarkControlScrollbars(scrollHost, t);
 
-            TableLayoutPanel contentTable = new TableLayoutPanel();
-            contentTable.SuspendLayout();
-            contentTable.Name = "contentTable";
-            contentTable.Dock = DockStyle.Top;
-            contentTable.AutoSize = true;
-            contentTable.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            contentTable.Margin = new Padding(0);
-            contentTable.Padding = new Padding(0);
-            contentTable.ColumnCount = 1;
-            contentTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            contentTable.RowCount = 3;
-            contentTable.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 0: lblTitle
-            contentTable.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 1: lblActive
-            contentTable.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 2: lblHint
-
-            Label lblTitle = new Label();
-            lblTitle.UseCompatibleTextRendering = false;
-            lblTitle.Name = "lblTitle";
-            lblTitle.Text = string.Format(CultureInfo.InvariantCulture, "Elevation Queue Reminder ({0} waiting)", queueCount);
-            lblTitle.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
-            lblTitle.ForeColor = effectiveTheme.FormForeColor;
-            lblTitle.AutoSize = true;
-            lblTitle.MaximumSize = new Size(wrapW, 0);
-            lblTitle.Margin = new Padding(0, 0, 0, S(8));
-            contentTable.Controls.Add(lblTitle, 0, 0);
-
-            Label lblActive = new Label();
-            lblActive.UseCompatibleTextRendering = false;
-            lblActive.Name = "lblActive";
-            lblActive.Text = "Active elevated task: " + (string.IsNullOrEmpty(activeSummary) ? "(running)" : activeSummary);
-            lblActive.ForeColor = effectiveTheme.FormForeColor;
-            lblActive.AutoSize = true;
-            lblActive.MaximumSize = new Size(wrapW, 0);
-            lblActive.Margin = new Padding(0, 0, 0, S(8));
-            contentTable.Controls.Add(lblActive, 0, 1);
-
-            Label lblHint = new Label();
-            lblHint.UseCompatibleTextRendering = false;
-            lblHint.Name = "lblHint";
-            lblHint.Text = "Queued requests will present Click-1 approval strictly one-by-one when the active task finishes. Open the Elevated Execution Side Panel to inspect or manage the queue. Closes automatically when the active task finishes or the queue clears.";
-            lblHint.ForeColor = effectiveTheme.MutedForeColor;
-            lblHint.AutoSize = true;
-            lblHint.MaximumSize = new Size(wrapW, 0);
-            lblHint.Margin = new Padding(0, 0, 0, S(4));
-            contentTable.Controls.Add(lblHint, 0, 2);
-
+            TableLayoutPanel contentTable = NewAutoTable("contentTable", DockStyle.Top, AutoSizeMode.GrowAndShrink, none, "*", "a a a");
+            contentTable.Padding = none;
+            contentTable.Controls.Add(NewLabel("lblTitle",
+                string.Format(CultureInfo.InvariantCulture, "Elevation Queue Reminder ({0} waiting)", queueCount),
+                t.FormForeColor, new Padding(0, 0, 0, S(8)), Fonts.Bold11, wrapW), 0, 0);
+            contentTable.Controls.Add(NewLabel("lblActive",
+                "Active elevated task: " + (string.IsNullOrEmpty(activeSummary) ? "(running)" : activeSummary),
+                t.FormForeColor, new Padding(0, 0, 0, S(8)), null, wrapW), 0, 1);
+            contentTable.Controls.Add(NewLabel("lblHint",
+                "Queued requests will present Click-1 approval strictly one-by-one when the active task finishes. Open the Elevated Execution Side Panel to inspect or manage the queue. Closes automatically when the active task finishes or the queue clears.",
+                t.MutedForeColor, new Padding(0, 0, 0, S(4)), null, wrapW), 0, 2);
             scrollHost.Controls.Add(contentTable);
             root.Controls.Add(scrollHost, 0, 0);
 
@@ -2964,16 +2507,8 @@ namespace AgentElevation
             btnPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             btnPanel.Margin = new Padding(0, S(8), 0, 0);
 
-            Button btnDismiss = new Button();
-            btnDismiss.UseCompatibleTextRendering = false;
-            btnDismiss.Name = "btnDismiss";
-            btnDismiss.Text = "Dismiss";
-            btnDismiss.AutoSize = true;
-            btnDismiss.MinimumSize = new Size(S(100), S(32));
-            btnDismiss.Padding = new Padding(S(8), S(4), S(8), S(4));
-            ApplyThemedButton(btnDismiss, effectiveTheme);
+            Button btnDismiss = NewButton("btnDismiss", "Dismiss", new Size(S(100), S(32)), new Padding(S(8), S(4), S(8), S(4)), t);
             btnDismiss.Click += (s, e) => form.Close();
-
             btnPanel.Controls.Add(btnDismiss);
             root.Controls.Add(btnPanel, 0, 1);
 
@@ -2992,18 +2527,18 @@ namespace AgentElevation
             int prefH = root.Padding.Vertical + prefContent.Height + btnPanel.Margin.Vertical + prefBtn.Height;
             int maxClientH = Math.Max(S(240), (int)(Screen.PrimaryScreen.WorkingArea.Height * 0.75));
             int clientW = Math.Max(targetClientW, prefW);
-            bool clamped = (prefH + S(4)) > maxClientH;
-            if (clamped)
+            if ((prefH + S(4)) > maxClientH)
             {
                 scrollHost.AutoScroll = true;
                 clientW += SystemInformation.VerticalScrollBarWidth;
             }
-            int clientH = Math.Min(maxClientH, Math.Max(S(190), prefH + S(4)));
-            form.ClientSize = new Size(clientW, clientH);
+            form.ClientSize = new Size(clientW, Math.Min(maxClientH, Math.Max(S(190), prefH + S(4))));
             form.MinimumSize = form.Size;
             form.ResumeLayout(false);
             return form;
         }
+
+        // ------------------------------------------------------------------ request parsing
 
         public static BrokerRequestData ParseRequestData(Dictionary<string, object> msg)
         {
@@ -3021,16 +2556,13 @@ namespace AgentElevation
             r.ScriptTruncated = GetDictBool(msg, "scriptTruncated", false);
 
             object argsObj;
-            if (msg.TryGetValue("args", out argsObj) && argsObj != null)
+            if (msg.TryGetValue("args", out argsObj) && argsObj != null && !(argsObj is string))
             {
                 System.Collections.IEnumerable seq = argsObj as System.Collections.IEnumerable;
-                if (seq != null && !(argsObj is string))
+                if (seq != null)
                 {
                     List<string> list = new List<string>();
-                    foreach (object item in seq)
-                    {
-                        list.Add(item == null ? string.Empty : Convert.ToString(item));
-                    }
+                    foreach (object item in seq) list.Add(item == null ? string.Empty : Convert.ToString(item));
                     r.Args = list.ToArray();
                 }
             }
@@ -3058,31 +2590,27 @@ namespace AgentElevation
                 r.StepIndex = GetDictString(attr, "stepIndex");
                 r.ToolCallId = GetDictString(attr, "toolCallId");
             }
-
             return r;
         }
 
         private static string GetDictString(Dictionary<string, object> d, string key)
         {
-            if (d == null) return string.Empty;
             object v;
-            if (!d.TryGetValue(key, out v) || v == null) return string.Empty;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return string.Empty;
             return Convert.ToString(v, CultureInfo.InvariantCulture) ?? string.Empty;
         }
 
         private static int GetDictInt(Dictionary<string, object> d, string key, int fallback)
         {
-            if (d == null) return fallback;
             object v;
-            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return fallback;
             try { return Convert.ToInt32(v, CultureInfo.InvariantCulture); } catch { return fallback; }
         }
 
         private static bool GetDictBool(Dictionary<string, object> d, string key, bool fallback)
         {
-            if (d == null) return fallback;
             object v;
-            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return fallback;
             try { return Convert.ToBoolean(v, CultureInfo.InvariantCulture); } catch { return fallback; }
         }
     }
