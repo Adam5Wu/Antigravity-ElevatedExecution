@@ -10,7 +10,7 @@ import os from 'node:os';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 function parseArgs(argv) {
@@ -81,18 +81,41 @@ function runPs(psScript) {
 }
 
 function writeHelperStub(stubPath, opts = {}) {
-  const preflightBehavior = (() => {
-    if (opts.preflight === 'fail-1202') {
-      return `[Console]::Out.WriteLine('{"ok":false,"code":"E_SESSION_NOT_INTERACTIVE","exitCode":1202,"detail":"stub locked"}'); exit 0`;
+  const buildPreflightExpr = (pfOpt, isOnlyMode) => {
+    if (pfOpt === 'fail-1202') {
+      return isOnlyMode
+        ? `[Console]::Out.WriteLine('{"ok":false,"code":"E_SESSION_NOT_INTERACTIVE","exitCode":1202,"detail":"stub locked"}'); exit 0`
+        : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $false; code = 'E_SESSION_NOT_INTERACTIVE'; exitCode = 1202; detail = 'stub locked' }; continue`;
     }
-    if (opts.preflight === 'fail-1204') {
-      return `[Console]::Out.WriteLine('{"ok":false,"code":"E_RUNNER_INVALID","exitCode":1204,"detail":"stub invalid runner"}'); exit 0`;
+    if (pfOpt === 'fail-1204') {
+      return isOnlyMode
+        ? `[Console]::Out.WriteLine('{"ok":false,"code":"E_RUNNER_INVALID","exitCode":1204,"detail":"stub invalid runner"}'); exit 0`
+        : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $false; code = 'E_RUNNER_INVALID'; exitCode = 1204; detail = 'stub invalid runner' }; continue`;
     }
-    if (opts.preflight && typeof opts.preflight === 'object' && opts.preflight.sleepMs) {
-      return `Start-Sleep -Milliseconds ${Math.trunc(opts.preflight.sleepMs)}; [Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"late"}'); exit 0`;
+    if (pfOpt && typeof pfOpt === 'object' && pfOpt.sleepMs) {
+      return isOnlyMode
+        ? `Start-Sleep -Milliseconds ${Math.trunc(pfOpt.sleepMs)}; [Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"late"}'); exit 0`
+        : `Start-Sleep -Milliseconds ${Math.trunc(pfOpt.sleepMs)}; Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $true; code = 'OK'; exitCode = 0; detail = 'late' }`;
     }
-    return `[Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"stub"}'); exit 0`;
-  })();
+    return isOnlyMode
+      ? `[Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"stub"}'); exit 0`
+      : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $true; code = 'OK'; exitCode = 0; detail = 'stub' }`;
+  };
+
+  const preflightOnlyBehavior = buildPreflightExpr(
+    opts.preflightOnly !== undefined ? opts.preflightOnly : opts.preflight,
+    true
+  );
+  const interactivePreflightBlock = buildPreflightExpr(opts.preflight, false);
+
+  const click1DelayBlock = opts.sendClick1Deadline
+    ? `
+        if ($reason -match 'SLOW_START') { Start-Sleep -Milliseconds 2500 }
+        elseif ($reason -match 'OMIT_DEADLINE') { Start-Sleep -Milliseconds 200 }
+        else { Start-Sleep -Milliseconds 600 }`
+    : `
+        if ($reason -match 'SLOW_START') { Start-Sleep -Milliseconds 2500 }
+        elseif ($reason -match 'OMIT_DEADLINE') { Start-Sleep -Milliseconds 200 }`;
 
   const autoApproveBlock = opts.autoApprove
     ? `
@@ -114,9 +137,7 @@ function writeHelperStub(stubPath, opts = {}) {
         } else {
             Emit-Line @{ event = 'exit'; requestId = $reqId; exitCode = 0 }
         }`
-    : `
-        if ($reason -match 'SLOW_START') { Start-Sleep -Milliseconds 2500 }
-        elseif ($reason -match 'OMIT_DEADLINE') { Start-Sleep -Milliseconds 200 }
+    : `${click1DelayBlock}
         if ($reason -match 'OMIT_DEADLINE' -or -not ${opts.sendClick1Deadline ? '$true' : '$false'}) {
             Emit-Line @{ event = 'click1_shown'; requestId = $reqId }
         } else {
@@ -126,15 +147,31 @@ function writeHelperStub(stubPath, opts = {}) {
         $reasons[$reqId] = $reason`;
 
   const reminderLogExpr = opts.reminderLogPath ? `'${String(opts.reminderLogPath).replace(/'/g, "''")}'` : '""';
+  const spawnLogExpr = opts.spawnLogPath ? `'${String(opts.spawnLogPath).replace(/'/g, "''")}'` : '""';
   const dismissMs = Number(opts.dismissFirstReminderMs || 0);
 
-  const script = `param([switch]$PreflightOnly, [string]$RunnerPath)
+  const script = `param([switch]$PreflightOnly, [switch]$BuildCache, [string]$RunnerPath = '', [string]$CacheDir = '')
 $ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$spawnLog = ${spawnLogExpr}
+function Record-StubSpawn([string]$line) {
+    if ($spawnLog) {
+        for ($i = 0; $i -lt 20; $i++) {
+            try { [System.IO.File]::AppendAllText($spawnLog, ($line + "\`n"), $utf8NoBom); break }
+            catch { Start-Sleep -Milliseconds 15 }
+        }
+    }
+}
+if ($BuildCache) {
+    Record-StubSpawn ("BUILD_CACHE|" + $CacheDir)
+    [Console]::Out.WriteLine('{"ok":true,"cached":false,"sha16":"stub","dllPath":"stub"}')
+    exit 0
+}
 if ($PreflightOnly) {
-    ${preflightBehavior}
+    Record-StubSpawn ("PREFLIGHT_ONLY|" + $CacheDir)
+    ${preflightOnlyBehavior}
 }
 Add-Type -AssemblyName System.Web.Extensions
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)
 $stdout = [Console]::OpenStandardOutput()
 $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
@@ -154,9 +191,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
     $msg = $ser.DeserializeObject($line)
     $cmd = [string]$msg['cmd']
     if ($cmd -eq 'start_request') {
+        Record-StubSpawn ("INTERACTIVE|" + $CacheDir)
         $reqId = [string]$msg['requestId']
         $reason = [string]$msg['reason']
         $timeoutSec = [int]$msg['click1TimeoutSeconds']
+        ${interactivePreflightBlock}
         ${autoApproveBlock}
     } elseif ($cmd -eq 'approve') {
         $reqId = [string]$msg['requestId']
@@ -258,6 +297,7 @@ async function withBroker(opts, fn) {
       webPort: 0,
       uiToken,
       registerSignalHandlers: false,
+      buildCache: false,
       spawnExplorer: opts.spawnExplorer || (() => ({ unref() {} })),
       ...(opts.brokerOpts || {})
     });
@@ -310,7 +350,7 @@ async function withBroker(opts, fn) {
       await broker.close();
     }
   } finally {
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -882,7 +922,7 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
   const stubPath = path.join(tempRoot, 'stub.ps1');
   try {
     writeHelperStub(stubPath, {});
-    const b1 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false });
+    const b1 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
     const postReq = reason => fetch(`http://127.0.0.1:${b1.ipcPort}/ipc/requests`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${b1.ipcBearerToken}`, 'Content-Type': 'application/json' },
@@ -902,7 +942,7 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
     assert.deepEqual(audits.map(a => a.reason), ['shutdown-active', 'shutdown-queued']);
     assert.ok(audits.every(a => a.outcome === 'CANCELLED' && a.exitCode === 1201));
 
-    const b2 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false });
+    const b2 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
     try {
       const stReload = await postUiJson(b2.webPort, 'tok1', '/api/state', {});
       assert.equal(stReload.json.audit.length, 2);
@@ -910,19 +950,148 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
       await b2.close();
     }
   } finally {
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 
   // 2. Pre-flight timeout => 409 SIDECAR_UNAVAILABLE (1203)
-  await withBroker({ stub: { preflight: { sleepMs: 15000 } }, brokerOpts: { preflightTimeoutMs: 1000 } }, async ({ postIpc }) => {
+  await withBroker({ stub: { preflight: { sleepMs: 15000 } }, brokerOpts: { preflightTimeoutMs: 1000 } }, async ({ dataDir, postIpc }) => {
     const r = await postIpc({ mode: 'ScriptText', reason: 'pf-timeout', script: '1', workDir: 'C:\\Windows' });
     assert.equal(r.status, 409);
     const j = await r.json();
     assert.equal(j.outcome, 'SIDECAR_UNAVAILABLE');
     assert.equal(j.exitCode, 1203);
+    assert.equal(fs.existsSync(path.join(dataDir, 'audit.jsonl')), false, '409 timeout must not write audit');
   });
 
   return 'Verified close() CANCELLED/1201 audit persistence and pre-flight timeout 409/1203';
+});
+
+await runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin, idle single-preflight (200 SSE vs 409 no audit/staged), and queued -PreflightOnly', async () => {
+  // 1. Real broker_helper.ps1 non-blocking -BuildCache warm-up on startBroker boot
+  const realTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-boot-cache-'));
+  const realData = path.join(realTemp, 'data');
+  try {
+    const tBoot0 = Date.now();
+    const bReal = await startBroker({ dataDir: realData, webPort: 0, uiToken: 'tc', registerSignalHandlers: false, buildCache: true, spawnExplorer: () => ({ unref() {} }) });
+    const bootMs = Date.now() - tBoot0;
+    try {
+      assert.ok(bootMs < 4000, `startBroker blocked too long on -BuildCache: ${bootMs} ms`);
+      assert.equal(bReal.cacheDir, path.join(realData, 'bin'));
+      let builtDll = null;
+      const deadline = Date.now() + 25000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(bReal.cacheDir)) {
+          const hits = fs.readdirSync(bReal.cacheDir).filter(n => /^AgentElevation\.Helper\.[0-9a-fA-F]{16}\.dll$/.test(n));
+          if (hits.length > 0) { builtDll = hits[0]; break; }
+        }
+        await new Promise(r => setTimeout(r, 150));
+      }
+      assert.ok(builtDll, 'Boot -BuildCache did not produce AgentElevation.Helper.<sha16>.dll in DATA_DIR\\bin');
+    } finally {
+      await bReal.close();
+    }
+  } finally {
+    fs.rmSync(realTemp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  // 2. Idle direct single-preflight success (boot -BuildCache logged once, 0 -PreflightOnly spawns, 1 interactive spawn)
+  await withBroker({
+    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), autoApprove: true }),
+    brokerOpts: { buildCache: true }
+  }, async ({ tempRoot, broker, submitIpc }) => {
+    const res = await submitIpc('idle-single-ok');
+    assert.equal(res.status, 200);
+    assert.match(res.text, /"outcome":"COMPLETED","exitCode":0/);
+    const logPath = path.join(tempRoot, 'spawns.log');
+    for (let i = 0; i < 60 && (!fs.existsSync(logPath) || !fs.readFileSync(logPath, 'utf8').includes('BUILD_CACHE|')); i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const lines = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(lines.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0, `Idle request must not spawn -PreflightOnly: ${lines.join(', ')}`);
+    assert.deepEqual(lines.filter(l => l.startsWith('INTERACTIVE|')), [`INTERACTIVE|${broker.cacheDir}`]);
+    assert.deepEqual(lines.filter(l => l.startsWith('BUILD_CACHE|')), [`BUILD_CACHE|${broker.cacheDir}`]);
+  });
+
+  // 3. Idle single-preflight failure -> 409 JSON, 0 -PreflightOnly spawns, 0 audit entries, 0 staged files
+  for (const [pfOpt, expOutcome, expCode, brokerExtra] of [
+    ['fail-1202', 'SESSION_NOT_INTERACTIVE', 1202, {}],
+    ['fail-1204', 'RUNNER_INVALID', 1204, {}],
+    [{ sleepMs: 15000 }, 'SIDECAR_UNAVAILABLE', 1203, { preflightTimeoutMs: 1000 }]
+  ]) {
+    await withBroker({
+      stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: pfOpt }),
+      brokerOpts: brokerExtra
+    }, async ({ tempRoot, dataDir, broker, postIpc, postUi }) => {
+      const r = await postIpc({ mode: 'ScriptText', reason: `idle-${expCode}`, script: 'Write-Output 1', workDir: 'C:\\Windows' });
+      assert.equal(r.status, 409);
+      const j = await r.json();
+      assert.equal(j.ok, false);
+      assert.equal(j.outcome, expOutcome);
+      assert.equal(j.exitCode, expCode);
+      assert.equal(fs.existsSync(path.join(dataDir, 'audit.jsonl')), false, `Idle 409 (${expCode}) must not create audit.jsonl`);
+      assert.deepEqual(fs.readdirSync(path.join(dataDir, 'staged')), [], `Idle 409 (${expCode}) leaked staged manifest`);
+      const st = (await postUi('/api/state', {})).json;
+      assert.equal(st.activeJob, null);
+      assert.deepEqual(st.audit, []);
+      const logPath = path.join(tempRoot, 'spawns.log');
+      const lines = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean) : [];
+      assert.equal(lines.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0);
+      if (typeof pfOpt === 'string') {
+        assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`]);
+      } else {
+        assert.ok(lines.every(l => l === `INTERACTIVE|${broker.cacheDir}`), `Unexpected spawns on timeout: ${lines.join(', ')}`);
+      }
+    });
+  }
+
+  // 4. Queued path preserves standalone -PreflightOnly (both success-then-dequeue and failure-409 without disturbing active job)
+  await withBroker({
+    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: 'ok', preflightOnly: 'ok' })
+  }, async ({ tempRoot, broker, postUi, watchStream, openSse }) => {
+    const s1 = await openSse('RUN_QUICK q-idle-1');
+    const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
+    const id1 = st1.state.activeJob.requestId;
+
+    const s2 = await openSse('RUN_QUICK q-queued-2');
+    const st2 = await watchStream(st1.seq, sr => sr.state.queue.length === 1);
+    const id2 = st2.state.queue[0].requestId;
+
+    await postUi('/api/action', { action: 'approve', requestId: id1 });
+    assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+
+    const stNext = await watchStream(st2.seq, sr => sr.state.activeJob?.requestId === id2 && sr.state.activeJob?.click1Shown === true);
+    await postUi('/api/action', { action: 'approve', requestId: id2 });
+    assert.match(await s2.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+
+    const lines = fs.readFileSync(path.join(tempRoot, 'spawns.log'), 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`, `INTERACTIVE|${broker.cacheDir}`]);
+  });
+
+  await withBroker({
+    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: 'ok', preflightOnly: 'fail-1204' })
+  }, async ({ tempRoot, dataDir, broker, postIpc, postUi, watchStream, openSse }) => {
+    const s1 = await openSse('RUN_QUICK keep-active');
+    const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
+    const id1 = st1.state.activeJob.requestId;
+
+    const r2 = await postIpc({ mode: 'ScriptText', reason: 'queued-bad-runner', script: '1', workDir: 'C:\\Windows' });
+    assert.equal(r2.status, 409);
+    const j2 = await r2.json();
+    assert.equal(j2.outcome, 'RUNNER_INVALID');
+    assert.equal(j2.exitCode, 1204);
+    assert.equal((await postUi('/api/state', {})).json.queue.length, 0);
+
+    await postUi('/api/action', { action: 'approve', requestId: id1 });
+    assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+
+    const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].requestId, id1);
+    const lines = fs.readFileSync(path.join(tempRoot, 'spawns.log'), 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`]);
+  });
+
+  return 'Verified non-blocking boot -BuildCache, idle single-preflight (200 SSE & 409 no audit), and queued -PreflightOnly';
 });
 
 // ==================== REPO INTEGRATION (A5-REPO-01..13) ====================
@@ -1026,9 +1195,10 @@ await runCase('A5-REPO-01', 'Repo sidecars\\broker\\main.mjs real child spawn (p
     assert.equal(JSON.stringify(stream.json).includes('SECRET_MUST_NOT_LEAK'), false);
     return `Live main.mjs spawn verified: ipcPort=${rt.port}, webPort=${webPort}, ${ipcSummary}`;
   } finally {
+    try { execFileSync('taskkill.exe', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true }); } catch {}
     try { child.kill(); } catch {}
     await new Promise(r => setTimeout(r, 150));
-    fs.rmSync(tempData, { recursive: true, force: true });
+    fs.rmSync(tempData, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1665,14 +1835,18 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
         if (opt.seedLegacy) fs.writeFileSync(path.join(dataDir, legacyName), JSON.stringify(legacyEntry) + '\n', 'utf8');
         if (envLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = envLines;
         if (envBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = envBytes;
-        const b = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tb', registerSignalHandlers: false, ...opt.brokerOpts });
+        const b = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tb', registerSignalHandlers: false, buildCache: false, preflightTimeoutMs: 25000, ...opt.brokerOpts });
         openBrokers.push(b);
         return { b, dataDir };
       };
-      const submit = (b, reason, script) => fetch(`http://127.0.0.1:${b.ipcPort}/ipc/requests`, {
-        method: 'POST', headers: { Authorization: `Bearer ${b.ipcBearerToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'ScriptText', reason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' })
-      }).then(r => r.text());
+      const submit = async (b, reason, script) => {
+        const r = await fetch(`http://127.0.0.1:${b.ipcPort}/ipc/requests`, {
+          method: 'POST', headers: { Authorization: `Bearer ${b.ipcBearerToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'ScriptText', reason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' })
+        });
+        assert.equal(r.status, 200, `Expected 200 SSE for ${reason}, got ${r.status}`);
+        return await r.text();
+      };
 
       const envCtx = await mk('env', '200', '1800', { seedLegacy: true });
       const optCtx = await mk('opt', undefined, undefined, { brokerOpts: { auditRotateMaxLines: 200, auditRotateMaxBytes: 1500 } });

@@ -18,14 +18,15 @@ Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 $binaryExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.dll', '.exe')
 
 function Test-FileEncodingAndSyntax {
-    <# .ps1/.psm1 => UTF-8 BOM + PS 5.1 parse; other text => no BOM + strict UTF-8; .json parses; .mjs/.js node --check. #>
+    <# .ps1/.psm1/.cs => UTF-8 BOM (PS files parse); other text => no BOM + strict UTF-8; .json parses; .mjs/.js node --check. #>
     param([Parameter(Mandatory = $true)][string]$Path)
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $hasBom = Test-HasBom $bytes
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
     $isPs = $ext -in @('.ps1', '.psm1', '.psd1')
-    if ($isPs -and -not $hasBom) { throw "Missing required UTF-8 BOM (EF BB BF): $Path" }
-    if (-not $isPs -and $hasBom) { throw "Unexpected UTF-8 BOM (EF BB BF) found: $Path" }
+    $requiresBom = $isPs -or ($ext -eq '.cs')
+    if ($requiresBom -and -not $hasBom) { throw "Missing required UTF-8 BOM (EF BB BF): $Path" }
+    if (-not $requiresBom -and $hasBom) { throw "Unexpected UTF-8 BOM (EF BB BF) found: $Path" }
     $offset = if ($hasBom) { 3 } else { 0 }
     try { $text = $Utf8Strict.GetString($bytes, $offset, $bytes.Length - $offset) }
     catch { throw "Invalid UTF-8 in ${Path}: $($_.Exception.Message)" }
@@ -57,11 +58,11 @@ function Get-RepoTextFiles {
         Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and ([System.IO.Path]::GetExtension($_).ToLowerInvariant() -notin $binaryExtensions) }
 }
 
-Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1 BOM + PS 5.1 parse, others no BOM + strict UTF-8, JSON parse, node --check' -Body {
+Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs BOM + PS 5.1 parse, others no BOM + strict UTF-8, JSON parse, node --check' -Body {
     $files = @(Get-RepoTextFiles)
-    $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'sidecars\broker\broker_helper.ps1',
-        'tools\Invoke-Elevated.ps1', 'plugin.json', 'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js',
-        'sidecars\broker\index.html', 'tests\TestKit.psm1')
+    $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
+        'sidecars\broker\broker_helper.ps1', 'sidecars\broker\BrokerHelper.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
+        'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
     foreach ($r in $required) {
         if ($files -notcontains (Join-Path $RepoRoot $r)) { throw "Scan did not include required file: $r" }
     }
@@ -96,6 +97,7 @@ try {
     Invoke-TestCase -Id 'A1-T2-01' -Name 'Validator rejects missing/unwanted BOM, PS/JSON/ESM syntax errors, and invalid UTF-8' -Body {
         $fixtures = @(
             @{ Name = 'nobom.ps1'; Bom = $false; Text = "Write-Output 'ok'`r`n"; Expect = 'Missing required UTF-8 BOM' },
+            @{ Name = 'nobom.cs'; Bom = $false; Text = "public class C {}`r`n"; Expect = 'Missing required UTF-8 BOM' },
             @{ Name = 'broken.ps1'; Bom = $true; Text = "function broken { if (`$true) { 'x'`r`n"; Expect = 'syntax error' },
             @{ Name = 'bom.json'; Bom = $true; Text = '{"ok":true}'; Expect = 'Unexpected UTF-8 BOM' },
             @{ Name = 'bom.mjs'; Bom = $true; Text = 'export const ok = true;'; Expect = 'Unexpected UTF-8 BOM' },

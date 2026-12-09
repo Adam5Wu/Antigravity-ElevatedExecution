@@ -17,11 +17,16 @@ if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 
 $runnerPath = Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1'
+$runnerCsPath = Join-Path $RepoRoot 'runner\RunnerNative.cs'
 $helperPath = Join-Path $RepoRoot 'sidecars\broker\broker_helper.ps1'
+$helperCsPath = Join-Path $RepoRoot 'sidecars\broker\BrokerHelper.cs'
+$installerPath = Join-Path $RepoRoot 'Install-ElevationRunner.ps1'
 . $runnerPath
 Initialize-RunnerNativeTypes
 . $helperPath
 Initialize-PreflightNative
+# Re-pin repo runner path after dot-sourcing broker_helper.ps1 (whose -RunnerPath param overwrites $runnerPath).
+$runnerPath = Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1'
 
 $tempRoot = Join-Path $env:TEMP ('ae-area26-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -307,10 +312,80 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         'Remove-DirectoryTreeNoFollow deleted read-only tree and left junction targets intact'
     }
 
-    Invoke-TestCase -Id 'A2-REPO-01' -Name 'Repo Invoke-ElevatedRunner.ps1 no KILL_ON_JOB_CLOSE (comment-stripped pin) & non-elevated fail-closed' -Body {
-        $stripped = Get-CommentStrippedText -Path $runnerPath -StripCComments
-        $hasJobStruct = ($stripped -match 'LimitFlags|JOB_OBJECT_EXTENDED_LIMIT_INFORMATION')
-        if ($stripped -match 'JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE' -or ($hasJobStruct -and $stripped -match '\b0x0*2000\b')) {
+    Invoke-TestCase -Id 'A2-T1-06' -Name 'Installer payload deploy, runner precompiled DLL load, hash-mismatch fallback, idempotency, and Register-Plugin bundling' -Body {
+        . $installerPath
+        $srcDir = Join-Path $tempRoot 'inst_src'
+        $destDir = Join-Path $tempRoot 'inst_dest'
+        New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
+        Copy-Item -LiteralPath $runnerPath -Destination (Join-Path $srcDir 'Invoke-ElevatedRunner.ps1') -Force
+        Copy-Item -LiteralPath $runnerCsPath -Destination (Join-Path $srcDir 'RunnerNative.cs') -Force
+
+        $sidMe = New-Object System.Security.Principal.SecurityIdentifier($currentUserSid)
+        Install-HardenedDirectory -Path $destDir -IncludeUsersReadExecute $true -OwnerSid $sidMe -ExtraWriteSids @($sidMe)
+        $staleDll = Join-Path $destDir 'AgentElevation.Runner.0000000000000000.dll'
+        [System.IO.File]::WriteAllBytes($staleDll, [byte[]](0x4D, 0x5A))
+
+        $r1 = Install-RunnerPayload -SourceDir $srcDir -DestDir $destDir -OwnerSid $sidMe -AllowedOwnerSids @($currentUserSid) -ExtraTrustedWriteSids @($currentUserSid)
+        if ($r1.Protocol -ne 2 -or -not (Test-Path -LiteralPath $r1.DllPath -PathType Leaf) -or -not (Test-Path -LiteralPath $r1.ManifestPath -PathType Leaf)) {
+            throw 'Install-RunnerPayload missing DLL or runner.json'
+        }
+        if (Test-Path -LiteralPath $staleDll) { throw 'Install-RunnerPayload did not prune stale runner DLL' }
+        if (Test-HasBom ([System.IO.File]::ReadAllBytes($r1.ManifestPath))) { throw 'runner.json must not have UTF-8 BOM' }
+        $mfObj = ([System.IO.File]::ReadAllText($r1.ManifestPath, $Utf8Strict)) | ConvertFrom-Json
+        if ([int]$mfObj.protocol -ne 2 -or $mfObj.runnerSha256 -cne $r1.RunnerSha256 -or $mfObj.nativeSha256 -cne $r1.NativeSha256) {
+            throw "runner.json mismatch: $($mfObj | ConvertTo-Json -Compress)"
+        }
+
+        # Idempotent second install run
+        $r2 = Install-RunnerPayload -SourceDir $srcDir -DestDir $destDir -OwnerSid $sidMe -AllowedOwnerSids @($currentUserSid) -ExtraTrustedWriteSids @($currentUserSid)
+        if ($r2.DllPath -ne $r1.DllPath) { throw 'Idempotent rerun produced different DLL path' }
+
+        # Fresh PS child loads precompiled DLL from bytes (Location == '', ScopeName == AgentElevation.Runner.*)
+        $destRunner = Join-Path $destDir 'Invoke-ElevatedRunner.ps1'
+        $loadRes = Invoke-Child -PsText ". '$($destRunner -replace "'", "''")'; Initialize-RunnerNativeTypes; `$asm = [AgentElevation.RunnerNative].Assembly; Write-Output ('LOC=' + `$asm.Location + '|MOD=' + `$asm.ManifestModule.ScopeName + '|Q=' + [AgentElevation.RunnerNative]::QuoteCommandLineArg('a b'))" -TimeoutMs 15000
+        if ($loadRes.ExitCode -ne 0 -or $loadRes.Stdout.Trim() -notmatch '^LOC=\|MOD=AgentElevation\.Runner\..+\|Q="a b"$') {
+            throw "Expected byte-array DLL load (empty Location, Runner module), got exit=$($loadRes.ExitCode) out=$($loadRes.Stdout) err=$($loadRes.Stderr)"
+        }
+
+        # Tamper RunnerNative.cs while keeping original DLL -> must NOT load hash-mismatched DLL; must compile the actual .cs bytes via Add-Type
+        $destCs = Join-Path $destDir 'RunnerNative.cs'
+        $origCsBytes = [System.IO.File]::ReadAllBytes($destCs)
+        try {
+            $tamperedCsText = ([System.IO.File]::ReadAllText($destCs, $Utf8Strict)) + "`nnamespace AgentElevation { public static class RunnerProbeMarker { public const int Magic = 4242; } }`n"
+            [System.IO.File]::WriteAllText($destCs, $tamperedCsText, $Utf8Bom)
+            $hmScript = ". '$($destRunner -replace "'", "''")'; Initialize-RunnerNativeTypes; `$mod = [AgentElevation.RunnerNative].Assembly.ManifestModule.ScopeName; `$t = 'AgentElevation.RunnerProbeMarker' -as [type]; `$mg = if (`$null -ne `$t) { `$t::Magic } else { -1 }; Write-Output ('MOD=' + `$mod + '|MAGIC=' + `$mg)"
+            $hmRes = Invoke-Child -PsText $hmScript -TimeoutMs 15000
+            if ($hmRes.ExitCode -ne 0 -or $hmRes.Stdout.Trim() -match '^MOD=AgentElevation\.Runner\.' -or $hmRes.Stdout.Trim() -notmatch '\|MAGIC=4242$') {
+                throw "Expected Add-Type compile from modified .cs bytes instead of old DLL, got exit=$($hmRes.ExitCode) out=$($hmRes.Stdout) err=$($hmRes.Stderr)"
+            }
+        } finally {
+            [System.IO.File]::WriteAllBytes($destCs, $origCsBytes)
+        }
+
+        # Remove hash-matched DLL and plant mismatched-hash bogus DLL -> must ignore bogus DLL and fall back to Add-Type
+        Remove-Item -LiteralPath $r2.DllPath -Force
+        [System.IO.File]::WriteAllBytes((Join-Path $destDir 'AgentElevation.Runner.deadbeefdeadbeef.dll'), [byte[]](0x00, 0x01, 0x02))
+        $fbRes = Invoke-Child -PsText ". '$($destRunner -replace "'", "''")'; Initialize-RunnerNativeTypes; Write-Output ('MOD=' + [AgentElevation.RunnerNative].Assembly.ManifestModule.ScopeName + '|Q=' + [AgentElevation.RunnerNative]::QuoteCommandLineArg('a b'))" -TimeoutMs 15000
+        if ($fbRes.ExitCode -ne 0 -or $fbRes.Stdout.Trim() -match '^MOD=AgentElevation\.Runner\.' -or $fbRes.Stdout.Trim() -notmatch '\|Q="a b"$') {
+            throw "Expected Add-Type fallback module, got exit=$($fbRes.ExitCode) out=$($fbRes.Stdout) err=$($fbRes.Stderr)"
+        }
+
+        # Register-Plugin.ps1 must bundle sidecars\broker\BrokerHelper.cs
+        $regDir = Join-Path $tempRoot 'reg_plugin'
+        $regScript = Join-Path $RepoRoot 'Register-Plugin.ps1'
+        $regRes = Invoke-Child -PsFile $regScript -PsArgs @('-PluginRoot', $regDir) -TimeoutMs 15000
+        if ($regRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $regDir 'sidecars\broker\BrokerHelper.cs') -PathType Leaf)) {
+            throw "Register-Plugin.ps1 did not bundle BrokerHelper.cs: exit=$($regRes.ExitCode) err=$($regRes.Stderr)"
+        }
+        'Verified non-elevated installer payload, byte-load DLL, hash-mismatch Add-Type fallback, idempotency, and Register-Plugin BrokerHelper.cs bundle'
+    }
+
+    Invoke-TestCase -Id 'A2-REPO-01' -Name 'Repo RunnerNative.cs & Invoke-ElevatedRunner.ps1 no KILL_ON_JOB_CLOSE (comment-stripped pin) & non-elevated fail-closed' -Body {
+        $strippedPs = Get-CommentStrippedText -Path $runnerPath -StripCComments
+        $strippedCs = Get-CommentStrippedText -Path $runnerCsPath -StripCComments
+        $combined = $strippedPs + "`n" + $strippedCs
+        $hasJobStruct = ($combined -match 'LimitFlags|JOB_OBJECT_EXTENDED_LIMIT_INFORMATION')
+        if ($combined -match 'JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE' -or ($hasJobStruct -and $combined -match '\b0x0*2000\b')) {
             throw 'Runner must NOT enable JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE'
         }
 
@@ -363,8 +438,14 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         $simPf = Join-Path $tempRoot 'SimProgramFiles'
         $appDir = Join-Path $simPf 'AgentElevation'
         $runnerLeaf = Join-Path $appDir 'Invoke-ElevatedRunner.ps1'
+        $csLeaf = Join-Path $appDir 'RunnerNative.cs'
+        $mfLeaf = Join-Path $appDir 'runner.json'
         New-Item -ItemType Directory -Path $appDir -Force | Out-Null
         [System.IO.File]::WriteAllText($runnerLeaf, "# dummy`r`n", $Utf8Bom)
+        [System.IO.File]::WriteAllText($csLeaf, "namespace AgentElevation {}`r`n", $Utf8Bom)
+        $rSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerLeaf))
+        $cSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($csLeaf))
+        [System.IO.File]::WriteAllText($mfLeaf, (@{ protocol = 2; runnerSha256 = $rSha; nativeSha256 = $cSha } | ConvertTo-Json -Compress), $Utf8NoBom)
 
         $sidMe = New-Object System.Security.Principal.SecurityIdentifier($currentUserSid)
         $sidSys = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
@@ -380,7 +461,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdm, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidCreator, 'FullControl', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow'))
         )
-        # Immediate parent & leaf with Users RX + unmapped S-1-15-2-2 RX
+        # Immediate parent & leaves with Users RX + unmapped S-1-15-2-2 RX
         $hardRules = @(
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidMe, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidSys, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')),
@@ -389,13 +470,14 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidUnmapped, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
         )
         Set-ProtectedAcl -Path $appDir -Rules $hardRules
-        Set-ProtectedAcl -Path $runnerLeaf -IsFile $true -Rules @(
+        $leafRules = @(
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidMe, 'FullControl', 'None', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidSys, 'FullControl', 'None', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdm, 'FullControl', 'None', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, 'ReadAndExecute', 'None', 'None', 'Allow')),
             (New-Object System.Security.AccessControl.FileSystemAccessRule($sidUnmapped, 'ReadAndExecute', 'None', 'None', 'Allow'))
         )
+        foreach ($lf in @($runnerLeaf, $csLeaf, $mfLeaf)) { Set-ProtectedAcl -Path $lf -IsFile $true -Rules $leafRules }
 
         $secRes = Test-RunnerPathSecurity -RunnerPath $runnerLeaf -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids -ProgramFilesDirs @($simPf)
         if (-not $secRes.ok) { throw "Test-RunnerPathSecurity rejected valid hardened tree: $($secRes | ConvertTo-Json -Compress)" }
@@ -584,18 +666,121 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         'Weak SDDL distinguished and duplicate pipe instance blocked'
     }
 
-    # --- REPO INTEGRATION ---
+    Invoke-TestCase -Id 'A6-T2-07' -Name 'Helper DLL cache (-BuildCache, byte load, hash-mismatch fallback, concurrent race) & protocol/runner.json mismatch => 1204' -Body {
+        # 1. Helper DLL cache build, stale pruning, warm load, hash mismatch fallback, and concurrent race
+        $cacheDir = Join-Path $tempRoot 'helper_cache'
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        $staleHelperDll = Join-Path $cacheDir 'AgentElevation.Helper.0000000000000000.dll'
+        [System.IO.File]::WriteAllBytes($staleHelperDll, [byte[]](0x4D, 0x5A))
 
-    Invoke-TestCase -Id 'A6-REPO-01' -Name 'Repo broker_helper.ps1 -PreflightOnly SLA (<8s), JSON contract, and Stage-1 WinForms-free isolation' -Body {
-        $rawHelper = Get-CommentStrippedText -Path $helperPath
-        $stage2Idx = $rawHelper.IndexOf('function Initialize-InteractiveBrokerTypes')
-        if ($stage2Idx -le 0) { throw 'Could not locate Initialize-InteractiveBrokerTypes' }
-        $stage1Src = $rawHelper.Substring(0, $stage2Idx)
-        if ($stage1Src -match 'System\.Windows\.Forms' -or $stage1Src -match 'DialogTheme' -or $stage1Src -match 'DwmSetWindowAttribute') {
-            throw 'Stage 1 Initialize-PreflightNative must remain WinForms-free and theme-free'
+        $bRes = Invoke-Child -PsFile $helperPath -PsArgs @('-BuildCache', '-CacheDir', $cacheDir) -TimeoutMs 20000
+        if ($bRes.ExitCode -ne 0) { throw "broker_helper.ps1 -BuildCache failed: $($bRes.Stderr)" }
+        $bObj = ($bRes.Stdout.Trim() -split "`r?`n")[-1] | ConvertFrom-Json
+        if (-not $bObj.ok -or -not (Test-Path -LiteralPath $bObj.dllPath -PathType Leaf)) { throw "Invalid -BuildCache output: $($bRes.Stdout)" }
+        if (Test-Path -LiteralPath $staleHelperDll) { throw 'Stale helper DLL was not pruned' }
+
+        # Warm load in fresh PS child: single assembly for both PreflightNative & BrokerEngine, Location == '', ScopeName == AgentElevation.Helper.*
+        $warmRes = Invoke-Child -PsText ". '$($helperPath -replace "'", "''")'; Initialize-PreflightNative -CacheDir '$($cacheDir -replace "'", "''")'; `$a1 = [AgentElevation.PreflightNative].Assembly; `$a2 = [AgentElevation.BrokerEngine].Assembly; Write-Output ('SAME=' + (`$a1 -eq `$a2) + '|LOC=' + `$a1.Location + '|MOD=' + `$a1.ManifestModule.ScopeName)" -TimeoutMs 15000
+        if ($warmRes.ExitCode -ne 0 -or $warmRes.Stdout.Trim() -notmatch '^SAME=True\|LOC=\|MOD=AgentElevation\.Helper\.') {
+            throw "Expected single precompiled byte-loaded assembly, got exit=$($warmRes.ExitCode) out=$($warmRes.Stdout) err=$($warmRes.Stderr)"
         }
 
-        $res = Invoke-Child -PsFile $helperPath -PsArgs @('-PreflightOnly', '-RunnerPath', 'C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1') -TimeoutMs 8500
+        # Hash mismatch fallback: copy helper + modified BrokerHelper.cs to temp dir -> must ignore cache DLL and compile via Add-Type
+        $modHelperDir = Join-Path $tempRoot 'mod_helper'
+        New-Item -ItemType Directory -Path $modHelperDir -Force | Out-Null
+        Copy-Item -LiteralPath $helperPath -Destination (Join-Path $modHelperDir 'broker_helper.ps1') -Force
+        $modCs = ([System.IO.File]::ReadAllText($helperCsPath, $Utf8Strict)) + "`nnamespace AgentElevation { public static class HelperProbeMarker { public const int Magic = 7373; } }`n"
+        [System.IO.File]::WriteAllText((Join-Path $modHelperDir 'BrokerHelper.cs'), $modCs, $Utf8Bom)
+        $modHelperPs = Join-Path $modHelperDir 'broker_helper.ps1'
+        $fbHelperScript = ". '$($modHelperPs -replace "'", "''")'; Initialize-PreflightNative -CacheDir '$($cacheDir -replace "'", "''")'; `$mod = [AgentElevation.PreflightNative].Assembly.ManifestModule.ScopeName; `$t = 'AgentElevation.HelperProbeMarker' -as [type]; `$mg = if (`$null -ne `$t) { `$t::Magic } else { -1 }; Write-Output ('MOD=' + `$mod + '|MAGIC=' + `$mg)"
+        $fbRes = Invoke-Child -PsText $fbHelperScript -TimeoutMs 20000
+        if ($fbRes.ExitCode -ne 0 -or $fbRes.Stdout.Trim() -match '^MOD=AgentElevation\.Helper\.' -or $fbRes.Stdout.Trim() -notmatch '\|MAGIC=7373$') {
+            throw "Expected Add-Type fallback on hash mismatch, got exit=$($fbRes.ExitCode) out=$($fbRes.Stdout) err=$($fbRes.Stderr)"
+        }
+
+        # Concurrent -BuildCache race on clean dir
+        $raceDir = Join-Path $tempRoot 'race_cache'
+        $raceSpecs = @(
+            @{ Label = 'r1'; PsFile = $helperPath; PsArgs = @('-BuildCache', '-CacheDir', $raceDir); TimeoutMs = 25000 },
+            @{ Label = 'r2'; PsFile = $helperPath; PsArgs = @('-BuildCache', '-CacheDir', $raceDir); TimeoutMs = 25000 }
+        )
+        foreach ($rr in (Invoke-ChildBatch -Specs $raceSpecs -MaxConcurrency 2)) {
+            if ($rr.ExitCode -ne 0) { throw "Concurrent -BuildCache ($($rr.Label)) failed: $($rr.Stderr) $($rr.Stdout)" }
+        }
+        $dlls = @(Get-ChildItem -LiteralPath $raceDir -Filter 'AgentElevation.Helper.*.dll')
+        if ($dlls.Count -ne 1) { throw "Expected exactly 1 cached helper DLL after concurrent build, got $($dlls.Count): $($dlls.Name -join ', ')" }
+
+        # 2. Protocol / runner.json / RunnerNative.cs mismatch -> 1204
+        $pDir = Join-Path $tempRoot 'proto_chk'
+        New-Item -ItemType Directory -Path $pDir -Force | Out-Null
+        $sidMe = New-Object System.Security.Principal.SecurityIdentifier($currentUserSid)
+        Set-ProtectedAcl -Path $pDir -Rules @(
+            (New-Object System.Security.AccessControl.FileSystemAccessRule($sidMe, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        )
+        $pRun = Join-Path $pDir 'Invoke-ElevatedRunner.ps1'
+        $pCs = Join-Path $pDir 'RunnerNative.cs'
+        $pMf = Join-Path $pDir 'runner.json'
+        $resetFiles = {
+            [System.IO.File]::WriteAllText($pRun, "# runner v2`r`n", $Utf8Bom)
+            [System.IO.File]::WriteAllText($pCs, "namespace AgentElevation {}`r`n", $Utf8Bom)
+            $rs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pRun))
+            $cs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pCs))
+            [System.IO.File]::WriteAllText($pMf, (@{ protocol = 2; runnerSha256 = $rs; nativeSha256 = $cs } | ConvertTo-Json -Compress), $Utf8NoBom)
+        }
+
+        & $resetFiles
+        if (-not (Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids).ok) {
+            throw 'Baseline proto_chk dir failed unexpectedly'
+        }
+
+        $expectedMsg = 'Runner outdated or incomplete: re-run Install-ElevationRunner.ps1'
+        # Missing runner.json
+        Remove-Item -LiteralPath $pMf -Force
+        $m1 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m1.ok -or $m1.exitCode -ne 1204 -or $m1.detail -ne $expectedMsg) { throw "Missing runner.json mismatch: $($m1 | ConvertTo-Json -Compress)" }
+
+        # Missing RunnerNative.cs
+        & $resetFiles; Remove-Item -LiteralPath $pCs -Force
+        $m2 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m2.ok -or $m2.exitCode -ne 1204 -or $m2.detail -ne $expectedMsg) { throw "Missing RunnerNative.cs mismatch: $($m2 | ConvertTo-Json -Compress)" }
+
+        # Wrong protocol version
+        & $resetFiles
+        $rs0 = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pRun)); $cs0 = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pCs))
+        [System.IO.File]::WriteAllText($pMf, (@{ protocol = 1; runnerSha256 = $rs0; nativeSha256 = $cs0 } | ConvertTo-Json -Compress), $Utf8NoBom)
+        $m3 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m3.ok -or $m3.exitCode -ne 1204 -or $m3.detail -ne $expectedMsg) { throw "Wrong protocol mismatch: $($m3 | ConvertTo-Json -Compress)" }
+
+        # Tampered runner / native SHA-256
+        & $resetFiles; [System.IO.File]::WriteAllText($pRun, "# tampered`r`n", $Utf8Bom)
+        $m4 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m4.ok -or $m4.exitCode -ne 1204 -or $m4.detail -ne $expectedMsg) { throw "runnerSha256 mismatch: $($m4 | ConvertTo-Json -Compress)" }
+
+        & $resetFiles; [System.IO.File]::WriteAllText($pCs, "namespace Tampered {}`r`n", $Utf8Bom)
+        $m5 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m5.ok -or $m5.exitCode -ne 1204 -or $m5.detail -ne $expectedMsg) { throw "nativeSha256 mismatch: $($m5 | ConvertTo-Json -Compress)" }
+
+        # Zone.Identifier ADS on RunnerNative.cs -> 1204
+        & $resetFiles; Set-Content -LiteralPath $pCs -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3"
+        $m6 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
+        if ($m6.ok -or $m6.exitCode -ne 1204 -or $m6.detail -notmatch 'Zone\.Identifier') { throw "Zone.Identifier on RunnerNative.cs not rejected: $($m6 | ConvertTo-Json -Compress)" }
+
+        'Verified helper DLL cache (build/warm/fallback/concurrent race) and all 6 runner protocol/completeness checks'
+    }
+
+    # --- REPO INTEGRATION ---
+
+    Invoke-TestCase -Id 'A6-REPO-01' -Name 'Repo broker_helper.ps1 -PreflightOnly SLA (<8s), JSON contract, and single-unit BrokerHelper.cs loader' -Body {
+        $rawHelper = Get-CommentStrippedText -Path $helperPath
+        if ($rawHelper -match "Add-Type\s+-TypeDefinition\s+\`$csharp" -or $rawHelper -match "namespace\s+AgentElevation") {
+            throw 'broker_helper.ps1 should load BrokerHelper.cs instead of embedding inline C# namespaces'
+        }
+
+        $warmBin = Join-Path $tempRoot 'repo_warm_bin'
+        $wb = Invoke-Child -PsFile $helperPath -PsArgs @('-BuildCache', '-CacheDir', $warmBin) -TimeoutMs 20000
+        if ($wb.ExitCode -ne 0) { throw "Warm cache build failed: $($wb.Stderr)" }
+
+        $res = Invoke-Child -PsFile $helperPath -PsArgs @('-PreflightOnly', '-RunnerPath', 'C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1', '-CacheDir', $warmBin) -TimeoutMs 8500
         if ($res.ElapsedMs -ge 8000) {
             throw "broker_helper.ps1 -PreflightOnly took $($res.ElapsedMs) ms (>= 8000 ms hard limit)"
         }
@@ -858,10 +1043,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$targetRunnerPath = $RunnerPath
 . $HelperPath
 Initialize-InteractiveBrokerTypes
 if ($DpiAware -ne 0) {
-    . $RunnerPath
+    . $targetRunnerPath
     Initialize-RunnerNativeTypes
     [AgentElevation.BrokerEngine]::EnsureDpiAwareness()
 }

@@ -32,15 +32,17 @@ $sameLocation = $srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [Sy
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if (-not $sameLocation) {
+    $brokerFiles = @('package.json', 'main.mjs', 'broker_helper.ps1', 'BrokerHelper.cs', 'index.html', 'styles.css', 'app.js')
     $requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
     $requiredSourceRelPaths.Add('plugin.json') | Out-Null
     $requiredSourceRelPaths.Add('tools\Invoke-Elevated.ps1') | Out-Null
     $requiredSourceRelPaths.Add('skills\elevated-execution\SKILL.md') | Out-Null
     if ($LinkSource) {
         $requiredSourceRelPaths.Add('sidecars\broker\main.mjs') | Out-Null
+        $requiredSourceRelPaths.Add('sidecars\broker\BrokerHelper.cs') | Out-Null
     }
     else {
-        foreach ($f in @('package.json', 'main.mjs', 'broker_helper.ps1', 'index.html', 'styles.css', 'app.js')) {
+        foreach ($f in $brokerFiles) {
             $requiredSourceRelPaths.Add("sidecars\broker\$f") | Out-Null
         }
     }
@@ -84,7 +86,7 @@ if (-not $sameLocation) {
         $targetDesc = "$normSrcRoot/sidecars/broker/main.mjs (linked)"
     }
     else {
-        foreach ($f in @('package.json', 'main.mjs', 'broker_helper.ps1', 'index.html', 'styles.css', 'app.js')) {
+        foreach ($f in $brokerFiles) {
             Copy-Item -LiteralPath (Join-Path $srcRoot "sidecars\broker\$f") -Destination (Join-Path $regDir "sidecars\broker\$f") -Force
         }
         $sidecarArgs = @('main.mjs')

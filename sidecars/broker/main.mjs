@@ -674,7 +674,7 @@ function resolveAttributionAsync(safeSourceMeta, workDir) {
   });
 }
 
-function runPreflightOnly(helperPath, runnerPath, timeoutMs = PREFLIGHT_TIMEOUT_MS) {
+function runPreflightOnly(helperPath, runnerPath, cacheDir = '', timeoutMs = PREFLIGHT_TIMEOUT_MS) {
   if (!fs.existsSync(helperPath)) {
     return Promise.resolve({
       ok: false,
@@ -683,10 +683,12 @@ function runPreflightOnly(helperPath, runnerPath, timeoutMs = PREFLIGHT_TIMEOUT_
       detail: `Helper script missing: ${helperPath}`,
     });
   }
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-PreflightOnly', '-RunnerPath', runnerPath];
+  if (cacheDir) args.push('-CacheDir', cacheDir);
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-PreflightOnly', '-RunnerPath', runnerPath],
+      args,
       { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err && (err.killed || err.signal)) {
@@ -759,6 +761,7 @@ export async function startBroker(options = {}) {
   const AUDIT_PATH = path.join(DATA_DIR, 'audit.jsonl');
   const RUNNER_PATH = options.runnerPath || process.env.ELEVATED_EXEC_RUNNER_PATH || DEFAULT_RUNNER_PATH;
   const HELPER_PATH = options.helperPath || path.join(__dirname, 'broker_helper.ps1');
+  const CACHE_DIR = options.cacheDir ? path.resolve(options.cacheDir) : path.join(DATA_DIR, 'bin');
   const preflightTimeoutMs =
     Number.isFinite(Number(options.preflightTimeoutMs)) && Number(options.preflightTimeoutMs) > 0
       ? Math.trunc(Number(options.preflightTimeoutMs))
@@ -797,6 +800,9 @@ export async function startBroker(options = {}) {
   const streamWaiters = new Set();
 
   let activeJob = null;
+  let idlePreflightInFlight = false;
+  let idlePreflightHelper = null;
+  let cacheWarmupProc = null;
   const queue = [];
   let reminderTimer = null;
   let reminderHelper = null;
@@ -864,23 +870,7 @@ function closeReminderHelper() {
   const wasActiveOrPending = reminderActive || reminderPending;
   reminderActive = false;
   reminderPending = false;
-  if (rh) {
-    try {
-      if (rh.stdin && !rh.stdin.destroyed && rh.stdin.writable) {
-        rh.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n', 'utf8');
-        rh.stdin.end();
-      }
-    } catch {
-      // Ignore stdin close error
-    }
-    setTimeout(() => {
-      try {
-        if (rh.exitCode === null) rh.kill();
-      } catch {
-        // Ignore kill error
-      }
-    }, 1500).unref();
-  }
+  retireHelperProcess(rh);
   return wasActiveOrPending;
 }
 
@@ -930,7 +920,7 @@ function triggerReminder() {
   reminderPending = true;
   const rh = spawn(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-RunnerPath', RUNNER_PATH],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-RunnerPath', RUNNER_PATH, '-CacheDir', CACHE_DIR],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
   );
   reminderHelper = rh;
@@ -1497,21 +1487,7 @@ function finalizeJob(job, outcome, exitCode, message) {
   if (job.helper) {
     const h = job.helper;
     job.helper = null;
-    try {
-      if (h.stdin && !h.stdin.destroyed && h.stdin.writable) {
-        h.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n', 'utf8');
-        h.stdin.end();
-      }
-    } catch {
-      // Ignore stdin close error
-    }
-    setTimeout(() => {
-      try {
-        if (h.exitCode === null) h.kill();
-      } catch {
-        // Ignore kill error
-      }
-    }, 1500).unref();
+    retireHelperProcess(h);
   }
 
   if (activeJob === job) {
@@ -1692,6 +1668,169 @@ function handleHelperEvent(job, ev) {
   }
 }
 
+function buildStartRequestCmd(job, timeoutSec) {
+  const scriptByteLen = Buffer.byteLength(job.script, 'utf8');
+  const scriptPreview = truncateUtf8Head(job.script, HELPER_PREVIEW_MAX_BYTES);
+  const scriptTruncated = scriptByteLen > HELPER_PREVIEW_MAX_BYTES;
+  return {
+    cmd: 'start_request',
+    requestId: job.requestId,
+    runnerPath: RUNNER_PATH,
+    manifestFile: job.manifestFile,
+    manifestSha256: job.manifestSha256,
+    normalWindow: job.normalWindow,
+    click1TimeoutSeconds: timeoutSec,
+    reason: job.reason,
+    workDir: job.workDir,
+    args: job.args,
+    scriptPreview,
+    scriptTruncated,
+    targetMeta: job.targetMeta,
+    attribution: job.attribution,
+  };
+}
+
+function retireHelperProcess(helper) {
+  if (!helper) return;
+  try {
+    if (helper.stdin && !helper.stdin.destroyed && helper.stdin.writable) {
+      helper.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n', 'utf8');
+      helper.stdin.end();
+    }
+  } catch {
+    // Ignore stdin close error
+  }
+  setTimeout(() => {
+    try {
+      if (helper.exitCode === null) helper.kill();
+    } catch {
+      // Ignore kill error
+    }
+  }, 1500).unref();
+}
+
+function attachHelperProcess(job, helper, preflightHooks = null) {
+  job.helper = helper;
+
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
+  let stdoutBuf = '';
+  let stderrTail = '';
+
+  const finishOnClose = (code) => {
+    if (!job.finished) {
+      if (job.cancelRequested) {
+        finalizeJob(job, 'CANCELLED', 1201, 'Cancelled');
+      } else if (job.killRequested) {
+        finalizeJob(job, 'KILLED', 1207, 'Killed by user');
+      } else {
+        const detail = stderrTail.trim() ? `Helper exited unexpectedly (${code}): ${stderrTail.trim()}` : `Helper exited unexpectedly (${code})`;
+        finalizeJob(job, 'RUNNER_PRECONNECT_EXIT', 1204, detail);
+      }
+    }
+  };
+
+  if (preflightHooks) {
+    preflightHooks.finishBufferedClose = finishOnClose;
+  }
+
+  const dispatchLine = (ev) => {
+    if (preflightHooks && !preflightHooks.released) {
+      if (!preflightHooks.done) {
+        if (ev && typeof ev === 'object' && ev.event === 'preflight_result' && (!ev.requestId || ev.requestId === job.requestId)) {
+          preflightHooks.onPreflightResult(ev);
+        } else if (ev && typeof ev === 'object') {
+          preflightHooks.earlyEvents.push(ev);
+        }
+        return;
+      }
+      if (preflightHooks.accepted) {
+        preflightHooks.earlyEvents.push(ev);
+      }
+      return;
+    }
+    handleHelperEvent(job, ev);
+  };
+
+  helper.stdout.on('data', (chunk) => {
+    stdoutBuf += stdoutDecoder.write(chunk);
+    let nlIdx;
+    while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nlIdx).replace(/\r$/, '').trim();
+      stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+      if (!line) continue;
+      try {
+        dispatchLine(JSON.parse(line));
+      } catch {
+        // Ignore non-JSON diagnostic noise
+      }
+    }
+  });
+
+  helper.stderr.on('data', (chunk) => {
+    const text = stderrDecoder.decode(chunk, { stream: true });
+    if (text) {
+      stderrTail = truncateUtf8Tail(stderrTail + text, 1024);
+    }
+  });
+
+  helper.on('error', (err) => {
+    if (preflightHooks && !preflightHooks.released) {
+      if (!preflightHooks.done) {
+        preflightHooks.onEarlyFailure(`Failed to spawn helper: ${err.message}`);
+        return;
+      }
+      if (preflightHooks.accepted && !preflightHooks.earlyClose) {
+        preflightHooks.earlyClose = { code: -1 };
+        if (!stderrTail) stderrTail = err.message;
+      }
+      return;
+    }
+    finalizeJob(job, 'RUNNER_INVALID', 1204, `Failed to spawn helper: ${err.message}`);
+  });
+
+  helper.on('close', (code) => {
+    const rest = stdoutBuf + stdoutDecoder.end();
+    for (const rawLine of rest.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        dispatchLine(JSON.parse(line));
+      } catch {
+        // Ignore trailing non-JSON
+      }
+    }
+    const errRest = stderrDecoder.decode();
+    if (errRest) stderrTail = truncateUtf8Tail(stderrTail + errRest, 1024);
+
+    if (preflightHooks && !preflightHooks.released) {
+      if (!preflightHooks.done) {
+        const detail = stderrTail.trim() ? `Helper exited unexpectedly (${code}): ${stderrTail.trim()}` : `Helper exited unexpectedly (${code})`;
+        preflightHooks.onEarlyFailure(detail);
+        return;
+      }
+      if (preflightHooks.accepted && !preflightHooks.earlyClose) {
+        preflightHooks.earlyClose = { code };
+      }
+      return;
+    }
+
+    finishOnClose(code);
+  });
+}
+
+function armClick1BackupTimer(job, timeoutSec) {
+  if (timeoutSec > 0) {
+    job.click1BackupTimer = setTimeout(() => {
+      if (!job.finished && job.state === 'AWAITING_CLICK1') {
+        sendHelperCmd(job, { cmd: 'cancel', requestId: job.requestId });
+        finalizeJob(job, 'TIMEOUT_CLICK1', 1460, 'Click-1 confirmation timed out');
+      }
+    }, timeoutSec * 1000 + 15000);
+    job.click1BackupTimer.unref();
+  }
+}
+
 function startActiveJob(job) {
   if (!job || job.finished || shuttingDown) return;
 
@@ -1718,99 +1857,12 @@ function startActiveJob(job) {
 
   const helper = spawn(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-CacheDir', CACHE_DIR],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
   );
-  job.helper = helper;
-
-  const stdoutDecoder = new StringDecoder('utf8');
-  const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
-  let stdoutBuf = '';
-  let stderrTail = '';
-
-  helper.stdout.on('data', (chunk) => {
-    stdoutBuf += stdoutDecoder.write(chunk);
-    let nlIdx;
-    while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
-      const line = stdoutBuf.slice(0, nlIdx).replace(/\r$/, '').trim();
-      stdoutBuf = stdoutBuf.slice(nlIdx + 1);
-      if (!line) continue;
-      try {
-        const ev = JSON.parse(line);
-        handleHelperEvent(job, ev);
-      } catch {
-        // Ignore non-JSON diagnostic noise
-      }
-    }
-  });
-
-  helper.stderr.on('data', (chunk) => {
-    const text = stderrDecoder.decode(chunk, { stream: true });
-    if (text) {
-      stderrTail = truncateUtf8Tail(stderrTail + text, 1024);
-    }
-  });
-
-  helper.on('error', (err) => {
-    finalizeJob(job, 'RUNNER_INVALID', 1204, `Failed to spawn helper: ${err.message}`);
-  });
-
-  helper.on('close', (code) => {
-    const rest = stdoutBuf + stdoutDecoder.end();
-    for (const rawLine of rest.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      try {
-        handleHelperEvent(job, JSON.parse(line));
-      } catch {
-        // Ignore trailing non-JSON
-      }
-    }
-    const errRest = stderrDecoder.decode();
-    if (errRest) stderrTail = truncateUtf8Tail(stderrTail + errRest, 1024);
-
-    if (!job.finished) {
-      if (job.cancelRequested) {
-        finalizeJob(job, 'CANCELLED', 1201, 'Cancelled');
-      } else if (job.killRequested) {
-        finalizeJob(job, 'KILLED', 1207, 'Killed by user');
-      } else {
-        const detail = stderrTail.trim() ? `Helper exited unexpectedly (${code}): ${stderrTail.trim()}` : `Helper exited unexpectedly (${code})`;
-        finalizeJob(job, 'RUNNER_PRECONNECT_EXIT', 1204, detail);
-      }
-    }
-  });
-
-  const scriptByteLen = Buffer.byteLength(job.script, 'utf8');
-  const scriptPreview = truncateUtf8Head(job.script, HELPER_PREVIEW_MAX_BYTES);
-  const scriptTruncated = scriptByteLen > HELPER_PREVIEW_MAX_BYTES;
-
-  sendHelperCmd(job, {
-    cmd: 'start_request',
-    requestId: job.requestId,
-    runnerPath: RUNNER_PATH,
-    manifestFile: job.manifestFile,
-    manifestSha256: job.manifestSha256,
-    normalWindow: job.normalWindow,
-    click1TimeoutSeconds: timeoutSec,
-    reason: job.reason,
-    workDir: job.workDir,
-    args: job.args,
-    scriptPreview,
-    scriptTruncated,
-    targetMeta: job.targetMeta,
-    attribution: job.attribution,
-  });
-
-  if (timeoutSec > 0) {
-    job.click1BackupTimer = setTimeout(() => {
-      if (!job.finished && job.state === 'AWAITING_CLICK1') {
-        sendHelperCmd(job, { cmd: 'cancel', requestId: job.requestId });
-        finalizeJob(job, 'TIMEOUT_CLICK1', 1460, 'Click-1 confirmation timed out');
-      }
-    }, timeoutSec * 1000 + 15000);
-    job.click1BackupTimer.unref();
-  }
+  attachHelperProcess(job, helper, null);
+  sendHelperCmd(job, buildStartRequestCmd(job, timeoutSec));
+  armClick1BackupTimer(job, timeoutSec);
 }
 
 function handleClientDisconnect(job) {
@@ -1923,13 +1975,16 @@ function createIpcServer() {
     let aborted = false;
     let resClosed = false;
     let job = null;
+    let cancelIdlePreflightWait = null;
 
     req.on('aborted', () => {
       aborted = true;
+      if (cancelIdlePreflightWait) cancelIdlePreflightWait();
     });
 
     res.on('close', () => {
       resClosed = true;
+      if (cancelIdlePreflightWait) cancelIdlePreflightWait();
       if (job && !res.writableEnded && !job.finished) {
         handleClientDisconnect(job);
       }
@@ -2091,24 +2146,242 @@ function createIpcServer() {
         return;
       }
 
-      // Run arrival pre-flight immediately (with attribution in parallel so 409 returns fast)
-      const preflightPromise = runPreflightOnly(HELPER_PATH, RUNNER_PATH, preflightTimeoutMs);
-      const attributionPromise = resolveAttributionAsync(safeSourceMeta, payload.workDir);
-
-      const pf = await preflightPromise;
-      if (aborted || resClosed || res.destroyed || res.writableEnded || shuttingDown) return;
-
-      if (!pf.ok) {
+      const mapPreflight409 = (pf) => {
         const outcome = pf.exitCode === 1203 ? 'SIDECAR_UNAVAILABLE'
           : (pf.code === 'E_RUNNER_INVALID' || pf.exitCode === 1204) ? 'RUNNER_INVALID'
           : 'SESSION_NOT_INTERACTIVE';
         const exitCode = { SIDECAR_UNAVAILABLE: 1203, RUNNER_INVALID: 1204, SESSION_NOT_INTERACTIVE: 1202 }[outcome];
-        sendJsonResponse(res, 409, {
+        return {
           ok: false,
           outcome,
           exitCode,
           message: pf.detail || 'Arrival pre-flight check failed',
+        };
+      };
+
+      const startKeepalive = (targetJob) => {
+        targetJob.keepaliveTimer = setInterval(() => {
+          if (!targetJob.detached && !targetJob.finished && !res.writableEnded) {
+            try {
+              res.write(': keepalive\n\n');
+            } catch {
+              // Ignore write errors
+            }
+          }
+        }, SSE_KEEPALIVE_MS);
+        targetJob.keepaliveTimer.unref();
+      };
+
+      const canRunIdleDirect = !activeJob && queue.length === 0 && !idlePreflightInFlight;
+      const attributionPromise = resolveAttributionAsync(safeSourceMeta, payload.workDir);
+
+      if (canRunIdleDirect) {
+        if (!fs.existsSync(HELPER_PATH)) {
+          sendJsonResponse(res, 409, mapPreflight409({ ok: false, code: 'E_RUNNER_INVALID', exitCode: 1204, detail: `Helper missing: ${HELPER_PATH}` }));
+          return;
+        }
+
+        idlePreflightInFlight = true;
+        const requestId = `req-${crypto.randomBytes(6).toString('hex')}`;
+        const manifestSha256 = crypto.createHash('sha256').update(manifestBuf).digest('hex');
+        const manifestFile = path.join(STAGED_DIR, `${requestId}.json`);
+        fs.writeFileSync(manifestFile, manifestBuf);
+
+        const timeoutSec = Number(config.click1TimeoutSeconds) || 0;
+        const candidateJob = {
+          requestId,
+          createdAt: new Date().toISOString(),
+          startedAt: new Date().toISOString(),
+          finishedAt: null,
+          state: 'AWAITING_CLICK1',
+          click1Shown: false,
+          detached: false,
+          finished: false,
+          cancelRequested: false,
+          killRequested: false,
+          mode: payload.mode,
+          reason: payload.reason.trim(),
+          script: payload.script,
+          args: normalizedArgs,
+          workDir: payload.workDir,
+          encoding: normalizedEncoding,
+          normalWindow: Boolean(payload.normalWindow),
+          targetMeta: safeTargetMeta,
+          attribution: null,
+          manifestFile,
+          manifestSha256,
+          ring: new OutputRingBuffer(RING_BUFFER_MAX_BYTES),
+          click1TimeoutSeconds: timeoutSec,
+          click1DeadlineAt: null,
+          res: null,
+          keepaliveTimer: null,
+          click1BackupTimer: null,
+          cancelFallbackTimer: null,
+          helper: null,
+          outcome: null,
+          exitCode: null,
+          message: null,
+        };
+
+        const helper = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-CacheDir', CACHE_DIR],
+          { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+        );
+        idlePreflightHelper = helper;
+
+        const preflightHooks = {
+          done: false,
+          accepted: false,
+          released: false,
+          earlyEvents: [],
+          earlyClose: null,
+          finishBufferedClose: null,
+          onPreflightResult: null,
+          onEarlyFailure: null,
+        };
+
+        const pf = await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            if (preflightHooks.done) return;
+            preflightHooks.done = true;
+            cancelIdlePreflightWait = null;
+            try { helper.kill(); } catch {}
+            resolve({
+              ok: false,
+              code: 'E_PREFLIGHT_TIMEOUT',
+              exitCode: 1203,
+              detail: `Pre-flight timed out after ${Math.round((preflightTimeoutMs / 1000) * 10) / 10} s (system busy?); retry the request.`,
+            });
+          }, preflightTimeoutMs);
+
+          cancelIdlePreflightWait = () => {
+            if (preflightHooks.done) return;
+            preflightHooks.done = true;
+            cancelIdlePreflightWait = null;
+            clearTimeout(timer);
+            try { helper.kill(); } catch {}
+            resolve({
+              ok: false,
+              code: 'E_CLIENT_CLOSED',
+              exitCode: 1201,
+              detail: 'Client disconnected during pre-flight',
+            });
+          };
+
+          preflightHooks.onPreflightResult = (ev) => {
+            if (preflightHooks.done) return;
+            preflightHooks.done = true;
+            cancelIdlePreflightWait = null;
+            clearTimeout(timer);
+            const ok = Boolean(ev.ok);
+            preflightHooks.accepted = ok;
+            resolve({
+              ok,
+              code: String(ev.code || (ok ? 'OK' : 'E_SESSION_NOT_INTERACTIVE')),
+              exitCode: Number.isInteger(ev.exitCode) ? ev.exitCode : (ok ? 0 : 1202),
+              detail: String(ev.detail || ''),
+            });
+          };
+
+          preflightHooks.onEarlyFailure = (detail) => {
+            if (preflightHooks.done) return;
+            preflightHooks.done = true;
+            cancelIdlePreflightWait = null;
+            clearTimeout(timer);
+            resolve({
+              ok: false,
+              code: 'E_RUNNER_INVALID',
+              exitCode: 1204,
+              detail: detail || 'Pre-flight check failed',
+            });
+          };
+
+          attachHelperProcess(candidateJob, helper, preflightHooks);
+
+          attributionPromise.then((attr) => {
+            candidateJob.attribution = attr;
+            if (!preflightHooks.done && !aborted && !resClosed && !shuttingDown) {
+              sendHelperCmd(candidateJob, buildStartRequestCmd(candidateJob, timeoutSec));
+            }
+          }).catch(() => {});
         });
+
+        cancelIdlePreflightWait = null;
+        idlePreflightHelper = null;
+        const socketGone = aborted || resClosed || res.destroyed || res.writableEnded;
+        const clientGone = socketGone || shuttingDown;
+
+        if (clientGone || !pf.ok) {
+          retireHelperProcess(helper);
+          try { fs.rmSync(manifestFile, { force: true }); } catch {}
+          idlePreflightInFlight = false;
+          if (!activeJob && queue.length > 0 && !shuttingDown) {
+            startActiveJob(queue.shift());
+          }
+          if (!socketGone) {
+            sendJsonResponse(res, 409, mapPreflight409(pf));
+          }
+          return;
+        }
+
+        // Preflight succeeded: wait for attribution (already resolved) and promote candidateJob to activeJob
+        if (!candidateJob.attribution) {
+          candidateJob.attribution = await attributionPromise;
+        }
+        if (aborted || resClosed || res.destroyed || res.writableEnded || shuttingDown) {
+          retireHelperProcess(helper);
+          try { fs.rmSync(manifestFile, { force: true }); } catch {}
+          idlePreflightInFlight = false;
+          if (!activeJob && queue.length > 0 && !shuttingDown) {
+            startActiveJob(queue.shift());
+          }
+          if (!aborted && !resClosed && !res.destroyed && !res.writableEnded) {
+            sendJsonResponse(res, 409, mapPreflight409({ ok: false, code: 'E_PREFLIGHT_TIMEOUT', exitCode: 1203, detail: 'Broker shutting down' }));
+          }
+          return;
+        }
+
+        idlePreflightInFlight = false;
+        job = candidateJob;
+        job.res = res;
+        activeJob = job;
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+        });
+        res.flushHeaders();
+        res.write(': keepalive\n\n');
+        sendSse(job, 'pending', { requestId: job.requestId, state: 'AWAITING_CLICK1' });
+        sendSse(job, 'state', {
+          requestId: job.requestId,
+          state: 'AWAITING_CLICK1',
+          click1TimeoutSeconds: timeoutSec,
+          click1DeadlineAt: job.click1DeadlineAt,
+        });
+        startKeepalive(job);
+        armClick1BackupTimer(job, timeoutSec);
+        bumpSeq();
+
+        preflightHooks.released = true;
+        for (const ev of preflightHooks.earlyEvents) {
+          if (job.finished) break;
+          handleHelperEvent(job, ev);
+        }
+        if (preflightHooks.earlyClose && !job.finished && preflightHooks.finishBufferedClose) {
+          preflightHooks.finishBufferedClose(preflightHooks.earlyClose.code);
+        }
+        return;
+      }
+
+      // Queued (non-idle) path: run standalone -PreflightOnly first
+      const pf = await runPreflightOnly(HELPER_PATH, RUNNER_PATH, CACHE_DIR, preflightTimeoutMs);
+      if (aborted || resClosed || res.destroyed || res.writableEnded || shuttingDown) return;
+
+      if (!pf.ok) {
+        sendJsonResponse(res, 409, mapPreflight409(pf));
         return;
       }
 
@@ -2120,7 +2393,7 @@ function createIpcServer() {
       const manifestFile = path.join(STAGED_DIR, `${requestId}.json`);
       fs.writeFileSync(manifestFile, manifestBuf);
 
-      const initialState = activeJob || queue.length > 0 ? 'QUEUED' : 'AWAITING_CLICK1';
+      const initialState = activeJob || queue.length > 0 || idlePreflightInFlight ? 'QUEUED' : 'AWAITING_CLICK1';
       job = {
         requestId,
         createdAt: new Date().toISOString(),
@@ -2164,19 +2437,9 @@ function createIpcServer() {
       res.flushHeaders();
       res.write(': keepalive\n\n');
       sendSse(job, 'pending', { requestId: job.requestId, state: initialState });
+      startKeepalive(job);
 
-      job.keepaliveTimer = setInterval(() => {
-        if (!job.detached && !job.finished && !res.writableEnded) {
-          try {
-            res.write(': keepalive\n\n');
-          } catch {
-            // Ignore write errors
-          }
-        }
-      }, SSE_KEEPALIVE_MS);
-      job.keepaliveTimer.unref();
-
-      if (!activeJob && queue.length === 0) {
+      if (!activeJob && queue.length === 0 && !idlePreflightInFlight) {
         startActiveJob(job);
       } else {
         queue.push(job);
@@ -2201,6 +2464,20 @@ await new Promise((resolve, reject) => {
 ipcPort = ipcServer.address().port;
 ipcBearerToken = crypto.randomBytes(32).toString('hex');
 await aclHardening;
+if (options.buildCache !== false && fs.existsSync(HELPER_PATH)) {
+  try {
+    cacheWarmupProc = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PATH, '-BuildCache', '-CacheDir', CACHE_DIR],
+      { windowsHide: true, stdio: 'ignore' }
+    );
+    cacheWarmupProc.on('error', () => {});
+    cacheWarmupProc.on('exit', () => { cacheWarmupProc = null; });
+    cacheWarmupProc.unref?.();
+  } catch {
+    cacheWarmupProc = null;
+  }
+}
 writeAtomicUtf8(
   RUNTIME_PATH,
   JSON.stringify({
@@ -2577,6 +2854,16 @@ app.api(
     }
 
     stopReminderTimer();
+    if (idlePreflightHelper) {
+      const h = idlePreflightHelper;
+      idlePreflightHelper = null;
+      try { if (h.exitCode === null) h.kill(); } catch {}
+    }
+    if (cacheWarmupProc) {
+      const cp = cacheWarmupProc;
+      cacheWarmupProc = null;
+      try { if (cp.exitCode === null) cp.kill(); } catch {}
+    }
 
     // Finalize (and audit) every unfinished job so no request disappears without a record.
     // shuttingDown is already set, so finalizeJob() will not dequeue the next job.
@@ -2622,6 +2909,7 @@ app.api(
     webPort,
     dataDir: DATA_DIR,
     archiveDir: ARCHIVE_DIR,
+    cacheDir: CACHE_DIR,
     close: () => shutdown({ exitProcess: false }),
   };
 }

@@ -321,9 +321,10 @@ Invoke-TestCase -Id 'A4-T2-07' -Name 'Real JobProcessRunner pump (200 ms idle fl
 }
 
 Invoke-TestCase -Id 'A4-REPO-01' -Name 'Runner never calls SetConsoleOutputCP (comment-stripped negative pin)' -Body {
-    $src = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1')
-    if ($src -match 'SetConsoleOutputCP') { throw 'Runner must NOT call SetConsoleOutputCP' }
-    'No SetConsoleOutputCP in runner code'
+    $srcPs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1') -StripCComments
+    $srcCs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'runner\RunnerNative.cs') -StripCComments
+    if ($srcPs -match 'SetConsoleOutputCP' -or $srcCs -match 'SetConsoleOutputCP') { throw 'Runner must NOT call SetConsoleOutputCP' }
+    'No SetConsoleOutputCP in runner PS/CS code'
 }
 
 exit (Complete-TestModule -Module 'Test-Decoder.ps1' -JsonReport $JsonReport)
