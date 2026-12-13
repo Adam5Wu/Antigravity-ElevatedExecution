@@ -29,7 +29,7 @@ function parseArgs(argv) {
 const opts = parseArgs(process.argv.slice(2));
 const mainMjsPath = path.join(opts.repoRoot, 'sidecars', 'broker', 'main.mjs');
 const appJsPath = path.join(opts.repoRoot, 'sidecars', 'broker', 'app.js');
-const { startBroker, buildZipBuffer, parseZipEntries } = await import(pathToFileURL(mainMjsPath).href);
+const { startBroker } = await import(pathToFileURL(mainMjsPath).href);
 
 const results = [];
 const SKIP_MARKER = '__TESTKIT_SKIP__:';
@@ -304,6 +304,7 @@ async function withBroker(opts, fn) {
       uiToken,
       registerSignalHandlers: false,
       buildCache: false,
+      preflightTimeoutMs: 25000,
       spawnExplorer: opts.spawnExplorer || (() => ({ unref() {} })),
       ...(opts.brokerOpts || {})
     });
@@ -535,47 +536,6 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
       pendingTimeouts.clear();
     }
   };
-}
-
-function buildCustomZip(entries) {
-  const localParts = [];
-  const centralParts = [];
-  let offset = 0;
-  for (const e of entries) {
-    const nameBuf = Buffer.from(e.name, 'utf8');
-    const rawData = Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data ?? ''), 'utf8');
-    const method = e.method ?? 8;
-    const flags = e.flags ?? 0x0800;
-    const compressed = e.compressedData !== undefined ? e.compressedData : (method === 0 ? rawData : zlib.deflateRawSync(rawData));
-    const crc = e.crcOverride !== undefined ? (e.crcOverride >>> 0) : (zlib.crc32(rawData) >>> 0);
-    const lfhCompSize = e.lfhCompSize ?? compressed.length;
-    const lfhUncompSize = e.lfhUncompSize ?? rawData.length;
-    const cdCompSize = e.cdCompSize ?? compressed.length;
-    const cdUncompSize = e.cdUncompSize ?? rawData.length;
-
-    const lfh = Buffer.alloc(30);
-    lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(flags, 6);
-    lfh.writeUInt16LE(method, 8); lfh.writeUInt16LE(0, 10); lfh.writeUInt16LE(0x5421, 12);
-    lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(lfhCompSize >>> 0, 18); lfh.writeUInt32LE(lfhUncompSize >>> 0, 22);
-    lfh.writeUInt16LE(nameBuf.length, 26); lfh.writeUInt16LE(0, 28);
-    const localOffset = offset;
-    localParts.push(lfh, nameBuf, compressed);
-    offset += lfh.length + nameBuf.length + compressed.length;
-
-    const cdh = Buffer.alloc(46);
-    cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE(20, 4); cdh.writeUInt16LE(20, 6);
-    cdh.writeUInt16LE(flags, 8); cdh.writeUInt16LE(method, 10); cdh.writeUInt16LE(0, 12);
-    cdh.writeUInt16LE(0x5421, 14); cdh.writeUInt32LE(crc, 16);
-    cdh.writeUInt32LE(cdCompSize >>> 0, 20); cdh.writeUInt32LE(cdUncompSize >>> 0, 24);
-    cdh.writeUInt16LE(nameBuf.length, 28); cdh.writeUInt32LE(localOffset >>> 0, 42);
-    centralParts.push(cdh, nameBuf);
-  }
-  const cdBuf = Buffer.concat(centralParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10); eocd.writeUInt32LE(cdBuf.length >>> 0, 12);
-  eocd.writeUInt32LE(offset >>> 0, 16);
-  return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
 // ==================== TIER 1 & TIER 2 AGAINST REAL startBroker ====================
@@ -1318,18 +1278,15 @@ await runCase('A5-REPO-03', 'Live app.js UTC deadline countdown math, paused pre
   }
 });
 
-await runCase('A5-REPO-04', 'Real startBroker clear-audit ZIP archival (incl. rotated files + UTF-8), truncation, active/queued preservation, and empty clear', async () => {
-  const rotatedName = 'audit.1700000000000.ab12.jsonl';
+await runCase('A5-REPO-04', 'Real startBroker clear-audit gzip archival (UTF-8 round-trip), truncation, active/queued preservation, and empty clear', async () => {
   return await withBroker({
     stub: {},
     beforeStart: ({ dataDir }) => {
-      const s0 = { requestId: 'req-seed-0', reason: 'rotated entry', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:00:00.000Z', workDir: 'C:\\Windows', manifestSha256: '00'.repeat(32) };
       const s1 = { requestId: 'req-seed-1', reason: '状态/测试 utf8 entry 1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:01:00.000Z', workDir: 'C:\\Windows', manifestSha256: '11'.repeat(32) };
       const s2 = { requestId: 'req-seed-2', reason: 'seed entry 2', outcome: 'DENIED_CLICK1', exitCode: 1223, finishedAt: '2026-11-24T01:02:00.000Z', workDir: 'C:\\Windows', manifestSha256: '22'.repeat(32) };
-      fs.writeFileSync(path.join(dataDir, rotatedName), JSON.stringify(s0) + '\n', 'utf8');
       fs.writeFileSync(path.join(dataDir, 'audit.jsonl'), JSON.stringify(s1) + '\n' + JSON.stringify(s2) + '\n', 'utf8');
     }
-  }, async ({ tempRoot, dataDir, broker, postUi, watchStream, openSse }) => {
+  }, async ({ dataDir, broker, postUi, watchStream, openSse }) => {
     const st0 = (await postUi('/api/state', {})).json;
     assert.equal(st0.audit.length, 2);
 
@@ -1345,23 +1302,19 @@ await runCase('A5-REPO-04', 'Real startBroker clear-audit ZIP archival (incl. ro
 
     const clearRes = (await postUi('/api/action', { action: 'clear-audit' })).json;
     assert.equal(clearRes.ok, true);
-    assert.equal(clearRes.clearedCount, 3);
+    assert.equal(clearRes.clearedCount, 2);
+    assert.match(clearRes.archiveName, /^audit-[A-Za-z0-9._-]+\.jsonl\.gz$/);
     assert.ok(clearRes.archivePath && fs.existsSync(clearRes.archivePath));
     assert.equal(clearRes.state.audit.length, 0);
     assert.equal(clearRes.state.activeJob?.requestId, req1Id);
     assert.equal(clearRes.state.queue.length, 1);
     assert.equal(fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8'), '');
-    assert.equal(fs.existsSync(path.join(dataDir, rotatedName)), false);
 
-    const extractDir = path.join(tempRoot, 'extracted');
-    const zipPs = `
-      $ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem
-      [System.IO.Compression.ZipFile]::ExtractToDirectory('${clearRes.archivePath.replace(/'/g, "''")}', '${extractDir.replace(/'/g, "''")}')
-    `;
-    const zipOut = await runPs(zipPs);
-    assert.equal(zipOut.code, 0, zipOut.stderr + zipOut.stdout);
-    assert.equal(fs.readFileSync(path.join(extractDir, 'audit.jsonl'), 'utf8').includes('状态/测试 utf8 entry 1'), true);
-    assert.equal(fs.readFileSync(path.join(extractDir, rotatedName), 'utf8').includes('req-seed-0'), true);
+    const gunzipped = zlib.gunzipSync(fs.readFileSync(clearRes.archivePath)).toString('utf8');
+    assert.equal(gunzipped.includes('状态/测试 utf8 entry 1'), true);
+    assert.equal(gunzipped.includes('req-seed-2'), true);
+    const readBack = (await postUi('/api/action', { action: 'read-audit-archive', name: clearRes.archiveName })).json;
+    assert.deepEqual(readBack.entries.map(e => e.requestId), ['req-seed-2', 'req-seed-1']);
 
     const archivesBefore = fs.readdirSync(broker.archiveDir);
     const emptyRes = (await postUi('/api/action', { action: 'clear-audit' })).json;
@@ -1373,7 +1326,7 @@ await runCase('A5-REPO-04', 'Real startBroker clear-audit ZIP archival (incl. ro
     await postUi('/api/action', { action: 'kill', requestId: req1Id });
     await Promise.all([sse1.textPromise, sse2.textPromise]);
     assert.equal(fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).filter(Boolean).length, 2);
-    return 'Verified in-process ZIP archive, UTF-8 round-trip, rotated cleanup, ongoing preservation, and empty clear';
+    return 'Verified in-process gzip archive, UTF-8 round-trip, ongoing preservation, and empty clear';
   });
 });
 
@@ -1469,12 +1422,12 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
   const sampleAudit = [{ requestId: 'req-a1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:02:03.000Z', reason: 'sample audit', workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32) }];
   const sampleAudit2 = [{ requestId: 'req-a2', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:05:00.000Z', reason: 'second audit', workDir: 'C:\\Windows', manifestSha256: 'cd'.repeat(32) }, ...sampleAudit];
   let mockArchives = [
-    { name: 'audit-2026-11-24T02-00-00-000Z-aaaa.zip', sizeBytes: 2048, createdAt: '2026-11-24T02:00:00.000Z' },
-    { name: 'audit-2026-11-23T12-30-00-000Z-bbbb.zip', sizeBytes: 1024, createdAt: '2026-11-23T12:30:00.000Z' }
+    { name: 'audit-2026-11-24T02-00-00-000Z-aaaa.jsonl.gz', sizeBytes: 2048, createdAt: '2026-11-24T02:00:00.000Z' },
+    { name: 'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz', sizeBytes: 1024, createdAt: '2026-11-23T12:30:00.000Z' }
   ];
   const mockArchiveEntries = {
-    'audit-2026-11-24T02-00-00-000Z-aaaa.zip': [{ requestId: 'req-arch-new', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:50:00.000Z', reason: 'newer', workDir: 'C:\\Windows', manifestSha256: 'ef'.repeat(32) }],
-    'audit-2026-11-23T12-30-00-000Z-bbbb.zip': [{ requestId: 'req-arch-old', outcome: 'DENIED_CLICK1', exitCode: 1223, finishedAt: '2026-11-23T12:15:00.000Z', reason: 'older', workDir: 'C:\\Temp', manifestSha256: '12'.repeat(32) }]
+    'audit-2026-11-24T02-00-00-000Z-aaaa.jsonl.gz': [{ requestId: 'req-arch-new', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:50:00.000Z', reason: 'newer', workDir: 'C:\\Windows', manifestSha256: 'ef'.repeat(32) }],
+    'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz': [{ requestId: 'req-arch-old', outcome: 'DENIED_CLICK1', exitCode: 1223, finishedAt: '2026-11-23T12:15:00.000Z', reason: 'older', workDir: 'C:\\Temp', manifestSha256: '12'.repeat(32) }]
   };
   let failReadName = '', holdReadName = '', holdListRequests = false;
   const pendingReadResolvers = new Map();
@@ -1486,7 +1439,7 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: mockArchives.length, auditArchives: mockArchives },
     onAction: async (payload) => {
       if (payload.action === 'archive-audit' || payload.action === 'clear-audit') {
-        const newArch = 'audit-2026-11-24T03-00-00-000Z-cccc.zip';
+        const newArch = 'audit-2026-11-24T03-00-00-000Z-cccc.jsonl.gz';
         mockArchives = [{ name: newArch, sizeBytes: 1536, createdAt: '2026-11-24T03:00:00.000Z' }, ...mockArchives];
         mockArchiveEntries[newArch] = [...sampleAudit];
         return { ok: true, status: 200, json: async () => ({ ok: true, clearedCount: 1, archiveName: newArch, state: { seq: 10, activeJob: null, queue: [], config: cfg, audit: [], auditArchiveCount: mockArchives.length, auditArchives: mockArchives } }) };
@@ -1550,14 +1503,14 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     assert.equal(panelArchived.classList.contains('hidden'), false);
     assert.equal(archiveList.children[0].dataset.requestId, 'req-a1');
 
-    archiveSelect.value = 'audit-2026-11-23T12-30-00-000Z-bbbb.zip';
+    archiveSelect.value = 'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz';
     archiveSelect.dispatch('change');
     await new Promise(r => setTimeout(r, 25));
     archiveList.children[0].open = true; archiveList.children[0].dispatch('toggle');
-    const extraArch = [{ name: 'audit-2026-11-24T04-00-00-000Z-dddd.zip', sizeBytes: 512, createdAt: '2026-11-24T04:00:00.000Z' }, ...mockArchives];
+    const extraArch = [{ name: 'audit-2026-11-24T04-00-00-000Z-dddd.jsonl.gz', sizeBytes: 512, createdAt: '2026-11-24T04:00:00.000Z' }, ...mockArchives];
     await sb.pushSnap({ seq: 11, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: extraArch.length, auditArchives: extraArch });
     assert.equal(tabArchived.classList.contains('active'), true);
-    assert.equal(archiveSelect.value, 'audit-2026-11-23T12-30-00-000Z-bbbb.zip');
+    assert.equal(archiveSelect.value, 'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz');
     assert.equal(archiveList.children[0].open, true);
 
     const callsBeforeOpen = sb.actionCalls.length;
@@ -1594,7 +1547,7 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
 
     // P2a/P2b/P2c races
     sb.docEl.clientWidth = 400; sb.docEl.clientHeight = 600; sb.triggerResize(); await sb.waitStreamReady();
-    const archA = 'audit-2026-11-24T02-00-00-000Z-aaaa.zip', archB = 'audit-2026-11-23T12-30-00-000Z-bbbb.zip';
+    const archA = 'audit-2026-11-24T02-00-00-000Z-aaaa.jsonl.gz', archB = 'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz';
     mockArchives = [{ name: archA, sizeBytes: 2048, createdAt: '2026-11-24T02:00:00.000Z' }, { name: archB, sizeBytes: 1024, createdAt: '2026-11-23T12:30:00.000Z' }];
     await sb.pushSnap({ seq: 20, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: 2, auditArchives: mockArchives });
 
@@ -1645,12 +1598,11 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
 });
 
 await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, and archive-audit/clear-audit -> read-audit-archive round-trip parity', async () => {
-  const eRot = { requestId: 'req-rt-0', createdAt: '2026-11-24T00:59:50.000Z', startedAt: '2026-11-24T00:59:51.000Z', finishedAt: '2026-11-24T01:00:00.000Z', mode: 'ScriptText', reason: 'rotated utf8 状态', workDir: 'C:\\Windows', args: ['--flag'], encoding: 'utf8', normalWindow: false, targetMeta: null, attribution: { agentLabel: 'Antigravity', workspace: 'ws', conversationId: 'conv-1', stepIndex: 1 }, manifestSha256: '00'.repeat(32), outcome: 'COMPLETED', exitCode: 0, message: 'done', scriptPreview: 'Write-Output "状态"', outputTail: '状态' };
-  const eLive1 = { ...eRot, requestId: 'req-rt-1', finishedAt: '2026-11-24T01:01:00.000Z', reason: 'live entry 1' };
-  const eLive2 = { ...eRot, requestId: 'req-rt-2', finishedAt: '2026-11-24T01:02:00.000Z', reason: 'live entry 2', outcome: 'DENIED_CLICK1', exitCode: 1223 };
+  const eBase = { requestId: 'req-rt-0', createdAt: '2026-11-24T00:59:50.000Z', startedAt: '2026-11-24T00:59:51.000Z', finishedAt: '2026-11-24T01:00:00.000Z', mode: 'ScriptText', reason: 'rotated utf8 状态', workDir: 'C:\\Windows', args: ['--flag'], encoding: 'utf8', normalWindow: false, targetMeta: null, attribution: { agentLabel: 'Antigravity', workspace: 'ws', conversationId: 'conv-1', stepIndex: 1 }, manifestSha256: '00'.repeat(32), outcome: 'COMPLETED', exitCode: 0, message: 'done', scriptPreview: 'Write-Output "状态"', outputTail: '状态' };
+  const eLive1 = { ...eBase, requestId: 'req-rt-1', finishedAt: '2026-11-24T01:01:00.000Z', reason: 'live entry 1' };
+  const eLive2 = { ...eBase, requestId: 'req-rt-2', finishedAt: '2026-11-24T01:02:00.000Z', reason: 'live entry 2', outcome: 'DENIED_CLICK1', exitCode: 1223 };
   return await withBroker({
     beforeStart: ({ dataDir }) => {
-      fs.writeFileSync(path.join(dataDir, 'audit.1700000000000.aa11.jsonl'), JSON.stringify(eRot) + '\n', 'utf8');
       fs.writeFileSync(path.join(dataDir, 'audit.jsonl'), JSON.stringify(eLive1) + '\n' + JSON.stringify(eLive2) + '\n', 'utf8');
     }
   }, async ({ broker, dataDir, postUi }) => {
@@ -1660,10 +1612,10 @@ await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveC
     assert.equal(fs.existsSync(broker.archiveDir), false);
 
     const arch1 = await postUi('/api/action', { action: 'archive-audit' });
-    assert.equal(arch1.json.clearedCount, 3);
-    assert.deepEqual((await postUi('/api/action', { action: 'read-audit-archive', name: arch1.json.archiveName })).json.entries, [eLive2, eLive1, eRot]);
+    assert.equal(arch1.json.clearedCount, 2);
+    assert.deepEqual((await postUi('/api/action', { action: 'read-audit-archive', name: arch1.json.archiveName })).json.entries, [eLive2, eLive1]);
 
-    const eLive3 = { ...eRot, requestId: 'req-rt-3', finishedAt: '2026-11-24T02:00:00.000Z', reason: 'second batch' };
+    const eLive3 = { ...eBase, requestId: 'req-rt-3', finishedAt: '2026-11-24T02:00:00.000Z', reason: 'second batch' };
     fs.writeFileSync(path.join(dataDir, 'audit.jsonl'), JSON.stringify(eLive3) + '\n', 'utf8');
     const arch2 = await postUi('/api/action', { action: 'clear-audit' });
     fs.writeFileSync(path.join(broker.archiveDir, 'notes.txt'), 'ignore', 'utf8');
@@ -1678,27 +1630,23 @@ await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveC
   });
 });
 
-await runCase('A5-REPO-09', 'Pure node:zlib PKZIP reader supports method 0 STORE, method 8 DEFLATE, and multi-member JSONL sorting', async () => {
-  const rec1 = { requestId: 'm0-1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:00:00.000Z', reason: 'store member' };
-  const rec2 = { requestId: 'm8-2', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T02:00:00.000Z', reason: 'deflate rotated utf8 测试' };
-  const rec3 = { requestId: 'm8-3', outcome: 'FAILED', exitCode: 1, finishedAt: '2026-11-24T03:00:00.000Z', reason: 'live member last' };
-  const zipName = 'audit-2026-11-24T03-00-00-000Z-cafe.zip';
+await runCase('A5-REPO-09', 'gzip archive reader round-trip: UTF-8, newest-first order, malformed/non-object lines skipped', async () => {
+  const rec1 = { requestId: 'g-1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:00:00.000Z', reason: 'first' };
+  const rec2 = { requestId: 'g-2', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T02:00:00.000Z', reason: 'second utf8 测试' };
+  const gzName = 'audit-2026-11-24T03-00-00-000Z-cafe.jsonl.gz';
   return await withBroker({
     beforeStart: ({ dataDir }) => {
       const archiveDir = path.join(dataDir, 'archives');
       fs.mkdirSync(archiveDir, { recursive: true });
-      fs.writeFileSync(path.join(archiveDir, zipName), buildCustomZip([
-        { name: 'audit.jsonl', data: JSON.stringify(rec3) + '\n', method: 8 },
-        { name: 'readme.txt', data: 'not jsonl', method: 0 },
-        { name: 'audit.1700000002000.bb22.jsonl', data: JSON.stringify(rec2) + '\n', method: 8 },
-        { name: 'audit.1700000001000.aa11.jsonl', data: JSON.stringify(rec1) + '\n', method: 0 }
-      ]));
+      const text = JSON.stringify(rec1) + '\n' + 'not json\n' + '[1,2]\n' + '\n' + JSON.stringify(rec2) + '\r\n';
+      fs.writeFileSync(path.join(archiveDir, gzName), zlib.gzipSync(Buffer.from(text, 'utf8')));
     }
   }, async ({ postUi }) => {
-    const r = await postUi('/api/action', { action: 'read-audit-archive', name: zipName });
+    const r = await postUi('/api/action', { action: 'read-audit-archive', name: gzName });
     assert.equal(r.status, 200);
-    assert.deepEqual(r.json.entries, [rec3, rec2, rec1]);
-    return 'Verified method 0 STORE, method 8 DEFLATE, non-JSONL skip, and multi-member ordering';
+    assert.deepEqual(r.json.entries, [rec2, rec1]);
+    assert.equal(r.json.name, gzName);
+    return 'Verified gzip round-trip, newest-first ordering, and malformed-line skipping';
   });
 });
 
@@ -1709,63 +1657,53 @@ await runCase('A5-REPO-10', 'read-audit-archive & list-audit-archives security: 
       const archiveDir = path.join(dataDir, 'archives');
       fs.mkdirSync(archiveDir, { recursive: true });
       fs.mkdirSync(outsideDir, { recursive: true });
-      fs.writeFileSync(path.join(outsideDir, 'audit-2026-11-24T00-00-00-000Z-out1.zip'), buildCustomZip([{ name: 'audit.jsonl', data: '{"requestId":"escape"}\n', method: 0 }]));
-      fs.symlinkSync(outsideDir, path.join(archiveDir, 'audit-junction-dir.zip'), 'junction');
+      fs.writeFileSync(path.join(outsideDir, 'audit-2026-11-24T00-00-00-000Z-out1.jsonl.gz'), zlib.gzipSync(Buffer.from('{"requestId":"escape"}\n')));
+      fs.symlinkSync(outsideDir, path.join(archiveDir, 'audit-junction-dir.jsonl.gz'), 'junction');
     }
   }, async ({ tempRoot, broker, postUi }) => {
-    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-valid.zip' }, '')).status, 401);
-    for (const bad of [undefined, null, 123, '', '../audit-x.zip', '..\\audit-x.zip', 'sub/audit-x.zip', 'audit-x.zip\0.zip', 'not-audit.zip', 'audit-a b.zip', 'audit-x.txt', 'audit-..zip']) {
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-valid.jsonl.gz' }, '')).status, 401);
+    for (const bad of [undefined, null, 123, '', '../audit-x.jsonl.gz', '..\\audit-x.jsonl.gz', 'sub/audit-x.jsonl.gz', 'audit-x.jsonl.gz\0.jsonl.gz', 'not-audit.jsonl.gz', 'audit-a b.jsonl.gz', 'audit-x.txt', 'audit-x.zip', 'audit-x.jsonl', 'audit-..jsonl.gz']) {
       assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: bad })).status, 400, `Expected 400 for ${JSON.stringify(bad)}`);
     }
-    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2099-01-01T00-00-00-000Z-dead.zip' })).status, 404);
-    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-junction-dir.zip' })).status, 400);
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2099-01-01T00-00-00-000Z-dead.jsonl.gz' })).status, 404);
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-junction-dir.jsonl.gz' })).status, 400);
     assert.deepEqual((await postUi('/api/action', { action: 'list-audit-archives' })).json.archives, []);
 
     fs.rmSync(broker.archiveDir, { recursive: true, force: true });
     fs.symlinkSync(path.join(tempRoot, 'outside'), broker.archiveDir, 'junction');
     assert.equal((await postUi('/api/action', { action: 'list-audit-archives' })).status, 400);
-    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2026-11-24T00-00-00-000Z-out1.zip' })).status, 400);
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2026-11-24T00-00-00-000Z-out1.jsonl.gz' })).status, 400);
     return 'Verified 401 auth, 400 traversal/regex, 404 missing, and NTFS junction rejection';
   });
 });
 
-await runCase('A5-REPO-11', 'Anti-zip-bomb (>16 MiB declared & lying-header inflate) and corrupt/CRC/method/encrypted rejections', async () => {
-  const twoMemberBomb = buildCustomZip([
-    { name: 'a.jsonl', data: Buffer.alloc(1024, 0x41), method: 8 },
-    { name: 'b.jsonl', data: Buffer.alloc(0), method: 8, compressedData: zlib.deflateRawSync(Buffer.alloc(100, 0x42)), crcOverride: 0, lfhCompSize: zlib.deflateRawSync(Buffer.alloc(100, 0x42)).length, cdCompSize: zlib.deflateRawSync(Buffer.alloc(100, 0x42)).length, lfhUncompSize: 0, cdUncompSize: 0 }
-  ]);
-  assert.throws(() => parseZipEntries(twoMemberBomb, { maxTotalBytes: 1024 }), err => err && err.status === 413);
-
+await runCase('A5-REPO-11', 'Anti-gzip-bomb (maxOutputLength 16 MiB, 413) and corrupt/truncated/empty gzip rejection (422) without crash', async () => {
   return await withBroker({
     beforeStart: ({ dataDir }) => {
       const archiveDir = path.join(dataDir, 'archives');
       fs.mkdirSync(archiveDir, { recursive: true });
-      const bombComp = zlib.deflateRawSync(Buffer.alloc(17 * 1024 * 1024, 0));
-      fs.writeFileSync(path.join(archiveDir, 'audit-declared-big.zip'), buildCustomZip([{ name: 'audit.jsonl', data: '{"x":1}\n', method: 8, lfhUncompSize: 17 * 1024 * 1024, cdUncompSize: 17 * 1024 * 1024 }]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-declared-multi.zip'), buildCustomZip([
-        { name: 'audit.1.aa11.jsonl', data: '{"x":1}\n', method: 8, lfhUncompSize: 9 * 1024 * 1024, cdUncompSize: 9 * 1024 * 1024 },
-        { name: 'audit.jsonl', data: '{"x":2}\n', method: 8, lfhUncompSize: 9 * 1024 * 1024, cdUncompSize: 9 * 1024 * 1024 }
-      ]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-lying-bomb.zip'), buildCustomZip([{ name: 'audit.jsonl', data: Buffer.alloc(128, 0), method: 8, compressedData: bombComp, lfhCompSize: bombComp.length, cdCompSize: bombComp.length, lfhUncompSize: 128, cdUncompSize: 128 }]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-corrupt.zip'), Buffer.from('PK\x03\x04truncated'));
-      fs.writeFileSync(path.join(archiveDir, 'audit-bad-crc.zip'), buildCustomZip([{ name: 'audit.jsonl', data: '{"x":1}\n', method: 8, crcOverride: 0xdeadbeef }]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-bad-method.zip'), buildCustomZip([{ name: 'audit.jsonl', data: '{"x":1}\n', method: 99, compressedData: Buffer.from('{"x":1}\n') }]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-encrypted.zip'), buildCustomZip([{ name: 'audit.jsonl', data: '{"x":1}\n', method: 8, flags: 0x0801 }]));
-      fs.writeFileSync(path.join(archiveDir, 'audit-no-jsonl.zip'), buildCustomZip([{ name: 'readme.txt', data: 'hello', method: 0 }]));
+      fs.writeFileSync(path.join(archiveDir, 'audit-bomb.jsonl.gz'), zlib.gzipSync(Buffer.alloc(17 * 1024 * 1024, 0x41)));
+      fs.writeFileSync(path.join(archiveDir, 'audit-edge-ok.jsonl.gz'), zlib.gzipSync(Buffer.from('{"x":1}\n')));
+      fs.writeFileSync(path.join(archiveDir, 'audit-corrupt.jsonl.gz'), Buffer.from('this is not gzip data'));
+      const good = zlib.gzipSync(Buffer.from('{"x":1}\n'.repeat(1000)));
+      fs.writeFileSync(path.join(archiveDir, 'audit-truncated.jsonl.gz'), good.subarray(0, good.length - 12));
+      const flipped = Buffer.from(good);
+      flipped[flipped.length - 6] ^= 0xff;
+      fs.writeFileSync(path.join(archiveDir, 'audit-bad-crc.jsonl.gz'), flipped);
+      fs.writeFileSync(path.join(archiveDir, 'audit-empty.jsonl.gz'), Buffer.alloc(0));
     }
   }, async ({ postUi }) => {
-    for (const n of ['audit-declared-big.zip', 'audit-declared-multi.zip', 'audit-lying-bomb.zip']) {
-      assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: n })).status, 413, n);
-    }
-    for (const n of ['audit-corrupt.zip', 'audit-bad-crc.zip', 'audit-bad-method.zip', 'audit-encrypted.zip', 'audit-no-jsonl.zip']) {
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-bomb.jsonl.gz' })).status, 413);
+    assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-edge-ok.jsonl.gz' })).status, 200);
+    for (const n of ['audit-corrupt.jsonl.gz', 'audit-truncated.jsonl.gz', 'audit-bad-crc.jsonl.gz', 'audit-empty.jsonl.gz']) {
       assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: n })).status, 422, n);
     }
     assert.equal((await postUi('/api/state', {})).status, 200);
-    return 'Verified anti-zip-bomb (413) and corrupt/CRC/method/encrypted rejections (422) without crash';
+    return 'Verified gzip bomb cap (413) and corrupt/truncated/CRC/empty rejections (422) without crash';
   });
 });
 
-await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env & options), Live reset, SSE stream, .NET ZipFile, and restart persistence', async () => {
+await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env & options), Live reset, SSE stream, gzip content, and restart persistence', async () => {
   const prevEnvLines = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
   const prevEnvBytes = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
   try {
@@ -1794,17 +1732,16 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
         submit(b1, 'line-rot-3 触发')
       ]);
       assert.deepEqual(sr.state.audit, []);
-      const zipName = sr.state.auditArchives[0].name;
+      const gzName = sr.state.auditArchives[0].name;
+      assert.match(gzName, /\.jsonl\.gz$/);
       assert.equal(fs.statSync(path.join(data1, 'audit.jsonl')).size, 0);
       assert.equal(fs.readdirSync(data1).filter(n => /^audit\..*\.jsonl$/i.test(n)).length, 0);
 
-      const read1 = await postUiJson(b1.webPort, 't1', '/api/action', { action: 'read-audit-archive', name: zipName });
+      const read1 = await postUiJson(b1.webPort, 't1', '/api/action', { action: 'read-audit-archive', name: gzName });
       assert.deepEqual(read1.json.entries.map(e => e.reason), ['line-rot-3 触发', 'line-rot-2 测试', 'line-rot-1 状态']);
 
-      const extractDir = path.join(persistRoot, 'ext');
-      const zOut = await runPs(`Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${path.join(b1.archiveDir, zipName).replace(/'/g, "''")}', '${extractDir.replace(/'/g, "''")}')`);
-      assert.equal(zOut.code, 0, zOut.stderr);
-      assert.equal(fs.readFileSync(path.join(extractDir, 'audit.jsonl'), 'utf8').includes('line-rot-1 状态'), true);
+      const gunzipped = zlib.gunzipSync(fs.readFileSync(path.join(b1.archiveDir, gzName))).toString('utf8');
+      assert.equal(gunzipped.includes('line-rot-1 状态'), true);
 
       await submit(b1, 'post-rot-4');
       await b1.close();
@@ -1831,20 +1768,17 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
       const readOpt = await postUi('/api/action', { action: 'read-audit-archive', name: stOpt.auditArchives[0].name });
       assert.deepEqual(readOpt.json.entries.map(e => e.reason), ['opt-line-2', 'opt-line-1']);
     });
-    return 'Verified line-threshold auto-archive rotation (env + options), SSE stream, .NET ZipFile, and restart persistence';
+    return 'Verified line-threshold auto-archive rotation (env + options), SSE stream, gzip content, and restart persistence';
   } finally {
     if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
     if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
   }
 });
 
-await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, invalid threshold fallback (200 / 5 MiB), and legacy audit.*.jsonl absorption', async () => {
+await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, and invalid threshold fallback (200 / 5 MiB)', async () => {
   const prevEnvLines = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
   const prevEnvBytes = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
   try {
-    const legacyEntry = { requestId: 'req-legacy-0', createdAt: '2026-11-24T00:00:00.000Z', startedAt: '2026-11-24T00:00:01.000Z', finishedAt: '2026-11-24T00:00:02.000Z', mode: 'ScriptText', reason: 'legacy-pre-m6g', workDir: 'C:\\Windows', args: [], encoding: 'auto', normalWindow: false, targetMeta: null, attribution: { agentLabel: 'Antigravity', workspace: 'ws', conversationId: '', stepIndex: 0 }, manifestSha256: '00'.repeat(32), outcome: 'COMPLETED', exitCode: 0, message: 'done', scriptPreview: 'Write-Output 0', outputTail: '' };
-    const legacyName = 'audit.1700000000000.cc33.jsonl';
-
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-rot-bytes-'));
     const stubPath = path.join(tempRoot, 'stub.ps1');
     writeHelperStub(stubPath, { autoApprove: true });
@@ -1853,7 +1787,6 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
       const mk = async (name, envLines, envBytes, opt = {}) => {
         const dataDir = path.join(tempRoot, name);
         fs.mkdirSync(dataDir, { recursive: true });
-        if (opt.seedLegacy) fs.writeFileSync(path.join(dataDir, legacyName), JSON.stringify(legacyEntry) + '\n', 'utf8');
         if (envLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = envLines;
         if (envBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = envBytes;
         const b = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tb', registerSignalHandlers: false, buildCache: false, preflightTimeoutMs: 25000, ...opt.brokerOpts });
@@ -1869,7 +1802,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
         return await r.text();
       };
 
-      const envCtx = await mk('env', '200', '1800', { seedLegacy: true });
+      const envCtx = await mk('env', '200', '1800');
       const optCtx = await mk('opt', undefined, undefined, { brokerOpts: { auditRotateMaxLines: 200, auditRotateMaxBytes: 1500 } });
       const inv1 = await mk('inv-env', '0', '-5');
       const inv2 = await mk('inv-nan', 'abc', '', { brokerOpts: { auditRotateMaxLines: NaN, auditRotateMaxBytes: Infinity } });
@@ -1878,14 +1811,12 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
       await Promise.all([
         (async () => {
           await submit(envCtx.b, 'bytes-env-1', 'Write-Output 1');
-          assert.equal(fs.existsSync(path.join(envCtx.dataDir, legacyName)), true);
           await submit(envCtx.b, 'bytes-env-2', '# ' + 'X'.repeat(1600));
           const st = (await postUiJson(envCtx.b.webPort, 'tb', '/api/state', {})).json;
           assert.deepEqual(st.audit, []);
           assert.equal(st.auditArchives.length, 1);
-          assert.equal(fs.existsSync(path.join(envCtx.dataDir, legacyName)), false);
           const readEnv = await postUiJson(envCtx.b.webPort, 'tb', '/api/action', { action: 'read-audit-archive', name: st.auditArchives[0].name });
-          assert.deepEqual(readEnv.json.entries.map(e => e.reason), ['bytes-env-2', 'bytes-env-1', 'legacy-pre-m6g']);
+          assert.deepEqual(readEnv.json.entries.map(e => e.reason), ['bytes-env-2', 'bytes-env-1']);
         })(),
         (async () => {
           await submit(optCtx.b, 'bytes-opt-1', 'Write-Output 1');
@@ -1908,7 +1839,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
           assert.equal(st.auditArchives.length, 0);
         })
       ]);
-      return 'Verified byte-threshold auto-rotation (env & options), invalid fallback, and legacy audit absorption';
+      return 'Verified byte-threshold auto-rotation (env & options), and invalid fallback';
     } finally {
       for (const b of openBrokers) { try { await b.close(); } catch {} }
       fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -1916,6 +1847,113 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
   } finally {
     if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
     if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
+  }
+});
+
+await runCase('A5-UNIT-01', 'validatePayload (pure): accepts/normalizes valid payloads, rejects each malformed field with a 400 message', async () => {
+  const { validatePayload } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'ipc.mjs')).href);
+  const good = { mode: 'ScriptText', reason: '  why  ', script: 'echo', workDir: 'C:\\Windows' };
+  const ok = validatePayload(good);
+  assert.deepEqual(ok.value, { mode: 'ScriptText', reason: 'why', script: 'echo', workDir: 'C:\\Windows', args: [], encoding: 'auto', normalWindow: false });
+  assert.deepEqual(validatePayload({ ...good, args: ['a', 'b'], encoding: 'utf16', normalWindow: 1 }).value.args, ['a', 'b']);
+  assert.equal(validatePayload({ ...good, args: null, encoding: '' }).value.encoding, 'auto');
+  assert.equal(validatePayload({ ...good, script: '' }).value.script, '');
+  const cases = [
+    [null, /JSON object/], [[], /JSON object/], ['x', /JSON object/],
+    [{ ...good, mode: 'Nope' }, /mode must be/], [{ ...good, mode: undefined }, /mode must be/],
+    [{ ...good, reason: '   ' }, /reason must be/], [{ ...good, reason: 5 }, /reason must be/],
+    [{ ...good, script: 5 }, /script must be a string/], [{ ...good, script: undefined }, /script must be a string/],
+    [{ ...good, workDir: '' }, /workDir must be/], [{ ...good, workDir: {} }, /workDir must be/],
+    [{ ...good, args: 'a' }, /args must be an array of strings/], [{ ...good, args: ['a', 1] }, /args must be an array of strings/],
+    [{ ...good, args: [{}] }, /args must be an array of strings/],
+    [{ ...good, encoding: 'latin1' }, /encoding must be/]
+  ];
+  for (const [payload, re] of cases) {
+    const r = validatePayload(payload);
+    assert.equal(r.value, undefined, JSON.stringify(payload));
+    assert.equal(r.error.status, 400);
+    assert.match(r.error.message, re, JSON.stringify(payload));
+  }
+  return 'validatePayload normalized valid payloads and rejected all malformed fields';
+});
+
+await runCase('A5-UNIT-02', 'Jobs state machine (unit): missing helper fails closed with audit + SSE outcome; helper events map to outcomes; exit codes fail closed', async () => {
+  const brokerDir = path.join(opts.repoRoot, 'sidecars', 'broker');
+  const { createJobs, createJob, preflightFailureBody } = await import(pathToFileURL(path.join(brokerDir, 'jobs.mjs')).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-jobs-unit-'));
+  try {
+    const appended = [];
+    let changes = 0;
+    const reminderCalls = [];
+    const jobs = createJobs({
+      config: { click1TimeoutSeconds: 0, reminderIntervalSeconds: 0 },
+      helperPath: path.join(tmp, 'missing_helper.ps1'),
+      runnerPath: 'C:\\runner.ps1',
+      cacheDir: tmp,
+      audit: { append: (e) => appended.push(e) },
+      reminder: { stop: () => reminderCalls.push('stop'), schedule: () => reminderCalls.push('schedule') },
+      onChange: () => { changes++; },
+      onOutput: () => {},
+      preflightTimeoutMs: 1000
+    });
+    const fields = (id) => ({ requestId: id, mode: 'ScriptText', reason: id, script: 'echo', args: [], workDir: 'C:\\Windows', encoding: 'auto', normalWindow: false, targetMeta: null, manifestFile: '', manifestSha256: 'ab'.repeat(32) });
+    const fakeRes = () => {
+      const r = { writes: [], writableEnded: false, writeHead() {}, flushHeaders() {}, write(s) { r.writes.push(String(s)); }, end() { r.writableEnded = true; } };
+      return r;
+    };
+
+    // Missing helper file: admitted idle job is finalized RUNNER_INVALID/1204 and audited.
+    const res = fakeRes();
+    const j1 = createJob(fields('req-unit-1'));
+    jobs.admit(j1, res);
+    assert.equal(j1.finished, true);
+    assert.equal(j1.outcome, 'RUNNER_INVALID');
+    assert.equal(j1.exitCode, 1204);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].requestId, 'req-unit-1');
+    assert.equal(res.writableEnded, true);
+    assert.ok(res.writes.some((w) => w.includes('event: outcome') && w.includes('RUNNER_INVALID')));
+    assert.equal(jobs.active, null);
+    assert.ok(changes > 0);
+
+    // Helper events on a detached job map to the documented outcomes.
+    const run = (event) => {
+      const j = createJob({ ...fields('req-unit-ev'), state: 'AWAITING_CLICK1', click1TimeoutSeconds: 0 });
+      jobs.handleHelperEvent(j, event);
+      return j;
+    };
+    assert.deepEqual([run({ event: 'exit', exitCode: 3 })].map(j => [j.outcome, j.exitCode])[0], ['COMPLETED', 3]);
+    assert.deepEqual([run({ event: 'exit' })].map(j => [j.outcome, j.exitCode])[0], ['RUNNER_INVALID', 1204]);
+    assert.deepEqual([run({ event: 'exit', exitCode: '0' })].map(j => [j.outcome, j.exitCode])[0], ['RUNNER_INVALID', 1204]);
+    assert.deepEqual([run({ event: 'click1_decision', decision: 'deny' })].map(j => [j.outcome, j.exitCode])[0], ['DENIED_CLICK1', 1223]);
+    assert.deepEqual([run({ event: 'click1_decision', decision: 'timeout' })].map(j => [j.outcome, j.exitCode])[0], ['TIMEOUT_CLICK1', 1460]);
+    assert.deepEqual([run({ event: 'uac_denied' })].map(j => [j.outcome, j.exitCode])[0], ['DENIED_UAC', 1223]);
+    assert.deepEqual([run({ event: 'runner_error', code: 'SHA256_MISMATCH' })].map(j => [j.outcome, j.exitCode])[0], ['SHA256_MISMATCH', 1205]);
+    assert.deepEqual([run({ event: 'runner_error', code: 'OTHER' })].map(j => [j.outcome, j.exitCode])[0], ['RUNNER_INVALID', 1204]);
+    assert.deepEqual([run({ event: 'killed' })].map(j => [j.outcome, j.exitCode])[0], ['KILLED', 1207]);
+    assert.deepEqual([run({ event: 'cancelled' })].map(j => [j.outcome, j.exitCode])[0], ['CANCELLED', 1201]);
+    assert.deepEqual([run({ event: 'preflight_result', ok: false, code: 'E_SESSION_NOT_INTERACTIVE' })].map(j => [j.outcome, j.exitCode])[0], ['SESSION_NOT_INTERACTIVE', 1202]);
+    assert.equal(run({ event: 'preflight_result', ok: true }).finished, false);
+    assert.equal(run({ event: 'uac_started' }).state, 'AWAITING_UAC');
+    const running = run({ event: 'runner_connected' });
+    assert.equal(running.state, 'RUNNING');
+    assert.ok(reminderCalls.includes('schedule'));
+    const withOutput = createJob({ ...fields('req-unit-out'), state: 'RUNNING' });
+    jobs.handleHelperEvent(withOutput, { event: 'stdout', text: 'hello' });
+    jobs.handleHelperEvent(withOutput, { event: 'stderr', text: 'oops' });
+    jobs.handleHelperEvent(withOutput, { event: 'stdout', requestId: 'someone-else', text: 'ignored' });
+    assert.equal(withOutput.ring.getTailText(), 'hellooops');
+    const done = run({ event: 'exit', exitCode: 0 });
+    jobs.handleHelperEvent(done, { event: 'killed' });
+    assert.equal(done.outcome, 'COMPLETED', 'finalize is idempotent');
+
+    // 409 body mapping.
+    assert.equal(preflightFailureBody({ exitCode: 1203, detail: 'busy' }).outcome, 'SIDECAR_UNAVAILABLE');
+    assert.equal(preflightFailureBody({ code: 'E_RUNNER_INVALID' }).exitCode, 1204);
+    assert.deepEqual(preflightFailureBody({ code: 'X', exitCode: 1202 }), { ok: false, outcome: 'SESSION_NOT_INTERACTIVE', exitCode: 1202, message: 'Arrival pre-flight check failed' });
+    return 'Jobs unit: fail-closed missing helper, event-to-outcome mapping, idempotent finalize, 409 mapping';
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -2023,7 +2061,7 @@ await runCase('A5-INC-02', 'In-memory audit counters: seeded at load, correct ac
     const s0 = (await postUi('/api/state', {})).json;
     assert.equal(s0.audit.length, 2, 'seeded audit entries loaded');
     // Seeded counter (2 lines) + 1 new line reaches the threshold of 3 -> rotate.
-    await submitIpc('inc02-a');
+    assert.equal((await submitIpc('inc02-a')).status, 200);
     const s1 = (await postUi('/api/state', {})).json;
     assert.deepEqual(s1.audit, []);
     assert.equal(s1.auditArchives.length, 1);
@@ -2032,22 +2070,22 @@ await runCase('A5-INC-02', 'In-memory audit counters: seeded at load, correct ac
     const rd = await postUi('/api/action', { action: 'read-audit-archive', name: s1.auditArchives[0].name });
     assert.equal(rd.json.entries.length, 3);
     // Counter reset by rotation: two more lines do not rotate, the third does.
-    await submitIpc('inc02-b');
-    await submitIpc('inc02-c');
+    assert.equal((await submitIpc('inc02-b')).status, 200);
+    assert.equal((await submitIpc('inc02-c')).status, 200);
     const s2 = (await postUi('/api/state', {})).json;
     assert.equal(s2.audit.length, 2);
     assert.equal(s2.auditArchives.length, 1);
-    await submitIpc('inc02-d');
+    assert.equal((await submitIpc('inc02-d')).status, 200);
     const s3 = (await postUi('/api/state', {})).json;
     assert.equal(s3.audit.length, 0);
     assert.equal(s3.auditArchives.length, 2);
     // Counter reset by archive-audit (clear): after clearing, two lines must not rotate.
-    await submitIpc('inc02-e');
+    assert.equal((await submitIpc('inc02-e')).status, 200);
     const clr = await postUi('/api/action', { action: 'archive-audit' });
     assert.equal(clr.json.clearedCount, 1);
     assert.ok(clr.json.state.auditSeq > s3.auditSeq);
-    await submitIpc('inc02-f');
-    await submitIpc('inc02-g');
+    assert.equal((await submitIpc('inc02-f')).status, 200);
+    assert.equal((await submitIpc('inc02-g')).status, 200);
     const s4 = (await postUi('/api/state', {})).json;
     assert.equal(s4.audit.length, 2, 'clear must reset the line counter');
     assert.equal(s4.auditArchives.length, 3);

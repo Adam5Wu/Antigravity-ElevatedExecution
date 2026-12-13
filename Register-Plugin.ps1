@@ -32,7 +32,7 @@ $sameLocation = $srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [Sy
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if (-not $sameLocation) {
-    $brokerFiles = @('package.json', 'main.mjs', 'broker_helper.ps1', 'BrokerHelper.cs', 'index.html', 'styles.css', 'app.js')
+    $brokerFiles = @('package.json', 'main.mjs', 'attribution.mjs', 'audit.mjs', 'config.mjs', 'helperProc.mjs', 'ipc.mjs', 'jobs.mjs', 'reminder.mjs', 'ring.mjs', 'stateBus.mjs', 'uiApi.mjs', 'util.mjs', 'broker_helper.ps1', 'BrokerHelper.cs', 'index.html', 'styles.css', 'app.js')
     $requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
     $requiredSourceRelPaths.Add('plugin.json') | Out-Null
     $requiredSourceRelPaths.Add('tools\Invoke-Elevated.ps1') | Out-Null

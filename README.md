@@ -45,7 +45,7 @@ flowchart LR
     end
 
     subgraph DefaultMed["Antigravity Sidecar (Session 1 / WinSta0\Default — Medium IL)"]
-        SC["elevated-exec/broker\n(SidecarApp + 1-by-1 FIFO Queue + ZIP Audit Log)"]
+        SC["elevated-exec/broker\n(SidecarApp + 1-by-1 FIFO Queue + gzip Audit Log)"]
         UI["Auxiliary Side Pane UI\n(Queue, Script Viewer, Live Output, Kill, Live/Archived Audit)"]
         Helper["Per-Request broker_helper.ps1\n(Pre-flight + Click-1/Reminder Modals + STA UAC + Pipe Server)"]
     end
@@ -138,7 +138,7 @@ Open the panel from the Auxiliary Side Pane `+` menu (**Elevated Execution**) or
 | **`Approve → UAC` / `Deny` / `Cancel`** | Mirror Click-1 approval (with foreground handoff + WinRT Toast fallback) or denial from the Side Panel, or cancel queued/pending requests. |
 | **`Kill Process Tree`** | Disposes the Named Pipe on a `RUNNING` task so the runner calls `TerminateJobObject` on the full child/grandchild tree (`OUTCOME=KILLED`, exit `1207`). |
 | **Live Output** | Streams live UTF-8 stdout/stderr (`512 KB` ring buffer) with `Follow` toggle. |
-| **Audit History (`Live` \| `Archived`)** | **`Live` tab**: up to 50 recent completed `<details>` entries (`4 KB` preview/tail caps) with a 2-click `1.5 s` receding-bar **`Archive`** button (`250 ms` anti-double-click guard; disabled at `0`; reverts on timeout/`Escape`/pane-hide/`blur`) that packages `audit.jsonl` in-process via `node:zlib` into `DATA_DIR\archives\audit-<timestamp>-<hex>.zip` (leaving ongoing/queued jobs intact).<br>**Unified Auto-Rotation**: at `200` lines or `5 MB`, `appendAuditRecord()` uses the same pure in-process PKZIP writer to archive `audit.jsonl` into `DATA_DIR\archives\audit-*.zip`, atomically truncates `audit.jsonl`, resets live cache, and refreshes the **`Archived`** picker over SSE (zero loose `audit.*.jsonl` files).<br>**`Archived` tab**: newest-first **`<select>` Archive Picker** + **`Open Folder`** button (`explorer.exe` on `DATA_DIR\archives\`), reading `.zip` entries in-process via `node:zlib` (STORE/DEFLATE, CRC-32 check, `<= 16 MiB` anti-zip-bomb guard, strict `^audit-[A-Za-z0-9._-]+\.zip$` & non-reparse containment) with the shared `<details>` renderer isolated from SSE refreshes. |
+| **Audit History (`Live` \| `Archived`)** | **`Live` tab**: up to 50 recent completed `<details>` entries (`4 KB` preview/tail caps) with a 2-click `1.5 s` receding-bar **`Archive`** button (`250 ms` anti-double-click guard; disabled at `0`; reverts on timeout/`Escape`/pane-hide/`blur`) that compresses `audit.jsonl` in-process via `node:zlib` (gzip) into `DATA_DIR\archives\audit-<timestamp>-<hex>.jsonl.gz` (leaving ongoing/queued jobs intact).<br>**Unified Auto-Rotation**: at `200` lines or `5 MB`, `appendAuditRecord()` uses the same `archiveLive()` to gzip `audit.jsonl` into `DATA_DIR\archives\audit-*.jsonl.gz`, atomically truncates `audit.jsonl`, resets live cache, and refreshes the **`Archived`** picker over SSE (zero loose `audit.*.jsonl` files).<br>**`Archived` tab**: newest-first **`<select>` Archive Picker** + **`Open Folder`** button (`explorer.exe` on `DATA_DIR\archives\`), reading `.jsonl.gz` archives in-process via `node:zlib` (gzip CRC check, `<= 16 MiB` `maxOutputLength` bomb guard, strict `^audit-[A-Za-z0-9._-]+\.jsonl\.gz$` & non-reparse containment) with the shared `<details>` renderer isolated from SSE refreshes. |
 | **Settings** | Configure `click1TimeoutSeconds` (default `300 s`, `0` = no timeout) and `reminderIntervalSeconds` (default `300 s`, `0` = off). |
 
 ### 2. Client CLI (`Invoke-Elevated.ps1`)
@@ -214,7 +214,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1 -SelfTest
 ```
 
-*(The Node.js broker IPC / SSE / PKZIP archive & auto-rotation suite in `tests\Test-BrokerIpc.mjs` is invoked automatically by `Run-ProgrammaticChecks.ps1` via Antigravity's `agy-node.cmd` with `--import=<sidecar_sdk/register_loader.js>`.)*
+*(The Node.js broker IPC / SSE / gzip archive & auto-rotation suite in `tests\Test-BrokerIpc.mjs` is invoked automatically by `Run-ProgrammaticChecks.ps1` via Antigravity's `agy-node.cmd` with `--import=<sidecar_sdk/register_loader.js>`.)*
 
 ---
 
@@ -251,7 +251,14 @@ Antigravity-ElevatedExecution/
 │   └── broker/
 │       ├── sidecar.json                     # Sidecar manifest (SIDECAR_UI_ENTRYPOINT_AUX_PANE)
 │       ├── package.json                     # Node ESM config ("type": "module")
-│       ├── main.mjs                         # SidecarApp, FIFO queue, loopback IPC, ZIP audit & rotation
+│       ├── main.mjs                         # Thin entry: wires the modules below, exports startBroker(options)
+│       ├── config.mjs / util.mjs / ring.mjs # Config parsing, shared helpers, bounded output ring buffer
+│       ├── attribution.mjs                  # Source/target metadata sanitizing, agent attribution lookup
+│       ├── audit.mjs                        # Audit log, gzip archives (rotate/archive/list/read)
+│       ├── helperProc.mjs                   # PowerShell helper spawn, JSON-lines channel, retire/kill
+│       ├── jobs.mjs / reminder.mjs          # FIFO queue + job state machine; queued-jobs reminder
+│       ├── ipc.mjs                          # Loopback IPC server, validatePayload()
+│       ├── uiApi.mjs / stateBus.mjs         # SidecarApp routes + action map; state seq / long-poll wakeups
 │       ├── broker_helper.ps1                # Pre-flight, themed Click-1/Reminder modals, STA UAC, pipe server
 │       ├── index.html                       # Auxiliary Side Pane HTML
 │       ├── styles.css                       # Antigravity theme-aware styles
@@ -265,7 +272,7 @@ Antigravity-ElevatedExecution/
 │   ├── Test-ManifestAndSecurity.ps1         # Manifest SHA-256, ACL/reparse, DPI & WinForms theme tests
 │   ├── Test-CliAndSubsystem.ps1             # CLI arg/path hardening (UNC/device/URI) & PE subsystem tests
 │   ├── Test-Decoder.ps1                     # Per-line / idle-flush CP936/UTF-8/UTF-16LE decoder tests
-│   ├── Test-BrokerIpc.mjs                   # Loopback HTTP/SSE IPC, FIFO/Reminder, ZIP archive & rotation tests
+│   ├── Test-BrokerIpc.mjs                   # Loopback HTTP/SSE IPC, FIFO/Reminder, gzip archive & rotation tests
 │   └── Test-CrossFeatureAndWorkloads.ps1    # Cross-component workload & integration checks
 └── tools/
     └── Invoke-Elevated.ps1                  # Thin CLI client & -FilePath PE wrapper (UTF-8 BOM)
