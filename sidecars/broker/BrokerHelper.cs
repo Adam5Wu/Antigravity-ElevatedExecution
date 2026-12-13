@@ -787,6 +787,10 @@ namespace AgentElevation
         private const int SW_SHOWNORMAL = 1;
         private const int SW_SHOWMINNOACTIVE = 7;
         private const int SW_RESTORE = 9;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
         private const uint SEE_MASK_NOASYNC = 0x00000100;
         private const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
@@ -844,6 +848,9 @@ namespace AgentElevation
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -1122,6 +1129,10 @@ namespace AgentElevation
             IntPtr h = f.Handle;
             if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
             else if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNORMAL);
+            if (f.TopMost)
+            {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             try
             {
                 SetForegroundWindow(h);
