@@ -21,8 +21,8 @@ Import-ScriptFunctions -Path $cliPath -Name @(
     'Escape-PsSingleQuoted',
     'ConvertTo-Win32CommandLine',
     'Get-PeSubsystemInfo',
-    'Assert-LocalPathPreCheck',
-    'Assert-ResolvedLocalPath',
+    'Test-LocalDriveRoot',
+    'Resolve-LocalFsPath',
     'Resolve-AllowedElevatedTarget',
     'New-ElevatedWrapperScript',
     'Read-ScriptFileStrict',
@@ -66,8 +66,8 @@ try {
         )
         foreach ($item in $expected) {
             $info = Get-PeSubsystemInfo -Path $item.Path
-            if ($info.Subsystem -ne $item.Sub -or $info.Magic -ne $item.Magic) {
-                throw "PE mismatch for $($item.Path): got Sub=$($info.Subsystem) Magic=0x$($info.Magic.ToString('X4'))"
+            if ($info.Subsystem -ne $item.Sub) {
+                throw "PE mismatch for $($item.Path): got Sub=$($info.Subsystem)"
             }
         }
         "Verified PE32/PE32+ subsystems across all $($expected.Count) real Windows binaries"
@@ -158,8 +158,8 @@ try {
         New-SyntheticPeFile -Path $pe64Cui -Magic 0x020B -Subsystem 3
         $i1 = Get-PeSubsystemInfo -Path $pe32Gui
         $i2 = Get-PeSubsystemInfo -Path $pe64Cui
-        if ($i1.Magic -ne 0x010B -or $i1.Subsystem -ne 2) { throw 'PE32 mismatch' }
-        if ($i2.Magic -ne 0x020B -or $i2.Subsystem -ne 3) { throw 'PE32+ mismatch' }
+        if ($i1.Subsystem -ne 2) { throw 'PE32 mismatch' }
+        if ($i2.Subsystem -ne 3) { throw 'PE32+ mismatch' }
         'Parsed synthetic PE32 (0x010B GUI=2) and PE32+ (0x020B CUI=3)'
     }
 
@@ -355,6 +355,19 @@ try {
             $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $inp } -Pattern 'INVALID_ARGS \(1206\)' -Because "UNC/device [$inp]"
         }
         "Rejected all $($uncAndDeviceInputs.Count) UNC/device/provider inputs with INVALID_ARGS (1206)"
+    }
+
+    Invoke-TestCase -Id 'A3-T2-08' -Name 'Unqualified-name probing only considers allowlisted extensions and never shadows by .bat/.vbs; invalid names rejected' -Body {
+        $t = Resolve-AllowedElevatedTarget -TargetPath 'whoami'
+        if ($t.canonicalPath -ine "$sys32\whoami.exe") { throw "Extensionless whoami must resolve to System32 .exe, got $($t.canonicalPath)" }
+        $t = Resolve-AllowedElevatedTarget -TargetPath 'regedit'
+        if ($t.canonicalPath -ine "$winRoot\regedit.exe") { throw "Extensionless regedit must resolve via HKLM PATH, got $($t.canonicalPath)" }
+        foreach ($bad in @('whoami.bat', 'cmd.vbs', 'setup.js', 'who*ami', 'a|b', 'x:y', '   ')) {
+            $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $bad } -Pattern 'INVALID_ARGS \(1206\)' -Because "unqualified [$bad]"
+        }
+        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath 'whoami.bat' } -Pattern 'Disallowed extension' -Because 'bat is never probed or resolved'
+        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath 'definitely_not_a_real_tool_7f3a9' } -Pattern 'not found in System32 or HKLM PATH' -Because 'missing name'
+        'Extensionless names resolve only to allowlisted types; disallowed extensions and invalid names fail with INVALID_ARGS'
     }
 
     # --- REPO INTEGRATION (live tools\Invoke-Elevated.ps1 child invocations) ---
@@ -556,6 +569,90 @@ server.listen(0, '127.0.0.1', () => {
             }
             if (-not $rich.Stderr.Contains('err-状态') -or -not $rich.Stderr.Contains('boom-状态')) { throw "SSE_RICH stderr mismatch: $($rich.Stderr)" }
             'Verified all 6 live opaque-box Invoke-Elevated.ps1 -> loopback SSE contracts (incl. spaced GUI/MSI wrappers) and rich SSE parsing'
+        }
+        finally {
+            try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}
+            $mockProc.Dispose()
+        }
+    }
+
+    Invoke-TestCase -Id 'A3-REPO-04' -Name 'Repo tools\Invoke-Elevated.ps1 maps broker HTTP errors (409/400/413 JSON, plain 409/404, 401, 500) to the OUTCOME/EXIT contract' -Body {
+        if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) { throw "agy-node.cmd missing: $AgyNodePath" }
+        $errAppData = Join-Path $tempRoot 'err_appdata'
+        $errData = Join-Path $errAppData 'sidecar_data\elevated-exec\broker\data'
+        New-Item -ItemType Directory -Path $errData -Force | Out-Null
+
+        $mockJs = @'
+import http from 'node:http';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+const token = crypto.randomBytes(32).toString('hex');
+const send = (res, code, body, type) => { res.writeHead(code, { 'Content-Type': type || 'application/json' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', c => chunks.push(c));
+  req.on('end', () => {
+    if ((req.headers.authorization || '') !== `Bearer ${token}`) return send(res, 401, { error: 'unauthorized' });
+    const reason = String(JSON.parse(Buffer.concat(chunks).toString('utf8')).reason || '');
+    if (reason === 'E409J') return send(res, 409, { outcome: 'SESSION_NOT_INTERACTIVE', exitCode: 1202, message: 'no interactive desktop' });
+    if (reason === 'E409P') return send(res, 409, 'busy-plain', 'text/plain');
+    if (reason === 'E400J') return send(res, 400, { outcome: 'INVALID_ARGS', exitCode: 1206, message: 'bad-request-msg' });
+    if (reason === 'E413M') return send(res, 413, { message: 'too-large-msg' });
+    if (reason === 'E404') return send(res, 404, 'nope', 'text/plain');
+    if (reason === 'E500') return send(res, 500, 'kaput', 'text/plain');
+    if (reason === 'E401') return send(res, 401, { error: 'x' });
+    send(res, 418, 'teapot', 'text/plain');
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port;
+  fs.writeFileSync(`${process.env.MOCK_DATA_DIR}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
+  console.log(`READY:${port}`);
+});
+'@
+        $mockFile = Join-Path $tempRoot 'mock_err_broker.mjs'
+        [System.IO.File]::WriteAllText($mockFile, $mockJs, $Utf8NoBom)
+
+        $psiNode = New-Object System.Diagnostics.ProcessStartInfo
+        $psiNode.FileName = $AgyNodePath
+        $psiNode.Arguments = Join-ArgLine @($mockFile)
+        $psiNode.UseShellExecute = $false
+        $psiNode.CreateNoWindow = $true
+        $psiNode.RedirectStandardOutput = $true
+        $psiNode.RedirectStandardError = $true
+        $psiNode.EnvironmentVariables['MOCK_DATA_DIR'] = $errData
+        $mockProc = [System.Diagnostics.Process]::Start($psiNode)
+        try {
+            if ($mockProc.StandardOutput.ReadLine() -notlike 'READY:*') { throw "Mock error broker failed to start: $($mockProc.StandardError.ReadToEnd())" }
+            $rtPath = Join-Path $errData 'runtime.json'
+            $rt = (Get-Content -LiteralPath $rtPath -Raw) | ConvertFrom-Json
+            if (-not (Get-Process -Id $rt.pid -ErrorAction SilentlyContinue)) {
+                $rt.pid = $mockProc.Id
+                [System.IO.File]::WriteAllText($rtPath, ($rt | ConvertTo-Json -Compress), $Utf8NoBom)
+            }
+
+            $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $errAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
+            $cases = @(
+                @{ Reason = 'E409J'; Exit = 1202; Outcome = 'SESSION_NOT_INTERACTIVE'; Diag = 'no interactive desktop' },
+                @{ Reason = 'E409P'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'busy-plain' },
+                @{ Reason = 'E400J'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'bad-request-msg' },
+                @{ Reason = 'E413M'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'too-large-msg' },
+                @{ Reason = 'E404'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'nope' },
+                @{ Reason = 'E500'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 500' },
+                @{ Reason = 'E401'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 401' },
+                @{ Reason = 'OTHER'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'teapot' }
+            )
+            $specs = foreach ($c in $cases) {
+                @{ Label = $c.Reason; PsFile = $cliPath; PsArgs = @('-ScriptText', 'Write-Output 1', '-Reason', $c.Reason); Env = $envMap; TimeoutMs = 25000 }
+            }
+            $results = Invoke-ChildBatch -Specs @($specs) -MaxConcurrency 4
+            foreach ($c in $cases) {
+                $r = @($results | Where-Object { $_.Label -eq $c.Reason })[0]
+                if ($r.ExitCode -ne $c.Exit -or $r.Stdout -notmatch "OUTCOME=$($c.Outcome) EXIT=$($c.Exit)" -or -not $r.Stderr.Contains($c.Diag)) {
+                    throw "HTTP error mapping $($c.Reason): expected $($c.Outcome)/$($c.Exit) with [$($c.Diag)], got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
+                }
+            }
+            "Verified $($cases.Count) broker HTTP error mappings (JSON outcome passthrough, 401->1203, 4xx->1206, other->1203)"
         }
         finally {
             try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}

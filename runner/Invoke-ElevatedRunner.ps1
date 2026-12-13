@@ -30,23 +30,26 @@ $script:MaxManifestBytes            = 10485760
 $script:StaleRunAgeHours            = 24
 
 function Test-PathSegmentChainNoReparsePoint {
+    # Walks every segment (root..leaf) with ONE GetAttributes call each. -AllowMissing stops quietly at the
+    # first segment that does not exist yet (for not-yet-created install targets); -CheckChildren also
+    # rejects reparse points among the direct children of an existing leaf directory.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path,
 
-        [switch]$RequireLeafDirectory
+        [switch]$RequireLeafDirectory,
+        [switch]$AllowMissing,
+        [switch]$CheckChildren
     )
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
         throw 'RUNNER_ERROR:Path must not be empty.'
     }
-    if ($Path -notmatch '^[A-Za-z]:\\' -or -not [System.IO.Path]::IsPathRooted($Path) -or $Path.StartsWith('\\')) {
+    if ($Path -notmatch '^[A-Za-z]:\\') {
         throw "RUNNER_ERROR:Path '$Path' must be a rooted local non-UNC path."
     }
-
-    $rawParts = $Path.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
-    if ($rawParts -contains '..') {
+    if ($Path.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries) -contains '..') {
         throw "RUNNER_ERROR:Path '$Path' must not contain '..' traversal segments."
     }
 
@@ -56,44 +59,48 @@ function Test-PathSegmentChainNoReparsePoint {
         throw "RUNNER_ERROR:Unsupported drive root '$root' for path '$Path'."
     }
 
-    $driveInfo = New-Object System.IO.DriveInfo($root)
-    if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network -or $driveInfo.DriveType -eq [System.IO.DriveType]::Unknown) {
-        throw "RUNNER_ERROR:Path '$Path' resides on disallowed drive type '$($driveInfo.DriveType)'."
+    $driveType = (New-Object System.IO.DriveInfo($root)).DriveType
+    if ($driveType -eq [System.IO.DriveType]::Network -or $driveType -eq [System.IO.DriveType]::Unknown) {
+        throw "RUNNER_ERROR:Path '$Path' resides on disallowed drive type '$driveType'."
     }
 
     $segments = New-Object System.Collections.Generic.List[string]
     $segments.Add($root)
-    if ($fullPath.Length -gt $root.Length) {
-        $rel = $fullPath.Substring($root.Length)
-        $parts = @($rel.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
-        $acc = $root.TrimEnd('\')
-        foreach ($part in $parts) {
-            $acc = "$acc\$part"
-            $segments.Add($acc)
-        }
+    $acc = $root.TrimEnd('\')
+    foreach ($part in $fullPath.Substring($root.Length).Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $acc = "$acc\$part"
+        $segments.Add($acc)
     }
 
-    for ($i = 0; $i -lt $segments.Count; $i++) {
+    $lastIndex = $segments.Count - 1
+    $leafExists = $false
+    for ($i = 0; $i -le $lastIndex; $i++) {
         $seg = $segments[$i]
-        $isDir = [System.IO.Directory]::Exists($seg)
-        $isFile = [System.IO.File]::Exists($seg)
-        if (-not $isDir -and -not $isFile) {
+        try {
+            $attrs = [System.IO.File]::GetAttributes($seg)
+        } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+            if ($AllowMissing) { break }
             throw "RUNNER_ERROR:Path segment does not exist: '$seg'."
         }
-
-        $attrs = [System.IO.File]::GetAttributes($seg)
         if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "RUNNER_ERROR:ReparsePoint detected at '$seg'."
         }
 
-        $isLast = ($i -eq ($segments.Count - 1))
-        if (-not $isLast -or $RequireLeafDirectory) {
+        $isDir = ($attrs -band [System.IO.FileAttributes]::Directory) -ne 0
+        if ($i -lt $lastIndex -or $RequireLeafDirectory) {
             if (-not $isDir) {
                 throw "RUNNER_ERROR:Expected directory at '$seg'."
             }
-        } else {
-            if ($isDir) {
-                throw "RUNNER_ERROR:Expected regular file at '$seg', found directory."
+        } elseif ($isDir) {
+            throw "RUNNER_ERROR:Expected regular file at '$seg', found directory."
+        }
+        $leafExists = ($i -eq $lastIndex)
+    }
+
+    if ($CheckChildren -and $leafExists -and [System.IO.Directory]::Exists($fullPath)) {
+        foreach ($child in (New-Object System.IO.DirectoryInfo($fullPath)).GetFileSystemInfos()) {
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "RUNNER_ERROR:ReparsePoint detected on child item '$($child.FullName)'."
             }
         }
     }
@@ -249,18 +256,14 @@ function Set-LockedRunnerEnvironment {
 
     $env:TEMP = $RunTempDir
     $env:TMP = $RunTempDir
-    [System.Environment]::SetEnvironmentVariable('TEMP', $RunTempDir, [System.EnvironmentVariableTarget]::Process)
-    [System.Environment]::SetEnvironmentVariable('TMP', $RunTempDir, [System.EnvironmentVariableTarget]::Process)
 
     $hklmPath = ''
     $hklmPathExt = ''
     $envKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $false)
     if ($null -ne $envKey) {
         try {
-            $rawPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::None)
-            if ($null -ne $rawPath) { $hklmPath = [string]$rawPath }
-            $rawPathExt = $envKey.GetValue('PATHEXT', '', [Microsoft.Win32.RegistryValueOptions]::None)
-            if ($null -ne $rawPathExt) { $hklmPathExt = [string]$rawPathExt }
+            $hklmPath = [string]$envKey.GetValue('Path', '')
+            $hklmPathExt = [string]$envKey.GetValue('PATHEXT', '')
         } finally {
             $envKey.Close()
         }
@@ -281,17 +284,6 @@ function Set-LockedRunnerEnvironment {
     $env:PATH = $hklmPath
     $env:PATHEXT = $hklmPathExt
     $env:PSModulePath = $lockedPsModulePath
-    [System.Environment]::SetEnvironmentVariable('PATH', $hklmPath, [System.EnvironmentVariableTarget]::Process)
-    [System.Environment]::SetEnvironmentVariable('PATHEXT', $hklmPathExt, [System.EnvironmentVariableTarget]::Process)
-    [System.Environment]::SetEnvironmentVariable('PSModulePath', $lockedPsModulePath, [System.EnvironmentVariableTarget]::Process)
-
-    return [PSCustomObject]@{
-        Temp         = $env:TEMP
-        Tmp          = $env:TMP
-        Path         = $env:PATH
-        PathExt      = $env:PATHEXT
-        PSModulePath = $env:PSModulePath
-    }
 }
 
 function Write-RunnerLastErrorLog {
@@ -328,10 +320,7 @@ function Read-VerifiedManifest {
         [int]$MaxBytes = $script:MaxManifestBytes
     )
 
-    if ($ManifestSha256 -notmatch '^[0-9a-fA-F]{64}$') {
-        throw "RUNNER_ERROR:Invalid ManifestSha256 format."
-    }
-
+    # ManifestSha256 format is validated by the caller (validate_args phase); a malformed value cannot match below.
     Test-PathSegmentChainNoReparsePoint -Path $ManifestFile
 
     $rawBytes = $null
@@ -389,7 +378,7 @@ function Read-VerifiedManifest {
         throw 'RUNNER_ERROR:Manifest missing required "workDir" field.'
     }
     $workDir = [string]$parsed['workDir']
-    if (-not [System.IO.Directory]::Exists($workDir) -or -not (Test-Path -LiteralPath $workDir -PathType Container)) {
+    if (-not [System.IO.Directory]::Exists($workDir)) {
         throw "RUNNER_ERROR:Manifest workDir does not exist or is not a directory: '$workDir'."
     }
 
@@ -423,7 +412,6 @@ function Read-VerifiedManifest {
 
 function Write-VerbatimScriptFile {
     [CmdletBinding()]
-    [OutputType([string])]
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyString()]
@@ -440,7 +428,6 @@ function Write-VerbatimScriptFile {
 
     $utf8Bom = New-Object System.Text.UTF8Encoding($true)
     [System.IO.File]::WriteAllText($DestPath, $textToWrite, $utf8Bom)
-    return $DestPath
 }
 
 function Initialize-RunnerNativeTypes {
@@ -486,7 +473,7 @@ function Initialize-RunnerNativeTypes {
     $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
     $offset = if ($csBytes.Length -ge 3 -and $csBytes[0] -eq 0xEF -and $csBytes[1] -eq 0xBB -and $csBytes[2] -eq 0xBF) { 3 } else { 0 }
     $csText = $strictUtf8.GetString($csBytes, $offset, $csBytes.Length - $offset)
-    Add-Type -TypeDefinition $csText -Language CSharp -ReferencedAssemblies @('System.Core')
+    Add-Type -TypeDefinition $csText -Language CSharp
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
@@ -508,15 +495,9 @@ $pipeClient = $null
 $phase = 'init'
 
 try {
-    # 2. Sweep >24h subdirs (skipping reparse points, keeping last-error.log), isolate TEMP/TMP, lock HKLM PATH/PATHEXT/PSModulePath
-    $phase = 'env_lockdown'
-    Invoke-SweepStaleRunnerTempDirs -TmpRoot $script:ProductionTmpRoot -MaxAgeHours $script:StaleRunAgeHours
-    $runTempDir = New-IsolatedRunnerTempDir -TmpRoot $script:ProductionTmpRoot
-    Set-LockedRunnerEnvironment -RunTempDir $runTempDir | Out-Null
-
-    # 3. Validate mandatory CLI parameters
+    # 2. Validate pure-string CLI parameters first (fail fast, before any filesystem work)
     $phase = 'validate_args'
-    if ([string]::IsNullOrWhiteSpace($PipeName) -or $PipeName -notmatch '^ag-elev-[0-9a-fA-F]{32}$') {
+    if ($PipeName -notmatch '^ag-elev-[0-9a-fA-F]{32}$') {
         throw "Invalid -PipeName '$PipeName'."
     }
     if ($CallerPid -le 0) {
@@ -525,12 +506,18 @@ try {
     if ($CallerStart -le 0) {
         throw "Invalid -CallerStart '$CallerStart'."
     }
-    if ([string]::IsNullOrWhiteSpace($ManifestFile) -or $ManifestFile -notmatch '^[A-Za-z]:\\' -or -not [System.IO.Path]::IsPathRooted($ManifestFile) -or $ManifestFile.StartsWith('\\')) {
+    if ($ManifestFile -notmatch '^[A-Za-z]:\\') {
         throw "Invalid -ManifestFile '$ManifestFile'."
     }
-    if ([string]::IsNullOrWhiteSpace($ManifestSha256) -or $ManifestSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    if ($ManifestSha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw "Invalid -ManifestSha256 '$ManifestSha256'."
     }
+
+    # 3. Sweep >24h subdirs (skipping reparse points, keeping last-error.log), isolate TEMP/TMP, lock HKLM PATH/PATHEXT/PSModulePath
+    $phase = 'env_lockdown'
+    Invoke-SweepStaleRunnerTempDirs -TmpRoot $script:ProductionTmpRoot -MaxAgeHours $script:StaleRunAgeHours
+    $runTempDir = New-IsolatedRunnerTempDir -TmpRoot $script:ProductionTmpRoot
+    Set-LockedRunnerEnvironment -RunTempDir $runTempDir
 
     # 4. Compile/load inline C# types AFTER TEMP/TMP and PATH lockdown
     $phase = 'add_type'
@@ -555,7 +542,7 @@ try {
     # 7. Write verified script verbatim with UTF-8 BOM and zero injected prelude
     $phase = 'write_script'
     $scriptPath = [System.IO.Path]::Combine($runTempDir, 'script.ps1')
-    Write-VerbatimScriptFile -ScriptText $manifest.Script -DestPath $scriptPath | Out-Null
+    Write-VerbatimScriptFile -ScriptText $manifest.Script -DestPath $scriptPath
 
     # 8. Execute child PS 5.1 in Job Object (no KILL_ON_JOB_CLOSE) with live stream pump
     $phase = 'execute'
@@ -572,7 +559,8 @@ try {
         $childExe,
         $childArgLine,
         $manifest.WorkDir,
-        $manifest.Encoding
+        $manifest.Encoding,
+        500, 200, 1000, $true
     )
 
     exit $exitCode

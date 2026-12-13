@@ -380,6 +380,102 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         'Verified non-elevated installer payload, byte-load DLL, hash-mismatch Add-Type fallback, idempotency, and Register-Plugin BrokerHelper.cs bundle'
     }
 
+    Invoke-TestCase -Id 'A2-T1-07' -Name 'Installer reuses the vetted runner helpers (dot-source), has no private copies, and path-chain AllowMissing/CheckChildren/junction semantics hold' -Body {
+        . $installerPath
+        foreach ($fn in @('Test-PathSegmentChainNoReparsePoint', 'Test-RunnerTmpDirectory')) {
+            $cmd = Get-Command $fn -CommandType Function
+            if ($cmd.ScriptBlock.File -ne $runnerPath) { throw "$fn must come from the dot-sourced runner, got: $($cmd.ScriptBlock.File)" }
+        }
+        foreach ($gone in @('Assert-AncestryNoReparsePoint', 'Test-PathNoReparsePoint')) {
+            if (Get-Command $gone -ErrorAction SilentlyContinue) { throw "Installer must not keep a private copy: $gone" }
+        }
+        $modeValid = @((Get-Command Test-ObjectSecurityCompliance).Parameters['Mode'].Attributes |
+            Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+            ForEach-Object { $_.ValidValues })
+        if ($modeValid -contains 'ProgramDataAdminOnly') {
+            throw 'ProgramDataAdminOnly mode must be gone (ProgramData dirs use Test-RunnerTmpDirectory)'
+        }
+
+        $base = Join-Path $tempRoot 'chain_reuse'
+        $realDir = Join-Path $base 'real'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $realDir 'f.txt'), 'x', $Utf8NoBom)
+
+        # AllowMissing: missing leaf and missing intermediate segments are tolerated, an existing file leaf is not a directory.
+        Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'not_yet\deeper') -RequireLeafDirectory -AllowMissing
+        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'not_yet') -RequireLeafDirectory } -Pattern 'does not exist' -Because 'missing without -AllowMissing'
+        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'f.txt') -RequireLeafDirectory -AllowMissing } -Pattern 'Expected directory' -Because 'file where directory required'
+
+        # CheckChildren: a junction among the direct children is rejected; without the switch the directory itself is fine.
+        $outside = Join-Path $base 'outside'
+        New-Item -ItemType Directory -Path $outside -Force | Out-Null
+        $childJunc = Join-Path $realDir 'child_junc'
+        New-TestJunction -LinkPath $childJunc -TargetPath $outside
+        Test-PathSegmentChainNoReparsePoint -Path $realDir -RequireLeafDirectory
+        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path $realDir -RequireLeafDirectory -CheckChildren } -Pattern 'ReparsePoint detected on child' -Because 'junction child'
+        $null = Assert-Throws { Install-HardenedDirectory -Path $realDir } -Pattern 'ReparsePoint detected on child' -Because 'Install-HardenedDirectory child sweep'
+        Remove-TestJunction -LinkPath $childJunc
+        if (-not (Test-Path -LiteralPath (Join-Path $realDir 'f.txt'))) { throw 'junction cleanup damaged real dir' }
+
+        # Parent junction on the way to a not-yet-created target is rejected even with -AllowMissing.
+        $parentJunc = Join-Path $base 'parent_junc'
+        New-TestJunction -LinkPath $parentJunc -TargetPath $outside
+        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $parentJunc 'new_leaf') -RequireLeafDirectory -AllowMissing } -Pattern 'ReparsePoint detected' -Because 'junction ancestor'
+        Remove-TestJunction -LinkPath $parentJunc
+        'Installer dot-sources the vetted runner helpers; chain AllowMissing/CheckChildren/junction checks verified'
+    }
+
+    Invoke-TestCase -Id 'A2-T1-08' -Name 'Register-Plugin bundles via one list + broker mjs glob, drops stale files, merges sidecar.json (unknown keys kept), and -LinkSource clears broker copies' -Body {
+        $fakeSrc = Join-Path $tempRoot 'reg_src'
+        $files = [ordered]@{
+            'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
+            'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
+            'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
+            'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\BrokerHelper.cs' = 'c'; 'sidecars\broker\index.html' = 'i'
+            'sidecars\broker\styles.css' = 'c'; 'sidecars\broker\app.js' = 'a'
+            'sidecars\broker\sidecar.json' = '{"command":"node","args":["main.mjs"],"env":{"FOO":"bar"},"x_custom":{"keep":[1,2]},"ui_config":{"views":[{"path":"/"},{"path":"/second"}]}}'
+        }
+        foreach ($rel in $files.Keys) {
+            $p = Join-Path $fakeSrc $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
+            [System.IO.File]::WriteAllText($p, $files[$rel], $Utf8NoBom)
+        }
+        $fakeReg = Join-Path $fakeSrc 'Register-Plugin.ps1'
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'Register-Plugin.ps1') -Destination $fakeReg -Force
+
+        $dest = Join-Path $tempRoot 'reg_dest'
+        foreach ($stale in @('sidecars\broker\old_module.mjs', 'assets\old-screenshot.png', 'tools\gone.ps1')) {
+            $p = Join-Path $dest $stale
+            New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
+            [System.IO.File]::WriteAllText($p, 'stale', $Utf8NoBom)
+        }
+
+        $r1 = Invoke-Child -PsFile $fakeReg -PsArgs @('-PluginRoot', $dest) -TimeoutMs 20000
+        if ($r1.ExitCode -ne 0) { throw "Register-Plugin failed: $($r1.Stderr) $($r1.Stdout)" }
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\BrokerHelper.cs', 'sidecars\broker\app.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
+        }
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1')) {
+            if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
+        }
+        $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
+        if (@($sc.args).Count -ne 1 -or $sc.args[0] -ne 'main.mjs') { throw "args mismatch: $($sc.args -join ',')" }
+        if ($sc.env.FOO -ne 'bar' -or -not $sc.env.ELEVATED_EXEC_SYNCED_AT) { throw "env merge failed: $($sc.env | ConvertTo-Json -Compress)" }
+        if (@($sc.x_custom.keep).Count -ne 2 -or @($sc.ui_config.views).Count -ne 2) { throw "unknown keys/extra views dropped: $($sc | ConvertTo-Json -Depth 8 -Compress)" }
+        if (Test-HasBom ([System.IO.File]::ReadAllBytes((Join-Path $dest 'sidecars\broker\sidecar.json')))) { throw 'sidecar.json must not have a BOM' }
+        if (Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Filter '*.tmp') { throw 'temp sidecar left behind' }
+
+        # -LinkSource: broker copies removed, args point at the checkout, source files untouched.
+        $r2 = Invoke-Child -PsFile $fakeReg -PsArgs @('-PluginRoot', $dest, '-LinkSource') -TimeoutMs 20000
+        if ($r2.ExitCode -ne 0) { throw "Register-Plugin -LinkSource failed: $($r2.Stderr) $($r2.Stdout)" }
+        $left = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -File | ForEach-Object { $_.Name })
+        if ($left.Count -ne 1 -or $left[0] -ne 'sidecar.json') { throw "Link mode must leave only sidecar.json in broker dir, got: $($left -join ',')" }
+        $sc2 = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
+        if ($sc2.args[0] -ne (($fakeSrc -replace '\\', '/') + '/sidecars/broker/main.mjs')) { throw "link args mismatch: $($sc2.args -join ',')" }
+        if (-not (Test-Path -LiteralPath (Join-Path $fakeSrc 'sidecars\broker\extra_module.mjs'))) { throw 'source was modified' }
+        'Verified bundle list + mjs glob, logo-only assets, stale removal, sidecar.json merge, and -LinkSource cleanup'
+    }
+
     Invoke-TestCase -Id 'A2-REPO-01' -Name 'Repo RunnerNative.cs & Invoke-ElevatedRunner.ps1 no KILL_ON_JOB_CLOSE (comment-stripped pin) & non-elevated fail-closed' -Body {
         $strippedPs = Get-CommentStrippedText -Path $runnerPath -StripCComments
         $strippedCs = Get-CommentStrippedText -Path $runnerCsPath -StripCComments

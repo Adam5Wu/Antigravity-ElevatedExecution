@@ -1,11 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Thin CLI client for the elevated-exec Antigravity sidecar broker.
+    Validating CLI client for the elevated-exec Antigravity sidecar broker.
 
 .DESCRIPTION
-    Submits elevated PowerShell scripts or allowlisted native executables to the
-    elevated-exec sidecar over authenticated loopback HTTP/SSE, streaming live
+    Validates and canonicalizes local paths (no UNC/WebDAV/provider access, allowlisted
+    executable types only), then submits elevated PowerShell scripts or native executables
+    to the elevated-exec sidecar over authenticated loopback HTTP/SSE, streaming live
     UTF-8 output and emitting a deterministic [elevated-exec] OUTCOME=... EXIT=...
     contract.
 #>
@@ -56,10 +57,8 @@ function Exit-WithOutcome {
     )
     if (-not [string]::IsNullOrWhiteSpace($Diagnostic)) {
         [Console]::Error.WriteLine($Diagnostic)
-        [Console]::Error.Flush()
     }
     [Console]::Out.WriteLine(("[elevated-exec] OUTCOME={0} EXIT={1}" -f $Outcome, $ExitCode))
-    [Console]::Out.Flush()
     exit $ExitCode
 }
 
@@ -84,7 +83,7 @@ function ConvertTo-Win32CommandLine {
 
 function Get-PeSubsystemInfo {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+    if (-not [System.IO.File]::Exists($Path)) {
         throw "INVALID_ARGS (1206): PE file not found: $Path"
     }
     $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -113,22 +112,29 @@ function Get-PeSubsystemInfo {
             throw ("INVALID_ARGS (1206): Unsupported PE OptionalHeader magic (0x{0:X4}) in {1}" -f $magic, $Path)
         }
         $fs.Position = $eLfanew + 92
-        $subsystem = $br.ReadUInt16()
-        return [pscustomobject]@{
-            Magic     = $magic
-            Subsystem = $subsystem
-        }
+        return [pscustomobject]@{ Subsystem = $br.ReadUInt16() }
     }
     finally {
         $fs.Dispose()
     }
 }
 
-function Assert-LocalPathPreCheck {
+function Test-LocalDriveRoot {
+    # $false for Network/Unknown drive types (classifying a drive letter needs no network I/O).
+    param([Parameter(Mandatory = $true)][string]$Root)
+    $type = (New-Object System.IO.DriveInfo($Root)).DriveType
+    return ($type -ne [System.IO.DriveType]::Network -and $type -ne [System.IO.DriveType]::Unknown)
+}
+
+function Resolve-LocalFsPath {
+    # The ONE validated resolver for -FilePath (qualified), -ScriptFile and -WorkDir. Security ordering: every
+    # pure-string rejection (URI scheme, UNC/device, network drive letter, non-local CWD for relative input)
+    # runs BEFORE any filesystem call, so UNC/WebDAV paths are never touched (no NTLM leakage).
+    # Returns the resolved FileSystem ProviderPath of an existing Leaf (file) or Container (directory).
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path,
         [Parameter(Mandatory = $true)][string]$ParamName,
-        [switch]$CheckCwdForRelative
+        [Parameter(Mandatory = $true)][ValidateSet('Leaf', 'Container')][string]$Kind
     )
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -140,160 +146,100 @@ function Assert-LocalPathPreCheck {
     if ($Path -match '^\s*[\\/]{2}' -or $Path -match '^\s*\\\?\?\\') {
         throw "INVALID_ARGS (1206): UNC and device paths are not allowed in ${ParamName}: $Path"
     }
-
-    if ($Path -match '^\s*([A-Za-z]):') {
-        $driveRoot = ($Matches[1].ToUpperInvariant() + ':\')
-        $driveInfo = New-Object System.IO.DriveInfo($driveRoot)
-        if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network -or $driveInfo.DriveType -eq [System.IO.DriveType]::Unknown) {
-            throw "INVALID_ARGS (1206): Network or unknown drive paths are not allowed in ${ParamName}: $Path"
-        }
+    if ($Path -match '^\s*([A-Za-z]):' -and -not (Test-LocalDriveRoot ($Matches[1].ToUpperInvariant() + ':\'))) {
+        throw "INVALID_ARGS (1206): Network or unknown drive paths are not allowed in ${ParamName}: $Path"
     }
-
-    if ($CheckCwdForRelative -and ($Path -notmatch '^\s*[A-Za-z]:[\\/]')) {
+    if ($Path -notmatch '^\s*[A-Za-z]:[\\/]') {
+        # Relative input resolves against the current location, which must itself be a local drive directory.
         $loc = Get-Location
-        if ($null -eq $loc -or $null -eq $loc.Provider -or $loc.Provider.Name -ne 'FileSystem') {
-            throw "INVALID_ARGS (1206): Non-filesystem current working directory is not allowed for relative path in ${ParamName}: $Path"
-        }
-        $cwdPath = [string]$loc.ProviderPath
-        if ($cwdPath -match '^\s*[\\/]{2}' -or $cwdPath -notmatch '^[A-Za-z]:\\') {
-            throw "INVALID_ARGS (1206): UNC or non-drive current working directory ($cwdPath) is not allowed for relative path in ${ParamName}: $Path"
-        }
-        $cwdRoot = [System.IO.Path]::GetPathRoot($cwdPath)
-        if ($cwdRoot -notmatch '^[A-Za-z]:\\$') {
-            throw "INVALID_ARGS (1206): Unsupported current drive root '$cwdRoot' for relative path in ${ParamName}: $Path"
-        }
-        $cwdDrive = New-Object System.IO.DriveInfo($cwdRoot)
-        if ($cwdDrive.DriveType -eq [System.IO.DriveType]::Network -or $cwdDrive.DriveType -eq [System.IO.DriveType]::Unknown) {
-            throw "INVALID_ARGS (1206): Network or unknown current drive ($cwdRoot) is not allowed for relative path in ${ParamName}: $Path"
+        $cwd = [string]$loc.ProviderPath
+        if ($loc.Provider.Name -ne 'FileSystem' -or $cwd -notmatch '^[A-Za-z]:\\' -or -not (Test-LocalDriveRoot ([System.IO.Path]::GetPathRoot($cwd)))) {
+            throw "INVALID_ARGS (1206): Current working directory must be a local drive directory to resolve relative path in ${ParamName}: $Path"
         }
     }
-}
 
-function Assert-ResolvedLocalPath {
-    param(
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$ResolvedPath,
-        [Parameter(Mandatory = $true)][string]$ParamName
-    )
+    $resolvedItem = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $resolvedItem) {
+        if ($Kind -eq 'Container') { throw "INVALID_ARGS (1206): $ParamName does not exist or is not a directory: $Path" }
+        throw "INVALID_ARGS (1206): $ParamName file not found: $Path"
+    }
+    if ($resolvedItem.Provider.Name -ne 'FileSystem') {
+        throw "INVALID_ARGS (1206): Non-filesystem path is not allowed in ${ParamName}: $Path"
+    }
+    $resolved = $resolvedItem.ProviderPath
+    if ($resolved -notmatch '^[A-Za-z]:\\' -or -not (Test-LocalDriveRoot ([System.IO.Path]::GetPathRoot($resolved)))) {
+        throw "INVALID_ARGS (1206): Resolved path must be on a local drive in ${ParamName}: $resolved"
+    }
 
-    if ([string]::IsNullOrWhiteSpace($ResolvedPath) -or $ResolvedPath -match '^\s*[\\/]{2}' -or $ResolvedPath -notmatch '^[A-Za-z]:\\') {
-        throw "INVALID_ARGS (1206): Resolved path must be a local drive path in ${ParamName}: $ResolvedPath"
+    if ($Kind -eq 'Container') {
+        if (-not [System.IO.Directory]::Exists($resolved)) {
+            throw "INVALID_ARGS (1206): $ParamName does not exist or is not a directory: $Path"
+        }
+    } elseif ([System.IO.Directory]::Exists($resolved)) {
+        throw "INVALID_ARGS (1206): Directory path is not allowed in ${ParamName}: $Path"
+    } elseif (-not [System.IO.File]::Exists($resolved)) {
+        throw "INVALID_ARGS (1206): $ParamName file not found: $Path"
     }
-    $root = [System.IO.Path]::GetPathRoot($ResolvedPath)
-    if ($root -notmatch '^[A-Za-z]:\\$') {
-        throw "INVALID_ARGS (1206): Unsupported drive root '$root' in ${ParamName}: $ResolvedPath"
-    }
-    $driveInfo = New-Object System.IO.DriveInfo($root)
-    if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network -or $driveInfo.DriveType -eq [System.IO.DriveType]::Unknown) {
-        throw "INVALID_ARGS (1206): Network or unknown drive paths are not allowed in ${ParamName}: $ResolvedPath"
-    }
+    return $resolved
 }
 
 function Resolve-AllowedElevatedTarget {
     param([Parameter(Mandatory = $true)][string]$TargetPath)
 
-    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
-        throw 'INVALID_ARGS (1206): -FilePath must not be empty or whitespace.'
-    }
-    $isQualified = ($TargetPath.Contains('\') -or $TargetPath.Contains('/') -or ($TargetPath -match '^\s*[A-Za-z]:'))
-    Assert-LocalPathPreCheck -Path $TargetPath -ParamName '-FilePath' -CheckCwdForRelative:$isQualified
     if ($TargetPath -imatch '\.ps1$') {
         throw "INVALID_ARGS (1206): PowerShell scripts (.ps1) must use -ScriptFile instead of -FilePath: $TargetPath"
     }
 
     $allowedExts = @('.exe', '.com', '.msc', '.cpl', '.msi')
-    $resolved = $null
 
-    if ($isQualified) {
-        if (Test-Path -LiteralPath $TargetPath -PathType Container) {
-            throw "INVALID_ARGS (1206): Directory path is not allowed in -FilePath: $TargetPath"
-        }
-        if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
-            throw "INVALID_ARGS (1206): Target file not found: $TargetPath"
-        }
-        $resolvedItem = Resolve-Path -LiteralPath $TargetPath
-        if ($resolvedItem.Provider.Name -ne 'FileSystem') {
-            throw "INVALID_ARGS (1206): Non-filesystem path is not allowed in -FilePath: $TargetPath"
-        }
-        $resolved = $resolvedItem.ProviderPath
+    if ($TargetPath.Contains('\') -or $TargetPath.Contains('/') -or ($TargetPath -match '^\s*[A-Za-z]:')) {
+        $resolved = Resolve-LocalFsPath -Path $TargetPath -ParamName '-FilePath' -Kind Leaf
     }
     else {
-        # Strictly resolve unqualified names against System32 and HKLM PATH — NEVER WorkDir or cwd.
-        $sys32 = [System.Environment]::SystemDirectory
-        $envRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-        $hklmEnv = Get-ItemProperty -LiteralPath $envRegPath
-        $hklmPathRaw = if ($hklmEnv.PSObject.Properties['Path']) { [string]$hklmEnv.Path } else { '' }
-        $hklmExpanded = [System.Environment]::ExpandEnvironmentVariables($hklmPathRaw)
-
-        $searchDirs = New-Object 'System.Collections.Generic.List[string]'
-        $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        if ($seenDirs.Add($sys32)) {
-            $searchDirs.Add($sys32) | Out-Null
+        # Unqualified names resolve ONLY against System32 and the HKLM PATH - NEVER WorkDir or cwd - and only
+        # with allowlisted extensions (a .bat/.vbs earlier in PATH can never shadow a later .exe).
+        if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+            throw "INVALID_ARGS (1206): Invalid unqualified target name: '$TargetPath'."
         }
-        foreach ($entry in ($hklmExpanded -split ';')) {
-            $trimmed = $entry.Trim()
-            if ($trimmed -and $seenDirs.Add($trimmed)) {
-                $searchDirs.Add($trimmed) | Out-Null
+        $hklmEnvKey = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        $searchDirs = @([System.Environment]::SystemDirectory) + ([string][Microsoft.Win32.Registry]::GetValue($hklmEnvKey, 'Path', '')).Split(';')
+
+        $ext = [System.IO.Path]::GetExtension($TargetPath)
+        if ($ext) {
+            if ($allowedExts -notcontains $ext.ToLowerInvariant()) {
+                throw ("INVALID_ARGS (1206): Disallowed extension '{0}' (allowed: {1}): {2}" -f $ext.ToLowerInvariant(), ($allowedExts -join ', '), $TargetPath)
             }
-        }
-
-        $hasExt = -not [string]::IsNullOrEmpty([System.IO.Path]::GetExtension($TargetPath))
-        $probeNames = New-Object 'System.Collections.Generic.List[string]'
-        if ($hasExt) {
-            $probeNames.Add($TargetPath) | Out-Null
+            $probeNames = @($TargetPath)
         }
         else {
-            $probeNames.Add($TargetPath) | Out-Null
-            $pathextRaw = if ($hklmEnv.PSObject.Properties['PATHEXT']) { [string]$hklmEnv.PATHEXT } else { '.COM;.EXE;.BAT;.CMD;.MSC;.CPL;.MSI' }
-            $seenExts = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($pe in ($pathextRaw -split ';')) {
-                $tpe = $pe.Trim()
-                if ($tpe -and $seenExts.Add($tpe)) {
-                    $probeNames.Add(($TargetPath + $tpe)) | Out-Null
-                }
-            }
-            foreach ($extraExt in @('.MSC', '.CPL', '.MSI')) {
-                if ($seenExts.Add($extraExt)) {
-                    $probeNames.Add(($TargetPath + $extraExt)) | Out-Null
-                }
-            }
+            # HKLM PATHEXT order first (.COM before .EXE), then any remaining allowlisted extensions.
+            $pathExt = @(([string][Microsoft.Win32.Registry]::GetValue($hklmEnvKey, 'PATHEXT', '')).ToLowerInvariant().Split(';') | Where-Object { $allowedExts -contains $_ })
+            $probeNames = @(($pathExt + $allowedExts) | Select-Object -Unique | ForEach-Object { $TargetPath + $_ })
         }
 
+        $resolved = $null
+        $localRoots = @{}
         foreach ($dir in $searchDirs) {
-            if ($dir -match '^\s*[\\/]{2}' -or $dir -notmatch '^[A-Za-z]:\\') {
-                continue
-            }
-            $dirDrive = New-Object System.IO.DriveInfo(([System.IO.Path]::GetPathRoot($dir)))
-            if ($dirDrive.DriveType -eq [System.IO.DriveType]::Network -or $dirDrive.DriveType -eq [System.IO.DriveType]::Unknown) {
-                continue
-            }
-            if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-                continue
-            }
-            foreach ($probe in $probeNames) {
-                $candidate = Join-Path $dir $probe
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $dir = $dir.Trim()
+            if ($dir -notmatch '^[A-Za-z]:\\') { continue }
+            $root = $dir.Substring(0, 3).ToUpperInvariant()
+            if (-not $localRoots.ContainsKey($root)) { $localRoots[$root] = Test-LocalDriveRoot $root }
+            if (-not $localRoots[$root] -or -not [System.IO.Directory]::Exists($dir)) { continue }
+            foreach ($name in $probeNames) {
+                $candidate = [System.IO.Path]::Combine($dir, $name)
+                if ([System.IO.File]::Exists($candidate)) {
                     $resolved = (Resolve-Path -LiteralPath $candidate).ProviderPath
                     break
                 }
             }
             if ($resolved) { break }
         }
-
         if (-not $resolved) {
             throw "INVALID_ARGS (1206): Unqualified target '$TargetPath' not found in System32 or HKLM PATH."
         }
     }
 
-    Assert-ResolvedLocalPath -ResolvedPath $resolved -ParamName '-FilePath'
-
-    if (Test-Path -LiteralPath $resolved -PathType Container) {
-        throw "INVALID_ARGS (1206): Directory path is not allowed in -FilePath: $resolved"
-    }
-
     $ext = [System.IO.Path]::GetExtension($resolved).ToLowerInvariant()
-    if ($ext -eq '.ps1') {
-        throw "INVALID_ARGS (1206): PowerShell scripts (.ps1) must use -ScriptFile instead of -FilePath: $resolved"
-    }
     if ($allowedExts -notcontains $ext) {
         throw ("INVALID_ARGS (1206): Disallowed extension '{0}' (allowed: {1}): {2}" -f $ext, ($allowedExts -join ', '), $resolved)
     }
@@ -332,7 +278,6 @@ function Resolve-AllowedElevatedTarget {
         publisher     = $publisher
     }
 }
-
 function New-ElevatedWrapperScript {
     param(
         [Parameter(Mandatory = $true)]$TargetMeta,
@@ -374,23 +319,7 @@ function Read-ScriptFileStrict {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$EncodingHint
     )
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw 'INVALID_ARGS (1206): -ScriptFile must not be empty or whitespace.'
-    }
-    Assert-LocalPathPreCheck -Path $Path -ParamName '-ScriptFile' -CheckCwdForRelative
-    if (Test-Path -LiteralPath $Path -PathType Container) {
-        throw "INVALID_ARGS (1206): Directory path is not allowed in -ScriptFile: $Path"
-    }
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        throw "INVALID_ARGS (1206): ScriptFile not found: $Path"
-    }
-
-    $resolvedItem = Resolve-Path -LiteralPath $Path
-    if ($resolvedItem.Provider.Name -ne 'FileSystem') {
-        throw "INVALID_ARGS (1206): Non-filesystem path is not allowed in -ScriptFile: $Path"
-    }
-    $resolvedPath = $resolvedItem.ProviderPath
-    Assert-ResolvedLocalPath -ResolvedPath $resolvedPath -ParamName '-ScriptFile'
+    $resolvedPath = Resolve-LocalFsPath -Path $Path -ParamName '-ScriptFile' -Kind Leaf
 
     $bytes = [System.IO.File]::ReadAllBytes($resolvedPath)
     $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
@@ -408,9 +337,7 @@ function Read-ScriptFileStrict {
         $text = [System.Text.Encoding]::Unicode.GetString($bytes)
     }
     elseif ($EncodingHint -eq 'oem') {
-        $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
-        if ($oemCp -le 0) { $oemCp = 936 }
-        $text = [System.Text.Encoding]::GetEncoding($oemCp).GetString($bytes)
+        $text = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage).GetString($bytes)
     }
     else {
         try {
@@ -534,60 +461,31 @@ try {
     }
 
     if ($PSBoundParameters.ContainsKey('WorkDir')) {
-        if ([string]::IsNullOrWhiteSpace($WorkDir)) {
-            throw 'INVALID_ARGS (1206): -WorkDir must not be empty or whitespace when specified.'
-        }
-        Assert-LocalPathPreCheck -Path $WorkDir -ParamName '-WorkDir' -CheckCwdForRelative
-        if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
-            throw "INVALID_ARGS (1206): -WorkDir does not exist or is not a directory: $WorkDir"
-        }
-        $wdItem = Resolve-Path -LiteralPath $WorkDir
-        if ($wdItem.Provider.Name -ne 'FileSystem') {
-            throw "INVALID_ARGS (1206): -WorkDir must be a local filesystem directory: $WorkDir"
-        }
-        $resolvedWorkDir = $wdItem.ProviderPath
-        Assert-ResolvedLocalPath -ResolvedPath $resolvedWorkDir -ParamName '-WorkDir'
+        $resolvedWorkDir = Resolve-LocalFsPath -Path $WorkDir -ParamName '-WorkDir' -Kind Container
     }
     else {
-        $loc = Get-Location
-        if ($null -eq $loc -or $null -eq $loc.Provider -or $loc.Provider.Name -ne 'FileSystem') {
-            throw 'INVALID_ARGS (1206): Current working directory must be a local filesystem directory.'
-        }
-        $resolvedWorkDir = $loc.ProviderPath
-        Assert-ResolvedLocalPath -ResolvedPath $resolvedWorkDir -ParamName '-WorkDir'
+        $resolvedWorkDir = Resolve-LocalFsPath -Path '.' -ParamName '-WorkDir' -Kind Container
     }
-
-    if (-not [System.IO.Directory]::Exists($resolvedWorkDir)) {
-        throw "INVALID_ARGS (1206): -WorkDir is not an accessible directory: $resolvedWorkDir"
-    }
-
     switch ($mode) {
         'ScriptBlock' {
             $scriptBody = $ScriptBlock.ToString()
             if ([string]::IsNullOrWhiteSpace($scriptBody)) {
                 throw 'INVALID_ARGS (1206): -ScriptBlock must not be empty.'
             }
-            $payloadArgs = [string[]]@()
-            $targetMeta = $null
         }
         'ScriptText' {
             $scriptBody = $ScriptText
             if ([string]::IsNullOrWhiteSpace($scriptBody)) {
                 throw 'INVALID_ARGS (1206): -ScriptText must not be empty or whitespace.'
             }
-            $payloadArgs = [string[]]@()
-            $targetMeta = $null
         }
         'ScriptFile' {
             $scriptBody = Read-ScriptFileStrict -Path $ScriptFile -EncodingHint $Encoding
-            $payloadArgs = if ($null -ne $ArgumentList) { [string[]]$ArgumentList } else { [string[]]@() }
-            $targetMeta = $null
+            $payloadArgs = [string[]]$ArgumentList
         }
         'FilePath' {
             $targetMeta = Resolve-AllowedElevatedTarget -TargetPath $FilePath
-            $argSlice = if ($null -ne $ArgumentList) { [string[]]$ArgumentList } else { [string[]]@() }
-            $scriptBody = New-ElevatedWrapperScript -TargetMeta $targetMeta -ArgList $argSlice
-            $payloadArgs = [string[]]@()
+            $scriptBody = New-ElevatedWrapperScript -TargetMeta $targetMeta -ArgList $ArgumentList
         }
         default {
             throw "INVALID_ARGS (1206): Unknown parameter set '$mode'."
@@ -606,6 +504,10 @@ if ($null -eq $runtime) {
 
 # --- 3. Serialize payload & POST over .NET 4.8 HttpWebRequest ---
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+# One reusable serializer for SSE events and HTTP error bodies: far cheaper than ConvertFrom-Json per event.
+Add-Type -AssemblyName System.Web.Extensions
+$sseSerializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$sseSerializer.MaxJsonLength = [int]::MaxValue
 $sourceMeta = Get-SanitizedSourceMetadata
 
 $payload = [ordered]@{
@@ -658,54 +560,28 @@ catch [System.Net.WebException] {
     $statusCode = [int]$errResp.StatusCode
     $errBody = ''
     try {
-        $errStream = $errResp.GetResponseStream()
-        if ($null -ne $errStream) {
-            $errReader = New-Object System.IO.StreamReader($errStream, $utf8NoBom)
-            try {
-                $errBody = $errReader.ReadToEnd()
-            }
-            finally {
-                $errReader.Dispose()
-            }
-        }
+        $errReader = New-Object System.IO.StreamReader($errResp.GetResponseStream(), $utf8NoBom)
+        try { $errBody = $errReader.ReadToEnd() } finally { $errReader.Dispose() }
     }
-    catch {
-        $errBody = ''
-    }
-    finally {
-        $errResp.Close()
-    }
+    catch { }
+    finally { $errResp.Close() }
 
-    if ($statusCode -eq 409) {
-        try {
-            $errJson = $errBody | ConvertFrom-Json
-            if ($errJson -and $errJson.PSObject.Properties['outcome'] -and $errJson.PSObject.Properties['exitCode']) {
-                $msg = if ($errJson.PSObject.Properties['message'] -and $errJson.message) { [string]$errJson.message } else { '' }
-                Exit-WithOutcome -Outcome ([string]$errJson.outcome) -ExitCode ([int]$errJson.exitCode) -Diagnostic $msg
-            }
-        }
-        catch {
-            # Fall through to default 409 handling below
-        }
-        Exit-WithOutcome -Outcome 'SESSION_NOT_INTERACTIVE' -ExitCode 1202 -Diagnostic $errBody
+    # The broker answers 400/409/413 with {outcome, exitCode, message}: use it verbatim when present.
+    # Otherwise map by status: 401 -> 1203, other 4xx -> 1206, anything else -> 1203.
+    $errJson = $null
+    try { $errJson = $sseSerializer.DeserializeObject($errBody) } catch { }
+    if ($errJson -is [System.Collections.Generic.Dictionary[string, object]] -and $errJson.ContainsKey('outcome') -and $errJson.ContainsKey('exitCode')) {
+        $msg = if ($errJson.ContainsKey('message') -and $errJson['message']) { [string]$errJson['message'] } else { '' }
+        Exit-WithOutcome -Outcome ([string]$errJson['outcome']) -ExitCode ([int]$errJson['exitCode']) -Diagnostic $msg
     }
-    elseif ($statusCode -eq 401) {
+    if ($statusCode -eq 401) {
         Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic 'SIDECAR_UNAVAILABLE (1203): Broker rejected bearer token (HTTP 401).'
     }
-    elseif ($statusCode -eq 400 -or $statusCode -eq 413) {
-        $msg = $errBody
-        try {
-            $errJson = $errBody | ConvertFrom-Json
-            if ($errJson -and $errJson.PSObject.Properties['message'] -and $errJson.message) {
-                $msg = [string]$errJson.message
-            }
-        }
-        catch {}
+    if ($statusCode -ge 400 -and $statusCode -lt 500) {
+        $msg = if ($errJson -is [System.Collections.Generic.Dictionary[string, object]] -and $errJson.ContainsKey('message') -and $errJson['message']) { [string]$errJson['message'] } else { $errBody }
         Exit-WithOutcome -Outcome 'INVALID_ARGS' -ExitCode 1206 -Diagnostic $msg
     }
-    else {
-        Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic ("SIDECAR_UNAVAILABLE (1203): Unexpected broker HTTP {0}: {1}" -f $statusCode, $errBody)
-    }
+    Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic ("SIDECAR_UNAVAILABLE (1203): Unexpected broker HTTP {0}: {1}" -f $statusCode, $errBody)
 }
 catch {
     Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic ("SIDECAR_UNAVAILABLE (1203): IPC request error: {0}" -f $_.Exception.Message)
@@ -715,11 +591,6 @@ catch {
 $finalOutcome = $null
 $finalExitCode = $null
 $finalMessage = ''
-
-# One reusable serializer: far cheaper than per-event ConvertFrom-Json for chatty output.
-Add-Type -AssemblyName System.Web.Extensions
-$sseSerializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-$sseSerializer.MaxJsonLength = [int]::MaxValue
 
 try {
     $respStream = $resp.GetResponseStream()

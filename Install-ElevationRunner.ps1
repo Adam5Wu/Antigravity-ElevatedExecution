@@ -39,170 +39,9 @@ function Test-IsAdministrator {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Test-PathNoReparsePoint {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path
-    )
-
-    if (-not ([System.IO.File]::Exists($Path) -or [System.IO.Directory]::Exists($Path))) {
-        return $false
-    }
-    $attrs = [System.IO.File]::GetAttributes($Path)
-    return (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
-}
-
-function Assert-AncestryNoReparsePoint {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [switch]$CheckChildren
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw 'Path must not be empty.'
-    }
-    if ($Path -notmatch '^[A-Za-z]:\\' -or -not [System.IO.Path]::IsPathRooted($Path) -or $Path.StartsWith('\\')) {
-        throw "Path '$Path' must be a rooted local path."
-    }
-
-    $rawParts = $Path.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
-    if ($rawParts -contains '..') {
-        throw "Path '$Path' must not contain '..' traversal segments."
-    }
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $root = [System.IO.Path]::GetPathRoot($fullPath)
-
-    if ($fullPath.Length -le $root.Length) {
-        $segments = @($root)
-    } else {
-        $rel = $fullPath.Substring($root.Length)
-        $parts = @($rel.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
-        $segments = New-Object System.Collections.Generic.List[string]
-        $segments.Add($root)
-        $acc = $root.TrimEnd('\')
-        foreach ($p in $parts) {
-            $acc = "$acc\$p"
-            $segments.Add($acc)
-        }
-    }
-
-    for ($i = 0; $i -lt $segments.Count; $i++) {
-        $seg = $segments[$i]
-        $existsDir = [System.IO.Directory]::Exists($seg)
-        $existsFile = [System.IO.File]::Exists($seg)
-        if (-not $existsDir -and -not $existsFile) {
-            continue
-        }
-
-        $attrs = [System.IO.File]::GetAttributes($seg)
-        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "ReparsePoint detected at path segment '$seg'."
-        }
-
-        if ($i -lt ($segments.Count - 1) -and -not $existsDir) {
-            throw "Intermediate path segment '$seg' is not a directory."
-        }
-    }
-
-    if ($CheckChildren -and [System.IO.Directory]::Exists($fullPath)) {
-        $di = New-Object System.IO.DirectoryInfo($fullPath)
-        foreach ($child in $di.GetFileSystemInfos()) {
-            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "ReparsePoint detected on child item '$($child.FullName)'."
-            }
-        }
-    }
-}
-
-function New-HardenedDirectorySecurity {
-    [CmdletBinding()]
-    [OutputType([System.Security.AccessControl.DirectorySecurity])]
-    param(
-        [bool]$IncludeUsersReadExecute = $false,
-        [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
-        [System.Security.Principal.SecurityIdentifier[]]$ExtraWriteSids = @()
-    )
-
-    $ds = New-Object System.Security.AccessControl.DirectorySecurity
-    $ds.SetOwner($OwnerSid)
-    $ds.SetAccessRuleProtection($true, $false)
-
-    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-    $prop = [System.Security.AccessControl.PropagationFlags]::None
-    $allow = [System.Security.AccessControl.AccessControlType]::Allow
-
-    $fullSids = New-Object 'System.Collections.Generic.List[System.Security.Principal.SecurityIdentifier]'
-    $fullSids.Add($script:SidSystem)
-    $fullSids.Add($script:SidAdmins)
-    foreach ($es in $ExtraWriteSids) {
-        if ($null -ne $es -and $es.Value -ne $script:SidSystem.Value -and $es.Value -ne $script:SidAdmins.Value) {
-            $fullSids.Add($es)
-        }
-    }
-    foreach ($fsid in $fullSids) {
-        $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $fsid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
-    }
-
-    if ($IncludeUsersReadExecute) {
-        $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $script:SidUsers, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow)))
-    }
-
-    return $ds
-}
-
-function Install-HardenedDirectory {
-    [CmdletBinding(SupportsShouldProcess = $true)]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [bool]$IncludeUsersReadExecute = $false,
-        [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
-        [System.Security.Principal.SecurityIdentifier[]]$ExtraWriteSids = @()
-    )
-
-    Assert-AncestryNoReparsePoint -Path $Path -CheckChildren
-    if ([System.IO.File]::Exists($Path)) {
-        throw "Target directory path '$Path' exists as a regular file."
-    }
-
-    $desc = if ($IncludeUsersReadExecute) {
-        'Create/harden directory (Owner=Administrators, inheritance disabled, SYSTEM:F, Administrators:F, Users:RX)'
-    } else {
-        'Create/harden admin-only directory (Owner=Administrators, inheritance disabled, SYSTEM:F, Administrators:F ONLY)'
-    }
-
-    if ($PSCmdlet.ShouldProcess($Path, $desc)) {
-        $ds = New-HardenedDirectorySecurity -IncludeUsersReadExecute:$IncludeUsersReadExecute -OwnerSid $OwnerSid -ExtraWriteSids $ExtraWriteSids
-        if (-not (Test-Path -LiteralPath $Path)) {
-            [System.IO.Directory]::CreateDirectory($Path, $ds) | Out-Null
-            Assert-AncestryNoReparsePoint -Path $Path -CheckChildren
-        } else {
-            Assert-AncestryNoReparsePoint -Path $Path -CheckChildren
-            [System.IO.Directory]::SetAccessControl($Path, $ds)
-        }
-    }
-}
-
-function Get-BytesSha256Hex {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-}
-
 function Test-RunnerSourceFile {
+    # Format validation only (BOM, strict UTF-8, PS 5.1 syntax). Reparse-point/ancestry checks reuse the runner's
+    # Test-PathSegmentChainNoReparsePoint, which is only available after this function has vetted the runner source.
     [CmdletBinding()]
     [OutputType([bool])]
     param(
@@ -210,7 +49,6 @@ function Test-RunnerSourceFile {
         [string]$SourcePath
     )
 
-    Assert-AncestryNoReparsePoint -Path $SourcePath
     if (-not [System.IO.File]::Exists($SourcePath)) {
         throw "Source runner artifact not found: '$SourcePath'."
     }
@@ -236,6 +74,83 @@ function Test-RunnerSourceFile {
     return $true
 }
 
+# Reuse the runner's own path-chain / ACL validators (Test-PathSegmentChainNoReparsePoint, Test-RunnerTmpDirectory,
+# $script:RunnerProtocolVersion) so the installer verifies exactly what the runner will enforce at run time.
+# The source runner is vetted first; its dot-source guard makes this definitions-only.
+Test-RunnerSourceFile -SourcePath (Join-Path $PSScriptRoot 'runner\Invoke-ElevatedRunner.ps1') | Out-Null
+. (Join-Path $PSScriptRoot 'runner\Invoke-ElevatedRunner.ps1')
+
+function New-HardenedDirectorySecurity {
+    [CmdletBinding()]
+    [OutputType([System.Security.AccessControl.DirectorySecurity])]
+    param(
+        [bool]$IncludeUsersReadExecute = $false,
+        [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
+        [System.Security.Principal.SecurityIdentifier[]]$ExtraWriteSids = @()
+    )
+
+    $ds = New-Object System.Security.AccessControl.DirectorySecurity
+    $ds.SetOwner($OwnerSid)
+    $ds.SetAccessRuleProtection($true, $false)
+
+    $grants = @(@($script:SidSystem, 'FullControl'), @($script:SidAdmins, 'FullControl'))
+    foreach ($es in $ExtraWriteSids) {
+        if ($null -ne $es -and $es.Value -ne $script:SidSystem.Value -and $es.Value -ne $script:SidAdmins.Value) {
+            $grants += , @($es, 'FullControl')
+        }
+    }
+    if ($IncludeUsersReadExecute) {
+        $grants += , @($script:SidUsers, 'ReadAndExecute')
+    }
+    foreach ($g in $grants) {
+        $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $g[0], $g[1], 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+
+    return $ds
+}
+
+function Install-HardenedDirectory {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [bool]$IncludeUsersReadExecute = $false,
+        [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
+        [System.Security.Principal.SecurityIdentifier[]]$ExtraWriteSids = @()
+    )
+
+    # Also rejects an existing regular file at $Path (leaf must be a directory when it exists).
+    Test-PathSegmentChainNoReparsePoint -Path $Path -RequireLeafDirectory -AllowMissing -CheckChildren
+
+    $desc = if ($IncludeUsersReadExecute) {
+        'Create/harden directory (Owner=Administrators, inheritance disabled, SYSTEM:F, Administrators:F, Users:RX)'
+    } else {
+        'Create/harden admin-only directory (Owner=Administrators, inheritance disabled, SYSTEM:F, Administrators:F ONLY)'
+    }
+
+    if ($PSCmdlet.ShouldProcess($Path, $desc)) {
+        $ds = New-HardenedDirectorySecurity -IncludeUsersReadExecute:$IncludeUsersReadExecute -OwnerSid $OwnerSid -ExtraWriteSids $ExtraWriteSids
+        if ([System.IO.Directory]::Exists($Path)) {
+            [System.IO.Directory]::SetAccessControl($Path, $ds)
+        } else {
+            [System.IO.Directory]::CreateDirectory($Path, $ds) | Out-Null
+            # Re-check after creation: a racing reparse point must not survive.
+            Test-PathSegmentChainNoReparsePoint -Path $Path -RequireLeafDirectory -CheckChildren
+        }
+    }
+}
+
+function Get-BytesSha256Hex {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
 function Set-HardenedInheritedFileAcl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -267,17 +182,19 @@ function Deploy-RunnerArtifact {
     )
 
     Test-RunnerSourceFile -SourcePath $SourcePath | Out-Null
-    Assert-AncestryNoReparsePoint -Path $DestPath
+    Test-PathSegmentChainNoReparsePoint -Path $SourcePath
+    Test-PathSegmentChainNoReparsePoint -Path $DestPath -AllowMissing
 
     if ($PSCmdlet.ShouldProcess($DestPath, "Deploy, unblock, and harden runner artifact from '$SourcePath'")) {
         Copy-Item -LiteralPath $SourcePath -Destination $DestPath -Force
-        Assert-AncestryNoReparsePoint -Path $DestPath
+        Test-PathSegmentChainNoReparsePoint -Path $DestPath
         Unblock-File -LiteralPath $DestPath
         Set-HardenedInheritedFileAcl -Path $DestPath -OwnerSid $OwnerSid
     }
 }
 
 function Test-ObjectSecurityCompliance {
+    # Program Files objects only (the ProgramData directories are verified with the runner's Test-RunnerTmpDirectory).
     [CmdletBinding()]
     [OutputType([bool])]
     param(
@@ -285,25 +202,27 @@ function Test-ObjectSecurityCompliance {
         [System.Security.AccessControl.ObjectSecurity]$SecurityDescriptor,
 
         [Parameter(Mandatory = $true)]
-        [ValidateSet('ProgramFilesDir', 'ProgramFilesFile', 'ProgramDataAdminOnly')]
+        [ValidateSet('ProgramFilesDir', 'ProgramFilesFile')]
         [string]$Mode,
 
         [string]$TargetLabel = '<ObjectSecurity>',
 
-        [string[]]$AllowedOwnerSids = @('S-1-5-32-544'),
+        [string[]]$AllowedOwnerSids = @($script:SidAdmins.Value),
 
         [string[]]$ExtraTrustedWriteSids = @()
     )
+
+    $isDirMode = ($Mode -eq 'ProgramFilesDir')
+    $sidSystem = $script:SidSystem.Value
+    $sidAdmins = $script:SidAdmins.Value
+    $sidUsers = $script:SidUsers.Value
 
     $ownerSid = $SecurityDescriptor.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
     if ($AllowedOwnerSids -notcontains $ownerSid) {
         throw "ACL owner mismatch on '$TargetLabel': expected [$($AllowedOwnerSids -join ', ')], actual '$ownerSid'."
     }
-
-    if ($Mode -eq 'ProgramFilesDir' -or $Mode -eq 'ProgramDataAdminOnly') {
-        if (-not $SecurityDescriptor.AreAccessRulesProtected) {
-            throw "ACL inheritance is NOT disabled on '$TargetLabel' (AreAccessRulesProtected=False)."
-        }
+    if ($isDirMode -and -not $SecurityDescriptor.AreAccessRulesProtected) {
+        throw "ACL inheritance is NOT disabled on '$TargetLabel' (AreAccessRulesProtected=False)."
     }
 
     $rules = @($SecurityDescriptor.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
@@ -311,70 +230,47 @@ function Test-ObjectSecurityCompliance {
         throw "No access rules present on '$TargetLabel'."
     }
 
-    $isDirMode = ($Mode -eq 'ProgramFilesDir' -or $Mode -eq 'ProgramDataAdminOnly')
     $requiredInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-
-    $hasSystemFull = $false
-    $hasAdminsFull = $false
-    $hasUsersRx = $false
-
     $fullControl = [System.Security.AccessControl.FileSystemRights]::FullControl
     $rxRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
     $allowedRxMask = $rxRights -bor [System.Security.AccessControl.FileSystemRights]::Synchronize
+    $satisfied = @{}
 
     foreach ($rule in $rules) {
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-            throw "Prohibited non-Allow ACE ($($rule.AccessControlType)) found on '$TargetLabel' for SID '$($rule.IdentityReference.Value)'."
-        }
-
         $sid = $rule.IdentityReference.Value
-        $rights = $rule.FileSystemRights
-        $isEffectiveOnSelf = (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0)
-        $hasValidInheritance = $true
-        if ($isDirMode) {
-            $hasValidInheritance = (
-                (($rule.InheritanceFlags -band $requiredInherit) -eq $requiredInherit) -and
-                (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -eq 0)
-            )
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            throw "Prohibited non-Allow ACE ($($rule.AccessControlType)) found on '$TargetLabel' for SID '$sid'."
         }
-
         if ($ExtraTrustedWriteSids -contains $sid) {
             continue
         }
-
-        if ($Mode -eq 'ProgramDataAdminOnly') {
-            if ($sid -ne 'S-1-5-18' -and $sid -ne 'S-1-5-32-544') {
-                throw "Prohibited SID '$sid' found in admin-only ACL on '$TargetLabel'."
-            }
-        } else {
-            if ($sid -ne 'S-1-5-18' -and $sid -ne 'S-1-5-32-544' -and $sid -ne 'S-1-5-32-545') {
-                throw "Unexpected SID '$sid' found in Program Files ACL on '$TargetLabel'."
-            }
+        if (@($sidSystem, $sidAdmins, $sidUsers) -notcontains $sid) {
+            throw "Unexpected SID '$sid' found in Program Files ACL on '$TargetLabel'."
         }
 
-        if ($sid -eq 'S-1-5-18' -and $isEffectiveOnSelf -and $hasValidInheritance -and (($rights -band $fullControl) -eq $fullControl)) {
-            $hasSystemFull = $true
-        } elseif ($sid -eq 'S-1-5-32-544' -and $isEffectiveOnSelf -and $hasValidInheritance -and (($rights -band $fullControl) -eq $fullControl)) {
-            $hasAdminsFull = $true
-        } elseif ($sid -eq 'S-1-5-32-545') {
+        $rights = $rule.FileSystemRights
+        $effectiveOnSelf = (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0)
+        $validInheritance = (-not $isDirMode) -or (
+            (($rule.InheritanceFlags -band $requiredInherit) -eq $requiredInherit) -and
+            (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -eq 0))
+
+        if ($sid -eq $sidUsers) {
             $extraBits = ([int]$rights) -band (-bnot [int]$allowedRxMask)
             if ($extraBits -ne 0) {
-                throw "Prohibited extra rights (0x$($extraBits.ToString('X'))) granted to Users (S-1-5-32-545) on '$TargetLabel'."
+                throw "Prohibited extra rights (0x$($extraBits.ToString('X'))) granted to Users ($sidUsers) on '$TargetLabel'."
             }
-            if ($isEffectiveOnSelf -and $hasValidInheritance -and (($rights -band $rxRights) -eq $rxRights)) {
-                $hasUsersRx = $true
+            if ($effectiveOnSelf -and $validInheritance -and (($rights -band $rxRights) -eq $rxRights)) {
+                $satisfied[$sid] = $true
             }
+        } elseif ($effectiveOnSelf -and $validInheritance -and (($rights -band $fullControl) -eq $fullControl)) {
+            $satisfied[$sid] = $true
         }
     }
 
-    if (-not $hasSystemFull) {
-        throw "Missing SYSTEM (S-1-5-18) FullControl ACE on '$TargetLabel'."
-    }
-    if (-not $hasAdminsFull) {
-        throw "Missing Administrators (S-1-5-32-544) FullControl ACE on '$TargetLabel'."
-    }
-    if ($Mode -ne 'ProgramDataAdminOnly' -and -not $hasUsersRx) {
-        throw "Missing Users (S-1-5-32-545) ReadAndExecute ACE on '$TargetLabel'."
+    foreach ($req in @(@($sidSystem, 'SYSTEM', 'FullControl'), @($sidAdmins, 'Administrators', 'FullControl'), @($sidUsers, 'Users', 'ReadAndExecute'))) {
+        if (-not $satisfied.ContainsKey($req[0])) {
+            throw "Missing $($req[1]) ($($req[0])) $($req[2]) ACE on '$TargetLabel'."
+        }
     }
 
     return $true
@@ -388,36 +284,24 @@ function Test-RawSidAclCompliance {
         [string]$Path,
 
         [Parameter(Mandatory = $true)]
-        [ValidateSet('ProgramFilesDir', 'ProgramFilesFile', 'ProgramDataAdminOnly')]
+        [ValidateSet('ProgramFilesDir', 'ProgramFilesFile')]
         [string]$Mode,
 
-        [string[]]$AllowedOwnerSids = @('S-1-5-32-544'),
+        [string[]]$AllowedOwnerSids = @($script:SidAdmins.Value),
 
         [string[]]$ExtraTrustedWriteSids = @()
     )
 
+    $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
     if ($Mode -eq 'ProgramFilesFile') {
-        Assert-AncestryNoReparsePoint -Path $Path
-        if (-not [System.IO.File]::Exists($Path)) {
-            throw "Target file does not exist: '$Path'."
-        }
-        $zoneStream = Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
-        if ($null -ne $zoneStream) {
+        Test-PathSegmentChainNoReparsePoint -Path $Path
+        if ($null -ne (Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue)) {
             throw "Zone.Identifier alternate data stream still present on '$Path'."
         }
-        $sd = [System.IO.File]::GetAccessControl(
-            $Path,
-            [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
-        )
+        $sd = [System.IO.File]::GetAccessControl($Path, $sections)
     } else {
-        Assert-AncestryNoReparsePoint -Path $Path -CheckChildren
-        if (-not [System.IO.Directory]::Exists($Path)) {
-            throw "Target directory does not exist: '$Path'."
-        }
-        $sd = [System.IO.Directory]::GetAccessControl(
-            $Path,
-            [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
-        )
+        Test-PathSegmentChainNoReparsePoint -Path $Path -RequireLeafDirectory -CheckChildren
+        $sd = [System.IO.Directory]::GetAccessControl($Path, $sections)
     }
 
     return (Test-ObjectSecurityCompliance -SecurityDescriptor $sd -Mode $Mode -TargetLabel $Path -AllowedOwnerSids $AllowedOwnerSids -ExtraTrustedWriteSids $ExtraTrustedWriteSids)
@@ -429,50 +313,43 @@ function Install-RunnerPayload {
         [Parameter(Mandatory = $true)][string]$SourceDir,
         [Parameter(Mandatory = $true)][string]$DestDir,
         [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
-        [string[]]$AllowedOwnerSids = @('S-1-5-32-544'),
+        [string[]]$AllowedOwnerSids = @($script:SidAdmins.Value),
         [string[]]$ExtraTrustedWriteSids = @()
     )
 
-    $sourceRunner = Join-Path $SourceDir 'Invoke-ElevatedRunner.ps1'
-    $sourceCs = Join-Path $SourceDir 'RunnerNative.cs'
     $destRunner = Join-Path $DestDir 'Invoke-ElevatedRunner.ps1'
     $destCs = Join-Path $DestDir 'RunnerNative.cs'
     $destManifest = Join-Path $DestDir 'runner.json'
 
-    Deploy-RunnerArtifact -SourcePath $sourceRunner -DestPath $destRunner -OwnerSid $OwnerSid
-    Deploy-RunnerArtifact -SourcePath $sourceCs -DestPath $destCs -OwnerSid $OwnerSid
+    Deploy-RunnerArtifact -SourcePath (Join-Path $SourceDir 'Invoke-ElevatedRunner.ps1') -DestPath $destRunner -OwnerSid $OwnerSid
+    Deploy-RunnerArtifact -SourcePath (Join-Path $SourceDir 'RunnerNative.cs') -DestPath $destCs -OwnerSid $OwnerSid
 
     if ($WhatIfPreference) {
         return $null
     }
 
-    . $sourceRunner
+    # $script:RunnerProtocolVersion comes from the dot-sourced (vetted) runner at the top of this script.
     $protocol = [int]$script:RunnerProtocolVersion
     if ($protocol -lt 1) { throw "Invalid runner protocol version: $protocol" }
 
-    $runnerBytes = [System.IO.File]::ReadAllBytes($destRunner)
     $csBytes = [System.IO.File]::ReadAllBytes($destCs)
-    $runnerSha256 = Get-BytesSha256Hex $runnerBytes
+    $runnerSha256 = Get-BytesSha256Hex ([System.IO.File]::ReadAllBytes($destRunner))
     $nativeSha256 = Get-BytesSha256Hex $csBytes
-    $sha16 = $nativeSha256.Substring(0, 16)
-
-    $dllName = "AgentElevation.Runner.$sha16.dll"
+    $dllName = "AgentElevation.Runner.$($nativeSha256.Substring(0, 16)).dll"
     $dllDest = Join-Path $DestDir $dllName
     $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
     $csOffset = if ($csBytes.Length -ge 3 -and $csBytes[0] -eq 0xEF -and $csBytes[1] -eq 0xBB -and $csBytes[2] -eq 0xBF) { 3 } else { 0 }
     $csText = $strictUtf8.GetString($csBytes, $csOffset, $csBytes.Length - $csOffset)
 
-    $tempDll = Join-Path $DestDir ("AgentElevation.Runner.$sha16.tmp." + [Guid]::NewGuid().ToString('N') + '.dll')
+    $tempDll = Join-Path $DestDir ("AgentElevation.Runner.tmp.$([Guid]::NewGuid().ToString('N')).dll")
     try {
-        Add-Type -TypeDefinition $csText -Language CSharp -ReferencedAssemblies @('System.Core') -OutputAssembly $tempDll
-        Assert-AncestryNoReparsePoint -Path $tempDll
+        Add-Type -TypeDefinition $csText -Language CSharp -OutputAssembly $tempDll
+        Test-PathSegmentChainNoReparsePoint -Path $tempDll
         Set-HardenedInheritedFileAcl -Path $tempDll -OwnerSid $OwnerSid
-        Assert-AncestryNoReparsePoint -Path $dllDest
+        Test-PathSegmentChainNoReparsePoint -Path $dllDest -AllowMissing
         Move-Item -LiteralPath $tempDll -Destination $dllDest -Force
     } finally {
-        if (Test-Path -LiteralPath $tempDll) {
-            Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
     }
 
     # Verify the compiled DLL loads cleanly from raw bytes
@@ -482,30 +359,22 @@ function Install-RunnerPayload {
     }
 
     # Remove stale precompiled runner DLLs
-    $di = New-Object System.IO.DirectoryInfo($DestDir)
-    foreach ($f in $di.GetFiles('AgentElevation.Runner.*.dll')) {
+    foreach ($f in (New-Object System.IO.DirectoryInfo($DestDir)).GetFiles('AgentElevation.Runner.*.dll')) {
         if ($f.Name -ine $dllName -and ($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
             [System.IO.File]::Delete($f.FullName)
         }
     }
 
     # Write runner.json atomically without BOM
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $manifestObj = [ordered]@{
-        protocol     = $protocol
-        runnerSha256 = $runnerSha256
-        nativeSha256 = $nativeSha256
-    }
+    $manifestJson = [ordered]@{ protocol = $protocol; runnerSha256 = $runnerSha256; nativeSha256 = $nativeSha256 } | ConvertTo-Json -Compress
     $tempManifest = Join-Path $DestDir ('runner.json.tmp.' + [Guid]::NewGuid().ToString('N'))
     try {
-        [System.IO.File]::WriteAllText($tempManifest, ($manifestObj | ConvertTo-Json -Compress), $utf8NoBom)
+        [System.IO.File]::WriteAllText($tempManifest, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
         Set-HardenedInheritedFileAcl -Path $tempManifest -OwnerSid $OwnerSid
-        Assert-AncestryNoReparsePoint -Path $destManifest
+        Test-PathSegmentChainNoReparsePoint -Path $destManifest -AllowMissing
         Move-Item -LiteralPath $tempManifest -Destination $destManifest -Force
     } finally {
-        if (Test-Path -LiteralPath $tempManifest) {
-            Remove-Item -LiteralPath $tempManifest -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Item -LiteralPath $tempManifest -Force -ErrorAction SilentlyContinue
     }
 
     foreach ($artifact in @($destRunner, $destCs, $dllDest, $destManifest)) {
@@ -543,21 +412,11 @@ function Invoke-StaleConsentCleanup {
     }
 
     if ($PSCmdlet.ShouldProcess("PID $TargetPid (consent.exe)", 'Terminate orphaned consent.exe process')) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
         try {
-            $taskkillExe = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-            $output = & $taskkillExe /F /PID $TargetPid 2>&1
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
-        }
-
-        if ($exitCode -eq 0) {
+            Stop-Process -Id $TargetPid -Force -ErrorAction Stop
             Write-Host "Terminated orphaned consent.exe PID $TargetPid." -ForegroundColor Green
-        } else {
-            $msg = (@($output) -join ' ').Trim()
-            Write-Warning "Unable to terminate orphaned consent.exe PID $TargetPid (exit $exitCode`: $msg). Windows PPL/runtime protection may block termination even as Administrator; sign out or reboot Windows to clear PID $TargetPid and its leaked exebox-* desktop."
+        } catch {
+            Write-Warning "Unable to terminate orphaned consent.exe PID $TargetPid ($($_.Exception.Message)). Windows PPL/runtime protection may block termination even as Administrator; sign out or reboot Windows to clear PID $TargetPid and its leaked exebox-* desktop."
         }
     }
 }
@@ -565,8 +424,6 @@ function Invoke-StaleConsentCleanup {
 function Invoke-InstallElevationRunnerMain {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
-
-    Set-StrictMode -Version Latest
 
     if (-not (Test-IsAdministrator)) {
         if ($WhatIfPreference) {
@@ -586,8 +443,11 @@ function Invoke-InstallElevationRunnerMain {
 
     if (-not $WhatIfPreference) {
         Test-RawSidAclCompliance -Path $script:ProgramFilesDir -Mode 'ProgramFilesDir' | Out-Null
-        Test-RawSidAclCompliance -Path $script:ProgramDataDir -Mode 'ProgramDataAdminOnly' | Out-Null
-        Test-RawSidAclCompliance -Path $script:ProgramDataTmpDir -Mode 'ProgramDataAdminOnly' | Out-Null
+        # ProgramData dirs: exactly the checks the runner enforces at run time (owner Administrators only), plus a child sweep.
+        Test-RunnerTmpDirectory -TmpRoot $script:ProgramDataTmpDir -AgentElevationDir $script:ProgramDataDir -ExpectedOwnerSids @($script:SidAdmins.Value) | Out-Null
+        foreach ($dir in @($script:ProgramDataDir, $script:ProgramDataTmpDir)) {
+            Test-PathSegmentChainNoReparsePoint -Path $dir -RequireLeafDirectory -CheckChildren
+        }
 
         Write-Host ''
         Write-Host '=== AgentElevation Host Bootstrap Verification ===' -ForegroundColor Green

@@ -30,7 +30,7 @@ namespace AgentElevation
             out long lpUserTime);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool CloseHandle(IntPtr hObject);
+        private static extern bool CloseHandle(IntPtr hObject);
 
         public static void VerifyPipeServerIdentity(SafePipeHandle pipeHandle, int expectedPid, long expectedCreationFileTime)
         {
@@ -182,13 +182,7 @@ namespace AgentElevation
         public static void WriteExitCodeFrame(Stream pipe, int exitCode)
         {
             if (pipe == null) return;
-            byte[] payload = new byte[4];
-            uint u = unchecked((uint)exitCode);
-            payload[0] = (byte)(u & 0xFF);
-            payload[1] = (byte)((u >> 8) & 0xFF);
-            payload[2] = (byte)((u >> 16) & 0xFF);
-            payload[3] = (byte)((u >> 24) & 0xFF);
-            WriteFrame(pipe, 3, payload);
+            WriteFrame(pipe, 3, BitConverter.GetBytes(exitCode));
         }
     }
 
@@ -196,11 +190,17 @@ namespace AgentElevation
     {
         public const int MaxLineBytes = 65536;
 
+        private enum Mode { Auto, Utf8, Oem, Utf16 }
+
         public readonly object SyncRoot = new object();
 
-        private readonly string _mode;
+        // Invoked (outside the lock) when buffered bytes appear that now need an idle-flush deadline.
+        public Action IdleArmed { get; set; }
+
+        private readonly Mode _mode;
         private readonly Action<string> _onText;
-        private readonly List<byte> _buf = new List<byte>(4096);
+        private byte[] _buf = new byte[4096];
+        private int _len;
 
         private readonly UTF8Encoding _utf8Strict = new UTF8Encoding(false, true);
         private readonly Encoding _cp936Strict;
@@ -208,6 +208,7 @@ namespace AgentElevation
         private readonly Encoding _utf16Le;
 
         private long _lastByteMs;
+        private bool _idleChecked;
         private bool _utf16BomStream;
         private bool _streamStarted;
         private bool _lineSawMultiByteUtf8;
@@ -215,7 +216,8 @@ namespace AgentElevation
 
         public LineDecoder(string encodingMode, Action<string> onText)
         {
-            _mode = string.IsNullOrEmpty(encodingMode) ? "auto" : encodingMode.ToLowerInvariant();
+            string m = string.IsNullOrEmpty(encodingMode) ? "auto" : encodingMode.ToLowerInvariant();
+            _mode = m == "utf8" ? Mode.Utf8 : m == "oem" ? Mode.Oem : m == "utf16" ? Mode.Utf16 : Mode.Auto;
             _onText = onText;
             _cp936Strict = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
             _cp936Replace = Encoding.GetEncoding(936);
@@ -228,8 +230,17 @@ namespace AgentElevation
             {
                 lock (SyncRoot)
                 {
-                    return _buf.Count;
+                    return _len;
                 }
+            }
+        }
+
+        // Absolute stopwatch time at which buffered bytes become idle-flushable; Int64.MaxValue when none.
+        public long IdleDeadlineMs(int idleThresholdMs)
+        {
+            lock (SyncRoot)
+            {
+                return (_len == 0 || _idleChecked) ? long.MaxValue : _lastByteMs + idleThresholdMs;
             }
         }
 
@@ -237,13 +248,43 @@ namespace AgentElevation
         {
             if (data == null || count <= 0) return;
 
-            List<string> emitted = new List<string>();
+            List<string> emitted = null;
+            bool arm = false;
             lock (SyncRoot)
             {
+                bool hadDeadline = _len > 0 && !_idleChecked;
                 _lastByteMs = nowMs;
-                for (int i = 0; i < count; i++)
+                _idleChecked = false;
+
+                int i = offset;
+                int end = offset + count;
+                while (i < end)
                 {
-                    byte b = data[offset + i];
+                    // Byte modes (and auto mode once the first two bytes ruled out UTF-16LE): scan for LF
+                    // and append whole segments instead of looping per byte.
+                    if (_mode != Mode.Utf16 &&
+                        (_mode != Mode.Auto || (!_pendingLoneLf && _len >= 2 && !IsUtf16BufferActive())))
+                    {
+                        int lf = Array.IndexOf(data, (byte)0x0A, i, end - i);
+                        int segEnd = lf < 0 ? end : lf + 1;
+                        int take = segEnd - i;
+                        int room = MaxLineBytes - _len;
+                        if (take < room || (take == room && lf >= 0))
+                        {
+                            Append(data, i, take);
+                            i = segEnd;
+                            if (lf >= 0) EmitLine(ref emitted, _len, false);
+                        }
+                        else
+                        {
+                            Append(data, i, room);
+                            i += room;
+                            EmitWithHoldback(ref emitted, true);
+                        }
+                        continue;
+                    }
+
+                    byte b = data[i++];
 
                     // Auto mode: a line consisting of a lone 0x0A is ambiguous until the next
                     // byte arrives. "0A 00" is a blank BOM-less UTF-16LE line; emitting it early
@@ -254,93 +295,69 @@ namespace AgentElevation
                         if (b == 0x00)
                         {
                             _utf16BomStream = true;
-                            _buf.Clear();
+                            _len = 0;
                             _lineSawMultiByteUtf8 = false;
-                            emitted.Add("\n");
+                            AddEmitted(ref emitted, "\n");
                             continue;
                         }
-                        string lf = DecodeBufferSlice(_buf.Count, false);
-                        _buf.Clear();
-                        if (!string.IsNullOrEmpty(lf)) emitted.Add(lf);
+                        EmitLine(ref emitted, _len, false);
                     }
 
-                    _buf.Add(b);
+                    Append(data, i - 1, 1);
 
                     if (IsUtf16BufferActive())
                     {
-                        int n = _buf.Count;
-                        if (n >= 2 && (n % 2) == 0 && _buf[n - 2] == 0x0A && _buf[n - 1] == 0x00)
+                        if (_len >= 2 && (_len % 2) == 0 && _buf[_len - 2] == 0x0A && _buf[_len - 1] == 0x00)
                         {
-                            string s = DecodeBufferSlice(n, true);
-                            _buf.Clear();
-                            _lineSawMultiByteUtf8 = false;
-                            if (!string.IsNullOrEmpty(s)) emitted.Add(s);
+                            EmitLine(ref emitted, _len, true);
                             continue;
                         }
                     }
-                    else
+                    else if (b == 0x0A)
                     {
-                        if (b == 0x0A)
+                        if (_mode == Mode.Auto && _len == 1)
                         {
-                            if (_mode == "auto" && _buf.Count == 1)
-                            {
-                                _pendingLoneLf = true;
-                                continue;
-                            }
-                            string s = DecodeBufferSlice(_buf.Count, false);
-                            _buf.Clear();
-                            _lineSawMultiByteUtf8 = false;
-                            if (!string.IsNullOrEmpty(s)) emitted.Add(s);
+                            _pendingLoneLf = true;
                             continue;
                         }
+                        EmitLine(ref emitted, _len, false);
+                        continue;
                     }
 
-                    if (_buf.Count >= MaxLineBytes)
+                    if (_len >= MaxLineBytes)
                     {
-                        int holdback = ComputeHoldback(_buf);
-                        int emitLen = _buf.Count - holdback;
-                        if (emitLen > 0)
-                        {
-                            string s = DecodeBufferSlice(emitLen, IsUtf16BufferActive());
-                            _buf.RemoveRange(0, emitLen);
-                            _lineSawMultiByteUtf8 = false;
-                            if (!string.IsNullOrEmpty(s)) emitted.Add(s);
-                        }
+                        EmitWithHoldback(ref emitted, true);
                     }
                 }
+
+                arm = !hadDeadline && _len > 0;
             }
 
-            if (_onText != null)
+            if (_onText != null && emitted != null)
             {
                 for (int i = 0; i < emitted.Count; i++)
                 {
                     _onText(emitted[i]);
                 }
             }
+            if (arm && IdleArmed != null) IdleArmed();
         }
 
         public void FlushIfIdle(long nowMs, int idleThresholdMs)
         {
-            string emitted = null;
+            List<string> emitted = null;
             lock (SyncRoot)
             {
-                if (_buf.Count == 0) return;
+                if (_len == 0) return;
                 if ((nowMs - _lastByteMs) < idleThresholdMs) return;
 
-                bool isUtf16 = IsUtf16BufferActive();
-                int holdback = ComputeHoldback(_buf);
-                int emitLen = _buf.Count - holdback;
-                if (emitLen > 0)
-                {
-                    emitted = DecodeBufferSlice(emitLen, isUtf16);
-                    _buf.RemoveRange(0, emitLen);
-                    _pendingLoneLf = false;
-                }
+                _idleChecked = true;
+                EmitWithHoldback(ref emitted, false);
             }
 
-            if (_onText != null && !string.IsNullOrEmpty(emitted))
+            if (_onText != null && emitted != null)
             {
-                _onText(emitted);
+                _onText(emitted[0]);
             }
         }
 
@@ -349,10 +366,9 @@ namespace AgentElevation
             string emitted = null;
             lock (SyncRoot)
             {
-                if (_buf.Count == 0) return;
-                bool isUtf16 = IsUtf16BufferActive();
-                emitted = DecodeBufferSlice(_buf.Count, isUtf16);
-                _buf.Clear();
+                if (_len == 0) return;
+                emitted = DecodeBuffer(_len, IsUtf16BufferActive());
+                _len = 0;
                 _lineSawMultiByteUtf8 = false;
                 _pendingLoneLf = false;
             }
@@ -363,12 +379,63 @@ namespace AgentElevation
             }
         }
 
+        private void Append(byte[] src, int offset, int n)
+        {
+            if (_len + n > _buf.Length)
+            {
+                Array.Resize(ref _buf, Math.Max(_buf.Length * 2, _len + n));
+            }
+            Buffer.BlockCopy(src, offset, _buf, _len, n);
+            _len += n;
+        }
+
+        private void Consume(int n)
+        {
+            if (n >= _len)
+            {
+                _len = 0;
+                return;
+            }
+            Buffer.BlockCopy(_buf, n, _buf, 0, _len - n);
+            _len -= n;
+        }
+
+        private static void AddEmitted(ref List<string> emitted, string s)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            if (emitted == null) emitted = new List<string>();
+            emitted.Add(s);
+        }
+
+        // Decode and drop the first len buffered bytes as one complete line.
+        private void EmitLine(ref List<string> emitted, int len, bool utf16)
+        {
+            string s = DecodeBuffer(len, utf16);
+            Consume(len);
+            _lineSawMultiByteUtf8 = false;
+            AddEmitted(ref emitted, s);
+        }
+
+        // Decode and drop everything except an incomplete trailing character sequence.
+        private void EmitWithHoldback(ref List<string> emitted, bool resetLineState)
+        {
+            bool utf16 = IsUtf16BufferActive();
+            int emitLen = _len - ComputeHoldback();
+            if (emitLen <= 0) return;
+
+            string s = DecodeBuffer(emitLen, utf16);
+            Consume(emitLen);
+            _pendingLoneLf = false;
+            if (resetLineState) _lineSawMultiByteUtf8 = false;
+            AddEmitted(ref emitted, s);
+        }
+
         private bool IsUtf16BufferActive()
         {
-            if (_mode == "utf16") return true;
-            if (_mode == "utf8" || _mode == "oem") return false;
+            if (_mode == Mode.Utf16) return true;
+            if (_mode != Mode.Auto) return false;
 
-            if (_buf.Count >= 2 && _buf[0] == 0xFF && _buf[1] == 0xFE)
+            if (_len >= 2 && _buf[0] == 0xFF && _buf[1] == 0xFE)
             {
                 _utf16BomStream = true;
                 return true;
@@ -377,7 +444,7 @@ namespace AgentElevation
             {
                 return true;
             }
-            if (_buf.Count >= 2 && _buf[0] != 0x00 && _buf[1] == 0x00)
+            if (_len >= 2 && _buf[0] != 0x00 && _buf[1] == 0x00)
             {
                 // BOM-less UTF-16LE detected: make it sticky for the rest of the stream so
                 // short/blank lines cannot fall back to byte mode and misalign code units.
@@ -387,42 +454,34 @@ namespace AgentElevation
             return false;
         }
 
-        private string DecodeBufferSlice(int len, bool forceUtf16)
+        private string DecodeBuffer(int len, bool utf16)
         {
             if (len <= 0) return string.Empty;
             _streamStarted = true;
 
-            byte[] slice = new byte[len];
-            _buf.CopyTo(0, slice, 0, len);
-
-            if (_mode == "utf16" || (_mode == "auto" && forceUtf16))
+            if (utf16)
             {
-                int start = 0;
-                if (len >= 2 && slice[0] == 0xFF && slice[1] == 0xFE)
-                {
-                    start = 2;
-                }
-                int usable = len - start;
-                if (usable <= 0) return string.Empty;
-                return _utf16Le.GetString(slice, start, usable);
+                int start = (len >= 2 && _buf[0] == 0xFF && _buf[1] == 0xFE) ? 2 : 0;
+                if (len - start <= 0) return string.Empty;
+                return _utf16Le.GetString(_buf, start, len - start);
             }
 
-            if (_mode == "utf8")
+            if (_mode == Mode.Utf8)
             {
-                int start = StripUtf8BomOffset(slice, len);
-                return Encoding.UTF8.GetString(slice, start, len - start);
+                int start = StripUtf8BomOffset(_buf, len);
+                return Encoding.UTF8.GetString(_buf, start, len - start);
             }
 
-            if (_mode == "oem")
+            if (_mode == Mode.Oem)
             {
-                return _cp936Replace.GetString(slice, 0, len);
+                return _cp936Replace.GetString(_buf, 0, len);
             }
 
             // auto mode (non-UTF-16LE): strict UTF-8 -> 2-byte CJK CP936 heuristic -> CP936 fallback
-            int utf8Start = StripUtf8BomOffset(slice, len);
+            int utf8Start = StripUtf8BomOffset(_buf, len);
             try
             {
-                string utf8Text = _utf8Strict.GetString(slice, utf8Start, len - utf8Start);
+                string utf8Text = _utf8Strict.GetString(_buf, utf8Start, len - utf8Start);
                 bool hasNonAscii = false;
                 bool allTwoByte = true;
                 for (int i = 0; i < utf8Text.Length; i++)
@@ -444,7 +503,7 @@ namespace AgentElevation
                 {
                     try
                     {
-                        string cpText = _cp936Strict.GetString(slice, 0, len);
+                        string cpText = _cp936Strict.GetString(_buf, 0, len);
                         if (ContainsCleanCjkIdeographs(cpText))
                         {
                             return cpText;
@@ -460,17 +519,13 @@ namespace AgentElevation
             }
             catch (DecoderFallbackException)
             {
-                return _cp936Replace.GetString(slice, 0, len);
+                return _cp936Replace.GetString(_buf, 0, len);
             }
         }
 
-        private static int StripUtf8BomOffset(byte[] slice, int len)
+        private static int StripUtf8BomOffset(byte[] buf, int len)
         {
-            if (len >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF)
-            {
-                return 3;
-            }
-            return 0;
+            return (len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;
         }
 
         private static bool ContainsCleanCjkIdeographs(string s)
@@ -491,15 +546,15 @@ namespace AgentElevation
             return hasCjk;
         }
 
-        private int ComputeHoldback(List<byte> buf)
+        private int ComputeHoldback()
         {
-            if (_mode == "utf16" || (_mode == "auto" && IsUtf16BufferActive()))
+            if (IsUtf16BufferActive())
             {
-                int holdback = buf.Count % 2;
-                int evenLen = buf.Count - holdback;
+                int holdback = _len % 2;
+                int evenLen = _len - holdback;
                 if (evenLen >= 2)
                 {
-                    int lastUnit = buf[evenLen - 2] | (buf[evenLen - 1] << 8);
+                    int lastUnit = _buf[evenLen - 2] | (_buf[evenLen - 1] << 8);
                     if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF)
                     {
                         holdback += 2;
@@ -507,36 +562,30 @@ namespace AgentElevation
                 }
                 return holdback;
             }
-            if (_mode == "utf8")
+            if (_mode == Mode.Utf8)
             {
-                return ComputeUtf8TailHoldback(buf);
+                return ComputeUtf8TailHoldback(_buf, _len);
             }
-            if (_mode == "oem")
+            if (_mode == Mode.Oem)
             {
-                return ComputeCp936TailHoldback(buf);
+                return ComputeCp936TailHoldback(_buf, _len);
             }
 
             // auto mode: hold leading 0xFF until potential UTF-16LE BOM second byte 0xFE arrives
-            if (!_streamStarted && buf.Count == 1 && buf[0] == 0xFF)
+            if (!_streamStarted && _len == 1 && _buf[0] == 0xFF)
             {
                 return 1;
             }
 
             // auto mode: test UTF-8 incomplete tail against strict UTF-8 prefix first
-            int uTail = ComputeUtf8TailHoldback(buf);
+            int uTail = ComputeUtf8TailHoldback(_buf, _len);
             if (uTail > 0)
             {
-                int prefixLen = buf.Count - uTail;
-                byte[] prefix = new byte[prefixLen];
-                if (prefixLen > 0)
-                {
-                    buf.CopyTo(0, prefix, 0, prefixLen);
-                }
-
-                int start = StripUtf8BomOffset(prefix, prefixLen);
+                int prefixLen = _len - uTail;
+                int start = StripUtf8BomOffset(_buf, prefixLen);
                 try
                 {
-                    string decodedPrefix = _utf8Strict.GetString(prefix, start, prefixLen - start);
+                    string decodedPrefix = _utf8Strict.GetString(_buf, start, prefixLen - start);
                     bool prefixHasMultibyte3Plus = false;
                     for (int i = 0; i < decodedPrefix.Length; i++)
                     {
@@ -562,22 +611,20 @@ namespace AgentElevation
             }
 
             // If entire buffer fails strict UTF-8, check CP936 pairing tail holdback
-            byte[] allBytes = buf.ToArray();
-            int allStart = StripUtf8BomOffset(allBytes, allBytes.Length);
             try
             {
-                _utf8Strict.GetString(allBytes, allStart, allBytes.Length - allStart);
+                int allStart = StripUtf8BomOffset(_buf, _len);
+                _utf8Strict.GetCharCount(_buf, allStart, _len - allStart);
                 return 0;
             }
             catch (DecoderFallbackException)
             {
-                return ComputeCp936TailHoldback(buf);
+                return ComputeCp936TailHoldback(_buf, _len);
             }
         }
 
-        private static int ComputeUtf8TailHoldback(List<byte> buf)
+        private static int ComputeUtf8TailHoldback(byte[] buf, int n)
         {
-            int n = buf.Count;
             if (n <= 0) return 0;
 
             byte b1 = buf[n - 1];
@@ -614,10 +661,9 @@ namespace AgentElevation
             return 0;
         }
 
-        private static int ComputeCp936TailHoldback(List<byte> buf)
+        private static int ComputeCp936TailHoldback(byte[] buf, int n)
         {
             int i = 0;
-            int n = buf.Count;
             while (i < n)
             {
                 byte b = buf[i];
@@ -630,14 +676,7 @@ namespace AgentElevation
                     if (i + 1 < n)
                     {
                         byte b2 = buf[i + 1];
-                        if (b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F)
-                        {
-                            i += 2;
-                        }
-                        else
-                        {
-                            i += 1;
-                        }
+                        i += (b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F) ? 2 : 1;
                     }
                     else
                     {
@@ -665,7 +704,6 @@ namespace AgentElevation
         private const uint FILE_SHARE_WRITE = 0x00000002;
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
-        private const uint WAIT_OBJECT_0 = 0x00000000;
         private const uint STILL_ACTIVE = 259;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -772,9 +810,6 @@ namespace AgentElevation
         private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -786,9 +821,34 @@ namespace AgentElevation
             public int JobTerminated;
         }
 
-        public static int Run(Stream pipe, string exePath, string arguments, string workDir, string encodingMode)
+        // Non-owning WaitHandle over a process handle so WaitAny can wait on process exit and stopEvent together.
+        private sealed class ProcessWaitHandle : WaitHandle
         {
-            return Run(pipe, exePath, arguments, workDir, encodingMode, 500, 200, 1000, true);
+            public ProcessWaitHandle(IntPtr hProcess)
+            {
+                SafeWaitHandle = new SafeWaitHandle(hProcess, false);
+            }
+        }
+
+        private static Thread StartPump(Stream source, LineDecoder decoder, Stopwatch sw)
+        {
+            Thread t = new Thread(delegate()
+            {
+                byte[] buf = new byte[4096];
+                try
+                {
+                    while (true)
+                    {
+                        int n = source.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        decoder.Feed(buf, 0, n, sw.ElapsedMilliseconds);
+                    }
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+            return t;
         }
 
         public static int Run(
@@ -936,6 +996,23 @@ namespace AgentElevation
                     }
                 };
 
+                Func<byte, byte[], bool> tryWrite = delegate(byte frameType, byte[] payload)
+                {
+                    lock (pipeLock)
+                    {
+                        if (state.PipeBroken) return false;
+                        try
+                        {
+                            RunnerNative.WriteFrame(pipe, frameType, payload);
+                            return true;
+                        }
+                        catch (IOException) { }
+                        catch (ObjectDisposedException) { }
+                        onPipeBroken();
+                        return false;
+                    }
+                };
+
                 Action<byte, string> emitText = delegate(byte frameType, string text)
                 {
                     if (string.IsNullOrEmpty(text)) return;
@@ -948,72 +1025,35 @@ namespace AgentElevation
                         }
                     }
 
-                    byte[] utf8 = Encoding.UTF8.GetBytes(text);
-                    lock (pipeLock)
-                    {
-                        if (state.PipeBroken) return;
-                        try
-                        {
-                            RunnerNative.WriteFrame(pipe, frameType, utf8);
-                        }
-                        catch (IOException)
-                        {
-                            onPipeBroken();
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                            onPipeBroken();
-                        }
-                    }
+                    tryWrite(frameType, Encoding.UTF8.GetBytes(text));
                 };
 
                 Stopwatch sw = Stopwatch.StartNew();
                 LineDecoder outDec = new LineDecoder(encodingMode, delegate(string text) { emitText(1, text); });
                 LineDecoder errDec = new LineDecoder(encodingMode, delegate(string text) { emitText(2, text); });
 
+                // Wakes the timer thread when a decoder first holds bytes that need an idle-flush deadline.
+                AutoResetEvent wakeTimer = new AutoResetEvent(false);
+                Action armTimer = delegate { try { wakeTimer.Set(); } catch (ObjectDisposedException) { } };
+                outDec.IdleArmed = armTimer;
+                errDec.IdleArmed = armTimer;
+
                 FileStream outStream = new FileStream(new SafeFileHandle(outR, true), FileAccess.Read, 4096, false);
                 outR = IntPtr.Zero;
                 FileStream errStream = new FileStream(new SafeFileHandle(errR, true), FileAccess.Read, 4096, false);
                 errR = IntPtr.Zero;
 
-                Thread stdoutThread = new Thread(delegate()
-                {
-                    byte[] buf = new byte[4096];
-                    try
-                    {
-                        while (true)
-                        {
-                            int n = outStream.Read(buf, 0, buf.Length);
-                            if (n <= 0) break;
-                            outDec.Feed(buf, 0, n, sw.ElapsedMilliseconds);
-                        }
-                    }
-                    catch { }
-                });
-                stdoutThread.IsBackground = true;
+                Thread stdoutThread = StartPump(outStream, outDec, sw);
+                Thread stderrThread = StartPump(errStream, errDec, sw);
 
-                Thread stderrThread = new Thread(delegate()
-                {
-                    byte[] buf = new byte[4096];
-                    try
-                    {
-                        while (true)
-                        {
-                            int n = errStream.Read(buf, 0, buf.Length);
-                            if (n <= 0) break;
-                            errDec.Feed(buf, 0, n, sw.ElapsedMilliseconds);
-                        }
-                    }
-                    catch { }
-                });
-                stderrThread.IsBackground = true;
-
+                // Sleeps until the next heartbeat or idle-flush deadline (or stop), instead of ticking every 50 ms.
                 Thread timerThread = new Thread(delegate()
                 {
                     long lastHbMs = 0;
+                    WaitHandle[] timerWaits = new WaitHandle[] { stopEvent, wakeTimer };
                     try
                     {
-                        while (!stopEvent.WaitOne(50))
+                        while (true)
                         {
                             long now = sw.ElapsedMilliseconds;
                             outDec.FlushIfIdle(now, idleFlushMs);
@@ -1022,25 +1062,13 @@ namespace AgentElevation
                             if ((now - lastHbMs) >= heartbeatMs)
                             {
                                 lastHbMs = now;
-                                lock (pipeLock)
-                                {
-                                    if (state.PipeBroken) break;
-                                    try
-                                    {
-                                        RunnerNative.WriteFrame(pipe, 0, null);
-                                    }
-                                    catch (IOException)
-                                    {
-                                        onPipeBroken();
-                                        break;
-                                    }
-                                    catch (ObjectDisposedException)
-                                    {
-                                        onPipeBroken();
-                                        break;
-                                    }
-                                }
+                                if (!tryWrite(0, null)) break;
                             }
+
+                            long next = Math.Min(lastHbMs + heartbeatMs,
+                                Math.Min(outDec.IdleDeadlineMs(idleFlushMs), errDec.IdleDeadlineMs(idleFlushMs)));
+                            int waitMs = (int)Math.Max(1L, next - sw.ElapsedMilliseconds);
+                            if (WaitHandle.WaitAny(timerWaits, waitMs) == 0) break;
                         }
                     }
                     catch (ObjectDisposedException)
@@ -1048,24 +1076,15 @@ namespace AgentElevation
                     }
                 });
                 timerThread.IsBackground = true;
-
-                stdoutThread.Start();
-                stderrThread.Start();
                 timerThread.Start();
 
-                bool exited = false;
-                while (!exited && !state.PipeBroken)
+                using (ProcessWaitHandle procWait = new ProcessWaitHandle(pi.hProcess))
                 {
-                    uint wr = WaitForSingleObject(pi.hProcess, 100);
-                    if (wr == WAIT_OBJECT_0)
+                    bool exited = WaitHandle.WaitAny(new WaitHandle[] { procWait, stopEvent }) == 0;
+                    if (!exited)
                     {
-                        exited = true;
+                        procWait.WaitOne(1000);
                     }
-                }
-
-                if (state.PipeBroken && !exited)
-                {
-                    WaitForSingleObject(pi.hProcess, 1000);
                 }
 
                 uint rawExit = 1;
@@ -1095,18 +1114,7 @@ namespace AgentElevation
                     if (outDone) { try { outStream.Dispose(); } catch { } }
                     if (errDone) { try { errStream.Dispose(); } catch { } }
 
-                    lock (pipeLock)
-                    {
-                        if (!state.PipeBroken)
-                        {
-                            try
-                            {
-                                RunnerNative.WriteExitCodeFrame(pipe, exitCode);
-                            }
-                            catch (IOException) { }
-                            catch (ObjectDisposedException) { }
-                        }
-                    }
+                    tryWrite(3, BitConverter.GetBytes(exitCode));
                 }
                 else
                 {
@@ -1117,6 +1125,7 @@ namespace AgentElevation
                 if (timerStopped)
                 {
                     stopEvent.Close();
+                    wakeTimer.Close();
                 }
                 return exitCode;
             }

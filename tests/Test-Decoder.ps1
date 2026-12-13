@@ -64,6 +64,15 @@ namespace AeDecoderTest {
         public override void SetLength(long v) { throw new NotSupportedException(); }
     }
 
+    // Counts decoder output and drives Feed from native code so the benchmark measures the decoder, not PowerShell.
+    public sealed class Counter {
+        public long Lines; public long Chars;
+        public void On(string s) { Lines++; Chars += s.Length; }
+        public static void Pump(Action<byte[], int, int, long> feed, byte[] chunk, int times) {
+            for (int i = 0; i < times; i++) feed(chunk, 0, chunk.Length, i);
+        }
+    }
+
     public static class StdinScope {
         [DllImport("kernel32.dll")] private static extern IntPtr GetStdHandle(int n);
         [DllImport("kernel32.dll")] private static extern bool SetStdHandle(int n, IntPtr h);
@@ -263,6 +272,35 @@ Invoke-TestCase -Id 'A4-T2-08' -Name 'Blank lines in BOM-less UTF-16LE (leading,
     # A lone LF in a byte-mode stream must still be a plain blank line (no UTF-16 misdetection).
     Assert-Emits (Invoke-DecoderSequence -Chunks @(, $utf8.GetBytes("`nx`n`n")) -ByteAtATime) @("`n", "x`n", "`n") 'byte-mode blank lines'
     "All $($vectors.Count) UTF-16LE blank-line vectors aligned (bulk + byte-at-a-time); byte-mode blank lines intact"
+}
+
+Invoke-TestCase -Id 'A4-T2-09' -Name 'Decoder throughput sanity: 50 MB of CRLF lines (auto + utf8) and 16 MB single-line (64 KB cap path) stay lossless within a bounded time' -Body {
+    $lineBytes = [System.Text.Encoding]::ASCII.GetBytes("The quick brown fox jumps over the lazy dog 0123456789 abcdefghijklmnop`r`n")
+    $chunk = New-Object byte[] 4096
+    for ($i = 0; $i -lt $chunk.Length; $i++) { $chunk[$i] = $lineBytes[$i % $lineBytes.Length] }
+    $noLf = New-Object byte[] 4096
+    for ($i = 0; $i -lt $noLf.Length; $i++) { $noLf[$i] = [byte][char]'x' }
+
+    $summary = @()
+    foreach ($case in @(
+        @{ Label = 'auto CRLF 50MB'; Mode = 'auto'; Data = $chunk; Times = 12800; MaxMs = 30000 },
+        @{ Label = 'utf8 CRLF 50MB'; Mode = 'utf8'; Data = $chunk; Times = 12800; MaxMs = 30000 },
+        @{ Label = 'auto single-line 16MB'; Mode = 'auto'; Data = $noLf; Times = 4096; MaxMs = 30000 }
+    )) {
+        $counter = New-Object AeDecoderTest.Counter
+        $dec = New-Object AgentElevation.LineDecoder($case.Mode, [System.Delegate]::CreateDelegate([System.Action[string]], $counter, 'On'))
+        $feedType = [System.Action``4].MakeGenericType([type[]]@([byte[]], [int], [int], [long]))
+        $feed = [System.Delegate]::CreateDelegate($feedType, $dec, 'Feed')
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        [AeDecoderTest.Counter]::Pump($feed, $case.Data, $case.Times)
+        $dec.FlushEof()
+        $sw.Stop()
+        $expectedChars = [long]$case.Data.Length * $case.Times
+        if ($counter.Chars -ne $expectedChars) { throw "$($case.Label): lossy decode, $($counter.Chars) chars vs $expectedChars bytes" }
+        if ($sw.ElapsedMilliseconds -gt $case.MaxMs) { throw "$($case.Label): too slow ($($sw.ElapsedMilliseconds) ms > $($case.MaxMs) ms)" }
+        $summary += "$($case.Label)=$($sw.ElapsedMilliseconds) ms"
+    }
+    "Lossless and bounded: $($summary -join ', ')"
 }
 
 Invoke-TestCase -Id 'A4-T2-07' -Name 'Real JobProcessRunner pump (200 ms idle flush) on icacls.exe, netsh.exe, cmd /u, and delayed-stdin choice.exe' -Body {
