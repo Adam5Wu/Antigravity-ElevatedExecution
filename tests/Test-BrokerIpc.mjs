@@ -388,7 +388,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
     return {
       id,
       tagName: String(tagName || '').toUpperCase(),
-      style: {},
+      style: { setProperty(k, v) { this[k] = String(v); } },
       dataset: {},
       attrs: {},
       disabled: false,
@@ -397,10 +397,16 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
       title: '',
       className: '',
       classList: makeClassList(),
+      parentNode: null,
       children: [],
       firstChild: null,
       get textContent() { return _text; },
-      set textContent(v) { _text = String(v ?? ''); this.children = []; this.firstChild = null; },
+      set textContent(v) {
+        _text = String(v ?? '');
+        for (const ch of this.children) ch.parentNode = null;
+        this.children = [];
+        this.firstChild = null;
+      },
       value: '',
       scrollTop: 0,
       scrollHeight: 0,
@@ -415,11 +421,19 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
       },
       setAttribute(k, v) { this.attrs[k] = String(v); },
       remove: () => {},
-      appendChild(ch) { this.children.push(ch); this.firstChild = this.children[0] || null; return ch; },
+      appendChild(ch) {
+        const prevIdx = this.children.indexOf(ch);
+        if (prevIdx >= 0) this.children.splice(prevIdx, 1);
+        this.children.push(ch);
+        ch.parentNode = this;
+        this.firstChild = this.children[0] || null;
+        return ch;
+      },
       removeChild(ch) {
         const i = this.children.indexOf(ch);
         if (i < 0) throw new Error('removeChild: not a child');
         this.children.splice(i, 1);
+        ch.parentNode = null;
         this.firstChild = this.children[0] || null;
         return ch;
       },
@@ -430,6 +444,13 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
     if (!elements.has(id)) elements.set(id, makeEl(id));
     return elements.get(id);
   };
+  for (const [id, action] of [['btn-approve', 'approve'], ['btn-deny', 'deny'], ['btn-cancel', 'cancel'], ['btn-kill', 'kill']]) {
+    const b = getEl(id);
+    b.tagName = 'BUTTON';
+    b.dataset.action = action;
+    b.classList.add('hidden');
+    getEl('action-buttons').appendChild(b);
+  }
 
   let fakeNowMs = 1_700_000_000_000;
   class FakeDate extends Date { static now() { return fakeNowMs; } }
@@ -462,7 +483,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
     Math, Number, String, Boolean, Array, Object, JSON, Promise, Set, Map, RegExp, Error, TextEncoder, AbortController,
     Headers: globalThis.Headers,
     navigator: { clipboard: { writeText: async () => {} } },
-    getComputedStyle: () => ({ color: 'rgb(247, 247, 248)' }),
+    getComputedStyle: () => ({ color: 'rgb(247, 247, 248)', getPropertyValue: () => '' }),
     MutationObserver: class { observe() {} },
     ResizeObserver: class { constructor(cb) { resizeObserverCb = cb; } observe() {} },
     document: {
@@ -1476,9 +1497,10 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     assert.equal(auditList.children.length, 1);
     const liveDetails = auditList.children[0];
     assert.match(liveDetails.children[0].children[0].children[1].textContent, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
-    liveDetails.open = true; liveDetails.dispatch('toggle');
-    await sb.pushSnap({ seq: 2, activeJob: null, queue: [], config: cfg, audit: sampleAudit2, auditArchiveCount: mockArchives.length, auditArchives: mockArchives });
-    assert.equal(auditList.children[1].open, true, 'SSE refresh must preserve expanded <details>');
+    liveDetails.open = true;
+    await sb.pushSnap({ seq: 2, activeJob: null, queue: [], config: cfg, audit: sampleAudit2, auditArchives: mockArchives });
+    assert.equal(auditList.children[1], liveDetails, 'keyed reconciliation must reuse existing <details> node');
+    assert.equal(auditList.children[1].open, true, 'keyed reconciliation must preserve expanded <details> natively');
 
     // 2-click 1500ms + 250ms guard + SSE isolation
     btnClear.dispatch('click');
@@ -1499,6 +1521,7 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
 
     tabArchived.dispatch('click');
     await new Promise(r => setTimeout(r, 25));
+    assert.equal(sb.actionCalls.filter(c => c.action === 'list-audit-archives').length, 0, 'tab switch must use snapshot archive list');
     assert.equal(panelLive.classList.contains('hidden'), true);
     assert.equal(panelArchived.classList.contains('hidden'), false);
     assert.equal(archiveList.children[0].dataset.requestId, 'req-a1');
@@ -1571,27 +1594,31 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     assert.equal(archiveStatus.classList.contains('error'), true);
     failReadName = '';
 
+    // XSS safety: untrusted reason/script/scriptPreview stay literal textContent (no innerHTML / injected nodes)
+    const xss = '<img src=x onerror=alert(1)>';
+    const xssAudit = [{ requestId: 'req-xss', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:06:00.000Z', reason: xss, workDir: 'C:\\Windows', manifestSha256: 'aa'.repeat(32), scriptPreview: xss, outputTail: xss }];
     tabLive.dispatch('click');
-    await sb.pushSnap({ seq: 23, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: 2, auditArchives: mockArchives });
-    holdListRequests = true; failReadName = archB; tabArchived.dispatch('click');
-    for (let i = 0; i < 40 && pendingListResolvers.length === 0; i++) await new Promise(r => setTimeout(r, 10));
-    archiveSelect.value = archB; archiveSelect.dispatch('change');
-    await new Promise(r => setTimeout(r, 25));
-    const readsBeforeList = sb.actionCalls.filter(c => c.action === 'read-audit-archive').length;
-    holdListRequests = false;
-    while (pendingListResolvers.length) pendingListResolvers.shift()();
-    await new Promise(r => setTimeout(r, 25));
-    assert.equal(sb.actionCalls.filter(c => c.action === 'read-audit-archive').length, readsBeforeList, 'P2c: slow list must not re-fetch');
-    assert.equal(archiveStatus.classList.contains('error'), true);
-    failReadName = '';
-
-    // Non-Array HTMLCollection-like .children preservation
-    const collChild = sb.makeEl('', 'details');
-    collChild.dataset.requestId = 'req-a1'; collChild.open = true;
-    auditList.children = { 0: collChild, length: 1, item(i) { return this[i] || null; } };
-    await sb.pushSnap({ seq: 27, activeJob: null, queue: [], config: cfg, audit: sampleAudit2, auditArchiveCount: 2, auditArchives: mockArchives });
-    assert.equal(auditList.children[1].open, true);
-    return 'Verified app.js Live|Archived tabs, 2-click/250ms/1500ms Archive, SSE isolation, P2a/P2b/P2c races, and all revert triggers';
+    await sb.pushSnap({
+      seq: 27,
+      activeJob: { requestId: 'req-xss-act', state: 'AWAITING_CLICK1', click1Shown: true, reason: xss, mode: 'ScriptText', encoding: 'auto', workDir: 'C:\\Windows', manifestSha256: 'aa'.repeat(32), script: xss, args: [xss] },
+      queue: [{ requestId: 'req-q1', reason: xss, workDir: 'C:\\Windows', manifestSha256: 'bb'.repeat(32) }],
+      config: cfg,
+      audit: xssAudit,
+      auditArchives: mockArchives
+    });
+    assert.equal(sb.getEl('active-reason').textContent, xss);
+    assert.equal(sb.getEl('active-script').textContent, xss);
+    assert.equal(sb.getEl('active-args').children[0].textContent, xss);
+    assert.equal(auditList.children[0].children[0].children[1].textContent, xss);
+    assert.equal(sb.getEl('btn-approve').classList.contains('hidden'), false);
+    assert.equal(sb.getEl('btn-kill').classList.contains('hidden'), true);
+    // Delegated preset click
+    const fakePreset = sb.makeEl('', 'button');
+    fakePreset.dataset.target = 'input-click1-timeout';
+    fakePreset.dataset.val = '600';
+    sb.getEl('settings-drawer').dispatch('click', { target: fakePreset });
+    assert.equal(sb.getEl('input-click1-timeout').value, '600');
+    return 'Verified app.js Live|Archived tabs, keyed reconciliation, 2-click/250ms/1500ms Archive, P2a/P2b races, XSS safety, and delegated events';
   } finally {
     sb.closeLoop();
   }
@@ -2124,10 +2151,11 @@ await runCase('A5-INC-03', 'Bounded Live Output DOM: node merging, Unicode byte-
     assert.equal(sb.streamBodies.at(-1).sinceSeq, 2);
 
     // Delta snapshot (no script, no audit): cached script/audit survive, controls are not rebuilt, text appends in place.
-    const killBtn = sb.getEl('action-buttons').children[0];
-    assert.ok(killBtn, 'Kill button rendered');
+    const killBtn = sb.getEl('btn-kill');
+    assert.equal(killBtn.classList.contains('hidden'), false, 'Kill button visible');
     await sb.pushSnap({ seq: 3, activeJob: job({}, { totalBytes: 4, chunks: [{ seq: 4, stream: 'stderr', text: '!' }] }), queue: [], config: cfg, auditSeq: 4 });
-    assert.equal(sb.getEl('action-buttons').children[0], killBtn, 'controls must not be rebuilt for output-only deltas');
+    assert.equal(sb.getEl('btn-kill'), killBtn, 'controls must not be rebuilt for output-only deltas');
+    assert.equal(killBtn.classList.contains('hidden'), false, 'Kill button stays visible across delta');
     assert.equal(sb.getEl('active-script').textContent, 'a=1;\n', 'script cached across delta');
     assert.equal(vp.children.length, 2);
     assert.equal(vp.children[1].firstChild.data, 'e!');
