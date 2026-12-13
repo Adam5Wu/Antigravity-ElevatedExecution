@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     By default, copies a complete, self-contained plugin bundle (manifest, README,
-    LICENSE, logo, client CLI, skill, and sidecar broker/helper/UI) into
+    LICENSE, docs, logo, client CLI, skill, and sidecar broker/helper/UI) into
     `$HOME\.gemini\config\plugins\elevated-exec`, removes bundle files that no longer
     exist in the source, and writes `sidecars\broker\sidecar.json` (the source manifest
     with `args` set and an `ELEVATED_EXEC_SYNCED_AT` stamp added, UTF-8 without BOM).
@@ -42,6 +42,12 @@ $bundle = @(
     'skills\elevated-execution\SKILL.md'
 )
 $optional = @('README.md', 'LICENSE', 'assets\logo.svg')
+$docsDir = Join-Path $srcRoot 'docs'
+if ([System.IO.Directory]::Exists($docsDir)) {
+    $docFiles = @(Get-ChildItem -LiteralPath $docsDir -Filter '*.md' -File | ForEach-Object { "docs\$($_.Name)" })
+    $bundle += $docFiles
+    $optional += $docFiles
+}
 $brokerBundle = @('package.json', 'broker_helper.ps1', 'BrokerHelper.cs', 'index.html', 'styles.css', 'app.js') |
     ForEach-Object { "sidecars\broker\$_" }
 $brokerBundle += @(Get-ChildItem -LiteralPath (Join-Path $srcRoot 'sidecars\broker') -Filter '*.mjs' -File | ForEach-Object { "sidecars\broker\$($_.Name)" })
@@ -71,7 +77,7 @@ foreach ($rel in $bundle) {
 }
 
 # Remove files left behind by earlier bundles (renamed/deleted sources, old screenshots, link-mode leftovers).
-foreach ($managed in @('assets', 'tools', 'skills\elevated-execution', 'sidecars\broker')) {
+foreach ($managed in @('assets', 'docs', 'tools', 'skills\elevated-execution', 'sidecars\broker')) {
     $dir = Join-Path $regDir $managed
     if (-not [System.IO.Directory]::Exists($dir)) { continue }
     foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -File)) {

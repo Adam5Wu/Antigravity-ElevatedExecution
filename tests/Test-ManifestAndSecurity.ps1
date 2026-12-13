@@ -429,6 +429,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         $fakeSrc = Join-Path $tempRoot 'reg_src'
         $files = [ordered]@{
             'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
+            'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'
             'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
             'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
             'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\BrokerHelper.cs' = 'c'; 'sidecars\broker\index.html' = 'i'
@@ -444,7 +445,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'Register-Plugin.ps1') -Destination $fakeReg -Force
 
         $dest = Join-Path $tempRoot 'reg_dest'
-        foreach ($stale in @('sidecars\broker\old_module.mjs', 'assets\old-screenshot.png', 'tools\gone.ps1')) {
+        foreach ($stale in @('sidecars\broker\old_module.mjs', 'assets\old-screenshot.png', 'docs\old_doc.md', 'tools\gone.ps1')) {
             $p = Join-Path $dest $stale
             New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
             [System.IO.File]::WriteAllText($p, 'stale', $Utf8NoBom)
@@ -452,10 +453,10 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
 
         $r1 = Invoke-Child -PsFile $fakeReg -PsArgs @('-PluginRoot', $dest) -TimeoutMs 20000
         if ($r1.ExitCode -ne 0) { throw "Register-Plugin failed: $($r1.Stderr) $($r1.Stdout)" }
-        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\BrokerHelper.cs', 'sidecars\broker\app.js')) {
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\BrokerHelper.cs', 'sidecars\broker\app.js')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
         }
-        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1')) {
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1')) {
             if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
         }
         $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
