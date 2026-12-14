@@ -74,7 +74,7 @@ button {
   cursor: pointer;
 }
 
-button:disabled {
+button:disabled, select:disabled {
   cursor: default;
   opacity: 0.5;
 }
@@ -137,9 +137,8 @@ code, pre, .mono {
   white-space: nowrap;
 }
 
-.summary-badge {
-  font-size: 11px;
-  font-weight: 500;
+/* ---------- Pills ---------- */
+.pill {
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--ee-badge-bg);
@@ -147,19 +146,25 @@ code, pre, .mono {
   white-space: nowrap;
 }
 
-.summary-badge.warn {
-  background: color-mix(in srgb, var(--ee-warning) 18%, transparent);
-  color: var(--ee-warning);
+.pill.warn, .pill.awaiting-click1 { --tone: var(--ee-warning); }
+.pill.info, .pill.awaiting-uac { --tone: var(--ee-info); }
+.pill.live, .pill.running, .pill.completed { --tone: var(--ee-success); }
+.pill.failed { --tone: var(--ee-error); }
+
+.pill.warn, .pill.info, .pill.live,
+.pill.awaiting-click1, .pill.awaiting-uac, .pill.running, .pill.completed, .pill.failed {
+  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  color: var(--tone);
 }
 
-.summary-badge.info {
-  background: color-mix(in srgb, var(--ee-info) 18%, transparent);
-  color: var(--ee-info);
+.summary-badge {
+  font-size: 11px;
+  font-weight: 500;
 }
 
-.summary-badge.live {
-  background: color-mix(in srgb, var(--ee-success) 18%, transparent);
-  color: var(--ee-success);
+.state-badge {
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 .header-actions {
@@ -290,7 +295,6 @@ code, pre, .mono {
 
 :root[data-theme="dark"] .danger-btn {
   background: #dc2626;
-  color: #ffffff;
 }
 
 /* ---------- Main Scroll & Cards ---------- */
@@ -373,48 +377,10 @@ code, pre, .mono {
   gap: 6px;
 }
 
-.mono-id {
-  font-family: var(--ee-mono);
+.card-title-row .mono, .audit-badges .mono {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ee-fg-2);
-}
-
-.state-badge {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--ee-badge-bg);
-}
-
-.state-badge.awaiting-click1 {
-  background: color-mix(in srgb, var(--ee-warning) 18%, transparent);
-  color: var(--ee-warning);
-}
-
-.state-badge.awaiting-uac {
-  background: color-mix(in srgb, var(--ee-info) 18%, transparent);
-  color: var(--ee-info);
-}
-
-.state-badge.running, .state-badge.completed {
-  background: color-mix(in srgb, var(--ee-success) 18%, transparent);
-  color: var(--ee-success);
-}
-
-.state-badge.failed {
-  background: color-mix(in srgb, var(--ee-error) 18%, transparent);
-  color: var(--ee-error);
-}
-
-.detached-badge {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ee-warning) 18%, transparent);
-  color: var(--ee-warning);
 }
 
 .countdown-wrap {
@@ -557,29 +523,27 @@ code, pre, .mono {
   gap: 4px;
 }
 
-.code-viewer {
-  margin: 0;
-  padding: 8px;
-  max-height: 220px;
+.term {
   overflow: auto;
   background: var(--ee-term-bg);
+  font-family: var(--ee-mono);
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
+.code-viewer {
+  margin: 0;
+  padding: 8px;
+  max-height: 220px;
+}
+
 .output-viewport {
   max-height: 220px;
   min-height: 54px;
-  overflow: auto;
   padding: 7px 8px;
-  background: var(--ee-term-bg);
-  font-family: var(--ee-mono);
-  font-size: 11.5px;
   line-height: 1.4;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .out-chunk.stderr {
@@ -600,28 +564,10 @@ code, pre, .mono {
   gap: 6px 8px;
 }
 
-.section-title-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
 .section-title {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.section-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.audit-header {
-  align-items: center;
 }
 
 .audit-tabs {
@@ -694,11 +640,6 @@ code, pre, .mono {
   text-overflow: ellipsis;
 }
 
-.archive-select:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
 .archive-select option {
   background: var(--ee-surface);
   color: var(--ee-fg);
@@ -758,7 +699,7 @@ code, pre, .mono {
 
 .clear-audit-btn.armed .clear-audit-progress {
   opacity: 1;
-  animation: ee-clear-recede 1500ms linear forwards;
+  animation: ee-clear-recede var(--clear-audit-ms, 1500ms) linear forwards;
 }
 
 @keyframes ee-clear-recede {
@@ -863,10 +804,6 @@ code, pre, .mono {
   margin: 0;
   padding: 6px;
   max-height: 140px;
-  overflow: auto;
   border-radius: var(--r-sm);
-  background: var(--ee-term-bg);
   font-size: 11px;
-  white-space: pre-wrap;
-  word-break: break-word;
 }

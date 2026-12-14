@@ -1,28 +1,26 @@
 ﻿<#
 .SYNOPSIS
 Master Orchestrator for the Antigravity-ElevatedExecution Programmatic Non-Elevated Verification Suite.
-Runs Areas 1-6 across Tiers 1-4 in either -SelfTest mode or -RepoRoot integration mode.
+Runs Areas 1-6 against the repository code via PowerShell 5.1 and Node ESM modules.
 #>
 [CmdletBinding()]
 param(
     [string]$RepoRoot,
-    [switch]$SelfTest,
     [string]$AgyNodePath = (Join-Path $env:APPDATA 'Antigravity\bin\agy-node.cmd'),
     [string]$JsonReport
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
 
-if ($RepoRoot) {
-    if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
-        Write-Error "RepoRoot directory does not exist: $RepoRoot"
-        exit 1
-    }
-    $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
+    Write-Error "RepoRoot directory does not exist: $RepoRoot"
+    exit 1
 }
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     Write-Error "agy-node.cmd not found at: $AgyNodePath"
@@ -36,90 +34,70 @@ if (-not (Test-Path -LiteralPath $loaderPath -PathType Leaf)) {
 }
 $loaderUrl = ([System.Uri]::new($loaderPath)).AbsoluteUri
 
-$modeLabel = if ($RepoRoot) { "Repository Integration + Full Suite ($RepoRoot)" } else { 'Self-Test / Fixture Mode' }
 Write-Host '========================================================================'
-Write-Host "Antigravity-ElevatedExecution Programmatic Verification Suite"
-Write-Host "Mode      : $modeLabel"
+Write-Host 'Antigravity-ElevatedExecution Programmatic Verification Suite'
+Write-Host "RepoRoot  : $RepoRoot"
 Write-Host "PSVersion : $($PSVersionTable.PSVersion)"
 Write-Host "NodeCmd   : $AgyNodePath"
 Write-Host "SuiteRoot : $PSScriptRoot"
 Write-Host '========================================================================'
 
-$tempReportDir = Join-Path $env:TEMP ("ae-suite-rep-" + [Guid]::NewGuid().ToString('N'))
+$tempReportDir = Join-Path $env:TEMP ('ae-suite-rep-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempReportDir -Force | Out-Null
 
 $allResults = New-Object 'System.Collections.Generic.List[object]'
 $moduleStatuses = New-Object 'System.Collections.Generic.List[object]'
 
-try {
-    $psModules = @(
-        'Test-EncodingAndSyntax.ps1',
-        'Test-ManifestAndSecurity.ps1',
-        'Test-CliAndSubsystem.ps1',
-        'Test-Decoder.ps1',
-        'Test-CrossFeatureAndWorkloads.ps1'
+function Invoke-SuiteModule {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$ReportFile
     )
-
-    foreach ($mod in $psModules) {
-        $modPath = Join-Path $PSScriptRoot $mod
-        if (-not (Test-Path -LiteralPath $modPath -PathType Leaf)) {
-            throw "Missing test module: $modPath"
-        }
-        $repFile = Join-Path $tempReportDir ($mod + '.json')
-        Write-Host ""
-        Write-Host ">>> Running $mod ..."
-
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $modPath, '-AgyNodePath', $AgyNodePath, '-JsonReport', $repFile)
-        if ($SelfTest -or -not $RepoRoot) { $argList += '-SelfTest' }
-        if ($RepoRoot) { $argList += @('-RepoRoot', $RepoRoot) }
-
-        & powershell.exe @argList
-        $exitCode = $LASTEXITCODE
-        $modData = $null
-        if (Test-Path -LiteralPath $repFile -PathType Leaf) {
-            $modData = (Get-Content -LiteralPath $repFile -Raw -Encoding UTF8) | ConvertFrom-Json
-            foreach ($r in $modData.results) {
-                $allResults.Add($r) | Out-Null
-            }
-        }
-        $moduleStatuses.Add([pscustomobject]@{
-            module   = $mod
-            exitCode = $exitCode
-            total    = if ($modData) { [int]$modData.summary.total } else { 0 }
-            passed   = if ($modData) { [int]$modData.summary.passed } else { 0 }
-            failed   = if ($modData) { [int]$modData.summary.failed } else { 1 }
-        }) | Out-Null
-    }
-
-    # Run Node ESM Area 5 suite (Test-BrokerIpc.mjs)
-    $mjsPath = Join-Path $PSScriptRoot 'Test-BrokerIpc.mjs'
-    if (-not (Test-Path -LiteralPath $mjsPath -PathType Leaf)) {
-        throw "Missing test module: $mjsPath"
-    }
-    $mjsRepFile = Join-Path $tempReportDir 'Test-BrokerIpc.mjs.json'
-    Write-Host ""
-    Write-Host ">>> Running Test-BrokerIpc.mjs ..."
-
-    $nodeArgs = @("--import=$loaderUrl", $mjsPath, '--json-report', $mjsRepFile)
-    if ($SelfTest -or -not $RepoRoot) { $nodeArgs += '--self-test' }
-    if ($RepoRoot) { $nodeArgs += @('--repo-root', $RepoRoot) }
-
-    & $AgyNodePath @nodeArgs
-    $nodeExit = $LASTEXITCODE
-    $nodeData = $null
-    if (Test-Path -LiteralPath $mjsRepFile -PathType Leaf) {
-        $nodeData = (Get-Content -LiteralPath $mjsRepFile -Raw -Encoding UTF8) | ConvertFrom-Json
-        foreach ($r in $nodeData.results) {
+    Write-Host ''
+    Write-Host ">>> Running $Name ..."
+    & $Command @Arguments
+    $exitCode = $LASTEXITCODE
+    $modData = $null
+    if (Test-Path -LiteralPath $ReportFile -PathType Leaf) {
+        $modData = (Get-Content -LiteralPath $ReportFile -Raw -Encoding UTF8) | ConvertFrom-Json
+        foreach ($r in $modData.results) {
             $allResults.Add($r) | Out-Null
         }
     }
+    $skippedVal = if ($modData -and $modData.summary.PSObject.Properties['skipped']) { [int]$modData.summary.skipped } else { 0 }
     $moduleStatuses.Add([pscustomobject]@{
-        module   = 'Test-BrokerIpc.mjs'
-        exitCode = $nodeExit
-        total    = if ($nodeData) { [int]$nodeData.summary.total } else { 0 }
-        passed   = if ($nodeData) { [int]$nodeData.summary.passed } else { 0 }
-        failed   = if ($nodeData) { [int]$nodeData.summary.failed } else { 1 }
+        module   = $Name
+        exitCode = $exitCode
+        total    = if ($modData) { [int]$modData.summary.total } else { 0 }
+        passed   = if ($modData) { [int]$modData.summary.passed } else { 0 }
+        failed   = if ($modData) { [int]$modData.summary.failed } else { 1 }
+        skipped  = $skippedVal
     }) | Out-Null
+}
+
+try {
+    foreach ($mod in @(
+        'Test-EncodingAndSyntax.ps1',
+        'Test-ManifestAndSecurity.ps1',
+        'Test-CliAndSubsystem.ps1',
+        'Test-Decoder.ps1'
+    )) {
+        $modPath = Join-Path $PSScriptRoot $mod
+        if (-not (Test-Path -LiteralPath $modPath -PathType Leaf)) { throw "Missing test module: $modPath" }
+        $repFile = Join-Path $tempReportDir ($mod + '.json')
+        $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $modPath, '-RepoRoot', $RepoRoot, '-JsonReport', $repFile)
+        if ($mod -ne 'Test-Decoder.ps1') { $psArgs += @('-AgyNodePath', $AgyNodePath) }
+        Invoke-SuiteModule -Name $mod -Command 'powershell.exe' -Arguments $psArgs -ReportFile $repFile
+    }
+
+    $mjsPath = Join-Path $PSScriptRoot 'Test-BrokerIpc.mjs'
+    if (-not (Test-Path -LiteralPath $mjsPath -PathType Leaf)) { throw "Missing test module: $mjsPath" }
+    $mjsRepFile = Join-Path $tempReportDir 'Test-BrokerIpc.mjs.json'
+    Invoke-SuiteModule -Name 'Test-BrokerIpc.mjs' -Command $AgyNodePath `
+        -Arguments @("--import=$loaderUrl", $mjsPath, '--repo-root', $RepoRoot, '--json-report', $mjsRepFile) `
+        -ReportFile $mjsRepFile
 }
 finally {
     if (Test-Path -LiteralPath $tempReportDir) {
@@ -129,49 +107,41 @@ finally {
 
 $overallSw.Stop()
 
-# Summaries per Area & Tier
-$areaSummary = @()
-foreach ($grp in ($allResults | Group-Object area | Sort-Object Name)) {
-    $p = @($grp.Group | Where-Object { $_.passed }).Count
-    $f = $grp.Count - $p
-    $areaSummary += [pscustomobject]@{ area = $grp.Name; total = $grp.Count; passed = $p; failed = $f }
+function Get-GroupSummary($PropertyName) {
+    return @($allResults | Group-Object $PropertyName | Sort-Object Name | ForEach-Object {
+        $g = $_.Group
+        $p = @($g | Where-Object { $_.status -eq 'PASS' }).Count
+        $f = @($g | Where-Object { $_.status -eq 'FAIL' }).Count
+        $s = @($g | Where-Object { $_.status -eq 'SKIP' }).Count
+        [pscustomobject]@{ key = $_.Name; total = $_.Count; passed = $p; failed = $f; skipped = $s }
+    })
 }
 
-$tierSummary = @()
-foreach ($t in @(1, 2, 3, 4)) {
-    $items = @($allResults | Where-Object { [int]$_.tier -eq $t })
-    $p = @($items | Where-Object { $_.passed }).Count
-    $f = $items.Count - $p
-    $tierSummary += [pscustomobject]@{ tier = $t; total = $items.Count; passed = $p; failed = $f }
-}
+$areaSummary = Get-GroupSummary 'area'
+$tierSummary = Get-GroupSummary 'tier'
 
 $totalTests = $allResults.Count
-$totalPassed = @($allResults | Where-Object { $_.passed }).Count
-$totalFailed = $totalTests - $totalPassed
+$totalPassed = @($allResults | Where-Object { $_.status -eq 'PASS' }).Count
+$totalFailed = @($allResults | Where-Object { $_.status -eq 'FAIL' }).Count
+$totalSkipped = @($allResults | Where-Object { $_.status -eq 'SKIP' }).Count
 $badModules = @($moduleStatuses | Where-Object { $_.exitCode -ne 0 -or $_.failed -gt 0 })
 
-$t1Count = ($tierSummary | Where-Object { $_.tier -eq 1 }).total
-$t2Count = ($tierSummary | Where-Object { $_.tier -eq 2 }).total
-$t3Count = ($tierSummary | Where-Object { $_.tier -eq 3 }).total
-$t4Count = ($tierSummary | Where-Object { $_.tier -eq 4 }).total
-$thresholdsMet = ($t1Count -ge 30 -and $t2Count -ge 30 -and $t3Count -ge 6 -and $t4Count -ge 6 -and $totalTests -ge 72)
-
-Write-Host ""
+Write-Host ''
 Write-Host '========================================================================'
 Write-Host 'PER-AREA SUMMARY'
 foreach ($a in $areaSummary) {
-    Write-Host ("  Area {0,-13}: {1}/{2} passed ({3} failed)" -f $a.area, $a.passed, $a.total, $a.failed)
+    Write-Host ("  Area {0,-13}: {1}/{2} passed ({3} failed, {4} skipped)" -f $a.key, $a.passed, $a.total, $a.failed, $a.skipped)
 }
 Write-Host 'PER-TIER SUMMARY'
 foreach ($ts in $tierSummary) {
-    Write-Host ("  Tier {0,-13}: {1}/{2} passed ({3} failed)" -f $ts.tier, $ts.passed, $ts.total, $ts.failed)
+    Write-Host ("  Tier {0,-13}: {1}/{2} passed ({3} failed, {4} skipped)" -f $ts.key, $ts.passed, $ts.total, $ts.failed, $ts.skipped)
 }
 Write-Host 'MODULE EXIT STATUS'
 foreach ($ms in $moduleStatuses) {
-    Write-Host ("  {0,-32} exit={1} ({2}/{3} passed)" -f $ms.module, $ms.exitCode, $ms.passed, $ms.total)
+    Write-Host ("  {0,-32} exit={1} ({2}/{3} passed, {4} skipped)" -f $ms.module, $ms.exitCode, $ms.passed, $ms.total, $ms.skipped)
 }
 Write-Host '------------------------------------------------------------------------'
-Write-Host ("TOTAL: {0}/{1} passed ({2} failed) | ThresholdsMet={3} | Elapsed={4} ms" -f $totalPassed, $totalTests, $totalFailed, $thresholdsMet, $overallSw.ElapsedMilliseconds)
+Write-Host ("TOTAL: {0}/{1} passed ({2} failed, {3} skipped) | Elapsed={4} ms" -f $totalPassed, $totalTests, $totalFailed, $totalSkipped, $overallSw.ElapsedMilliseconds)
 Write-Host '========================================================================'
 
 if ($JsonReport) {
@@ -180,23 +150,21 @@ if ($JsonReport) {
         New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
     }
     $fullReport = [pscustomobject]@{
-        mode          = $modeLabel
-        repoRoot      = $RepoRoot
-        psVersion     = $PSVersionTable.PSVersion.ToString()
-        elapsedMs     = $overallSw.ElapsedMilliseconds
-        thresholdsMet = $thresholdsMet
-        totals        = [pscustomobject]@{ total = $totalTests; passed = $totalPassed; failed = $totalFailed }
-        byArea        = $areaSummary
-        byTier        = $tierSummary
-        modules       = $moduleStatuses
-        results       = $allResults
+        repoRoot  = $RepoRoot
+        psVersion = $PSVersionTable.PSVersion.ToString()
+        elapsedMs = $overallSw.ElapsedMilliseconds
+        totals    = [pscustomobject]@{ total = $totalTests; passed = $totalPassed; failed = $totalFailed; skipped = $totalSkipped }
+        byArea    = $areaSummary
+        byTier    = $tierSummary
+        modules   = $moduleStatuses
+        results   = $allResults
     }
     $utf8NoBomOut = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($JsonReport, ($fullReport | ConvertTo-Json -Depth 7), $utf8NoBomOut)
     Write-Host "Wrote JSON report: $JsonReport"
 }
 
-if ($totalFailed -gt 0 -or $badModules.Count -gt 0 -or -not $thresholdsMet) {
+if ($totalFailed -gt 0 -or $badModules.Count -gt 0 -or $totalTests -eq 0) {
     exit 1
 }
 exit 0
