@@ -659,22 +659,51 @@ code, pre, .mono {
   color: var(--ee-error);
 }
 
-.clear-audit-btn {
+.two-click-btn {
   position: relative;
+  isolation: isolate;
   overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 60px;
   white-space: nowrap;
 }
 
-.clear-audit-label {
-  position: relative;
-  z-index: 1;
+.clear-audit-btn {
+  min-width: 60px;
 }
 
-.clear-audit-progress {
+.danger-btn.two-click-btn {
+  border: 1px solid transparent;
+}
+
+.two-click-label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.two-click-label::before,
+.two-click-label::after {
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.two-click-label::before {
+  content: attr(data-idle-label);
+}
+
+.two-click-label::after {
+  content: attr(data-confirm-label);
+}
+
+.two-click-progress {
   position: absolute;
   inset: 0;
   background: color-mix(in srgb, var(--ee-error) 26%, transparent);
@@ -685,24 +714,26 @@ code, pre, .mono {
   z-index: 0;
 }
 
-.clear-audit-btn.armed {
+.two-click-btn.armed,
+:root[data-theme="dark"] .danger-btn.two-click-btn.armed {
   border-color: color-mix(in srgb, var(--ee-error) 75%, transparent);
   background: color-mix(in srgb, var(--ee-error) 10%, var(--ee-field));
   color: var(--ee-error);
   font-weight: 600;
 }
 
-.clear-audit-btn.armed:hover:not(:disabled) {
+.two-click-btn.armed:hover:not(:disabled),
+:root[data-theme="dark"] .danger-btn.two-click-btn.armed:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ee-error) 15%, var(--ee-field));
   color: var(--ee-error);
 }
 
-.clear-audit-btn.armed .clear-audit-progress {
+.two-click-btn.armed .two-click-progress {
   opacity: 1;
-  animation: ee-clear-recede var(--clear-audit-ms, 1500ms) linear forwards;
+  animation: ee-confirm-recede var(--two-click-ms, 1500ms) linear forwards;
 }
 
-@keyframes ee-clear-recede {
+@keyframes ee-confirm-recede {
   from {
     transform: scaleX(1);
   }

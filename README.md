@@ -74,7 +74,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for module/transport/caching 
 ## Quick Usage
 
 Open the **Auxiliary Side Pane** from the `+` menu (**Elevated Execution**) or click `[Elevated Execution](sidecar://elevated-exec/broker/)` in chat:
-- **Active Job & FIFO Queue**: Inspect `-Reason`, attribution, Authenticode publisher, `ManifestSha256`, script preview, and `Approve → UAC` / `Deny` / `Cancel` / `Kill Process Tree`.
+- **Active Job & FIFO Queue**: Inspect `-Reason`, attribution, Authenticode publisher, `ManifestSha256`, script preview, and `Approve → UAC` / `Deny` / `Cancel` / 2-click `1.5 s` **`Kill Process Tree`**.
 - **Live Output**: Streaming UTF-8 stdout/stderr (`512 KiB` ring buffer) with bounded DOM and `Follow` toggle.
 - **Audit History (`Live` | `Archived`)**: Recent runs with 2-click `1.5 s` **`Archive`**, automatic rotation (`200` lines or `5 MiB`) into `DATA_DIR\archives\audit-*.jsonl.gz`, and **`Open Folder`**.
 - **Settings**: `click1TimeoutSeconds` (default `300 s`, `0` = off) and `reminderIntervalSeconds` (default `300 s`, `0` = off).

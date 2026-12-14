@@ -451,6 +451,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
     b.classList.add('hidden');
     getEl('action-buttons').appendChild(b);
   }
+  getEl('btn-kill-label').textContent = 'Kill Process Tree';
 
   let fakeNowMs = 1_700_000_000_000;
   class FakeDate extends Date { static now() { return fakeNowMs; } }
@@ -2222,6 +2223,131 @@ await runCase('A5-INC-04', 'Countdown interval lifecycle: runs only while AWAITI
     await sb.pushSnap({ seq: 7, activeJob: null, queue: [], config: cfg, audit: [] });
     assert.equal(sb.activeIntervals().length, 0);
     return 'Verified interval start/stop/no-duplicate across states and pane visibility';
+  } finally {
+    sb.closeLoop();
+  }
+});
+
+await runCase('A5-REPO-14', 'Live app.js 2-click 1.5s Kill Process Tree: 250ms guard, delta survival, job-switch/state disarm, global reverts, mutual exclusion & delegator guard', async () => {
+  const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
+  const sampleAudit = [{ requestId: 'req-a1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:02:03.000Z', reason: 'audit', workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32) }];
+  const mkJob = (requestId, state = 'RUNNING', extra = {}) => ({
+    requestId, state, click1Shown: true, detached: false, reason: `job ${requestId}`, mode: 'ScriptText', encoding: 'auto',
+    workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32), script: 'Start-Sleep 60', scriptBytes: 14,
+    output: { totalBytes: 0, maxBytes: 512 * 1024, truncated: false, reset: false, chunks: [] }, ...extra
+  });
+  const sb = createAppSandbox({
+    fake1500Timer: true,
+    initialSnap: { seq: 1, activeJob: mkJob('req-k1', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit },
+    onAction: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
+  });
+  sb.getEl('btn-clear-audit-label').textContent = 'Archive';
+
+  try {
+    await sb.start();
+    const btnKill = sb.getEl('btn-kill');
+    const lblKill = sb.getEl('btn-kill-label');
+    const btnClear = sb.getEl('btn-clear-audit');
+    const lblClear = sb.getEl('btn-clear-audit-label');
+
+    assert.equal(btnKill.classList.contains('hidden'), false);
+    assert.equal(btnKill.style['--two-click-ms'], '1500ms');
+
+    // Delegated click on #action-buttons targeting #btn-kill must NOT bypass 2-click and fire kill.
+    sb.getEl('action-buttons').dispatch('click', { target: btnKill });
+    assert.equal(sb.actionCalls.length, 0, 'delegated action-buttons must ignore kill');
+    assert.equal(btnKill.classList.contains('armed'), false);
+
+    // First click arms btn-kill (no immediate API call).
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(lblKill.textContent, 'Confirm Kill');
+    assert.equal(btnKill.attrs['aria-label'], 'Confirm killing process tree');
+    assert.equal(sb.actionCalls.length, 0);
+
+    // Rapid second click within 250 ms anti-double-click guard is ignored.
+    sb.setFakeNow(sb.getFakeNow() + 150);
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(sb.actionCalls.length, 0);
+
+    // Output delta and detached flip on the same RUNNING job keep btn-kill armed.
+    await sb.pushSnap({
+      seq: 2,
+      activeJob: mkJob('req-k1', 'RUNNING', { detached: true, output: { totalBytes: 5, maxBytes: 512 * 1024, truncated: false, reset: false, chunks: [{ seq: 1, stream: 'stdout', text: 'tick\n' }] } }),
+      queue: [], config: cfg, audit: sampleAudit
+    });
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(lblKill.textContent, 'Confirm Kill');
+
+    // Second click after >= 250 ms confirms, disarms, and fires kill for req-k1.
+    sb.setFakeNow(sb.getFakeNow() + 350);
+    btnKill.dispatch('click');
+    await sleepMs(20);
+    assert.equal(btnKill.classList.contains('armed'), false);
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+    assert.equal(btnKill.attrs['aria-label'], 'Kill process tree');
+    assert.deepEqual(sb.actionCalls, [{ action: 'kill', requestId: 'req-k1' }]);
+
+    const callsAfterConfirm = sb.actionCalls.length;
+
+    // 1500 ms timeout reverts without firing kill.
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    const expEntry = Array.from(sb.pendingTimeouts.entries()).find(([, v]) => v.ms === 1500);
+    assert.ok(expEntry, 'expected 1500ms arm timeout');
+    sb.pendingTimeouts.delete(expEntry[0]);
+    expEntry[1].fn();
+    assert.equal(btnKill.classList.contains('armed'), false);
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+
+    // Global revert triggers: Escape, visibilitychange, blur, pagehide, ResizeObserver collapse.
+    btnKill.dispatch('click'); sb.sandbox.document.dispatch('keydown', { key: 'Escape' }); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.sandbox.document.visibilityState = 'hidden'; sb.sandbox.document.dispatch('visibilitychange'); assert.equal(btnKill.classList.contains('armed'), false);
+    sb.sandbox.document.visibilityState = 'visible'; sb.sandbox.document.dispatch('visibilitychange'); await sleepMs(40); await sb.waitStreamReady();
+    btnKill.dispatch('click'); sb.sandbox.window.dispatch('blur'); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.sandbox.window.dispatch('pagehide'); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.docEl.clientWidth = 0; sb.docEl.clientHeight = 0; sb.triggerResize(); assert.equal(btnKill.classList.contains('armed'), false);
+    sb.docEl.clientWidth = 400; sb.docEl.clientHeight = 600; sb.triggerResize(); await sleepMs(40); await sb.waitStreamReady();
+
+    // Job transitions disarm btn-kill so a late confirm cannot kill the wrong job.
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    await sb.pushSnap({ seq: 3, activeJob: mkJob('req-k2', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'switching requestId must disarm kill');
+    // Subsequent click arms req-k2 instead of killing it immediately.
+    sb.setFakeNow(sb.getFakeNow() + 500);
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(sb.actionCalls.length, callsAfterConfirm);
+
+    // Leaving RUNNING disarms btn-kill.
+    await sb.pushSnap({ seq: 4, activeJob: mkJob('req-k2', 'AWAITING_CLICK1'), queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'leaving RUNNING must disarm kill');
+
+    // Job finishing (activeJob: null) disarms btn-kill.
+    await sb.pushSnap({ seq: 5, activeJob: mkJob('req-k3', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    await sb.pushSnap({ seq: 6, activeJob: null, queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'activeJob=null must disarm kill');
+
+    // Mutual exclusion between btn-kill and btn-clear-audit.
+    await sb.pushSnap({ seq: 7, activeJob: mkJob('req-k4', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    btnClear.dispatch('click');
+    assert.equal(btnClear.classList.contains('armed'), true);
+    assert.equal(lblClear.textContent, 'Confirm');
+    btnKill.dispatch('click');
+    assert.equal(btnClear.classList.contains('armed'), false, 'arming kill must disarm Archive');
+    assert.equal(lblClear.textContent, 'Archive');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    btnClear.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), false, 'arming Archive must disarm kill');
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+    assert.equal(btnClear.classList.contains('armed'), true);
+
+    assert.equal(sb.actionCalls.length, callsAfterConfirm, 'no unexpected actions during revert/safety checks');
+    return 'Verified 2-click 1.5s Kill Process Tree (250ms guard, delta survival, job-switch/null/state disarm, global reverts, mutual exclusion, delegator guard)';
   } finally {
     sb.closeLoop();
   }

@@ -47,7 +47,7 @@ The Node.js ESM broker is split into 12 focused `.mjs` modules (dynamically bund
   - **`haveScriptFor`**: Omits the full script body when the pane already has the active `requestId`'s script.
   - **`auditSeq`**: Omits the `audit` array unless `audit.seq` changed.
 - Rapid stdout/stderr bursts are coalesced in `stateBus.mjs` (`OUTPUT_COALESCE_MS = 75 ms`), while state transitions, approvals, and audit changes wake waiting long-polls immediately.
-- In `app.js`, Live Output merges adjacent text nodes and trims the DOM to a bounded UTF-8 byte cap with `requestAnimationFrame`-batched scrolling. The Click-1 countdown interval runs only while `AWAITING_CLICK1`, `click1Shown`, and the pane is visible.
+- In `app.js`, Live Output merges adjacent text nodes and trims the DOM to a bounded UTF-8 byte cap with `requestAnimationFrame`-batched scrolling. The Click-1 countdown interval runs only while `AWAITING_CLICK1`, `click1Shown`, and the pane is visible. **`Kill Process Tree`** uses the same 2-click `1.5 s` receding confirmation (`250 ms` anti-double-click guard) as **`Archive`**, bound to the active `requestId`.
 
 ---
 
