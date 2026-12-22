@@ -45,7 +45,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ([Console]::IsOutputRedirected) {
+if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne 65001) {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 }
 
@@ -314,6 +314,27 @@ function New-ElevatedWrapperScript {
     }
 }
 
+function Get-ActiveOemCodePage {
+    $oemCp = 0
+    try {
+        $regVal = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Nls\CodePage', 'OEMCP', $null)
+        if ($null -ne $regVal) {
+            $parsed = 0
+            if ([int]::TryParse(([string]$regVal).Trim(), [ref]$parsed) -and $parsed -gt 0) {
+                $null = [System.Text.Encoding]::GetEncoding($parsed)
+                $oemCp = $parsed
+            }
+        }
+    }
+    catch {
+        $oemCp = 0
+    }
+    if ($oemCp -le 0) {
+        $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
+    }
+    return $oemCp
+}
+
 function Read-ScriptFileStrict {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -337,14 +358,16 @@ function Read-ScriptFileStrict {
         $text = [System.Text.Encoding]::Unicode.GetString($bytes)
     }
     elseif ($EncodingHint -eq 'oem') {
-        $text = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage).GetString($bytes)
+        $oemCp = Get-ActiveOemCodePage
+        $text = [System.Text.Encoding]::GetEncoding($oemCp).GetString($bytes)
     }
     else {
         try {
             $text = $strictUtf8.GetString($bytes)
         }
         catch [System.Text.DecoderFallbackException] {
-            throw "INVALID_ARGS (1206): -ScriptFile '$resolvedPath' contains invalid UTF-8 bytes (use UTF-8 or pass -Encoding oem for CP936)."
+            $oemCp = Get-ActiveOemCodePage
+            throw "INVALID_ARGS (1206): -ScriptFile '$resolvedPath' contains invalid UTF-8 bytes (use UTF-8 or pass -Encoding oem for CP$oemCp)."
         }
     }
 

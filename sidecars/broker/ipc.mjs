@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { sanitizeSourceMeta, sanitizeTargetMeta, resolveAttribution } from './attribution.mjs';
 import { createJob, preflightFailureBody } from './jobs.mjs';
-import { runPreflightOnly } from './helperProc.mjs';
+import { createHelperTransport } from './helperProc.mjs';
 
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 const MAX_IPC_BODY_BYTES = 11 * 1024 * 1024;
@@ -55,11 +55,18 @@ export function createIpcServer({
   getToken,
   stagedDir,
   helperPath,
+  helperTransport,
   runnerPath,
   cacheDir,
   getClick1TimeoutSeconds,
   preflightTimeoutMs,
 }) {
+  const transport = helperTransport || createHelperTransport({
+    helperPath,
+    helperPathOverridden: true,
+    runnerPath,
+    cacheDir,
+  });
   async function handleArrival(req, res, ctx, body) {
     const sendBad = (status, message) =>
       sendJson(res, status, { ok: false, outcome: 'INVALID_ARGS', exitCode: 1206, message });
@@ -102,8 +109,8 @@ export function createIpcServer({
     };
 
     if (jobs.canRunIdleDirect()) {
-      // Idle: the job helper's own pre-flight is the arrival check (one PowerShell start, not two).
-      if (!fs.existsSync(helperPath)) {
+      // Idle: the job helper's own pre-flight is the arrival check (one helper start, not two).
+      if (!transport.isAvailable()) {
         return sendJson(res, 409, preflightFailureBody({
           ok: false,
           code: 'E_RUNNER_INVALID',
@@ -140,7 +147,7 @@ export function createIpcServer({
     }
 
     // Busy: standalone pre-flight first, then queue.
-    const pf = await runPreflightOnly(helperPath, runnerPath, cacheDir, preflightTimeoutMs);
+    const pf = await transport.runPreflightOnly(preflightTimeoutMs);
     if (gone()) return;
     if (!pf.ok) return sendJson(res, 409, preflightFailureBody(pf));
     const attribution = await attributionPromise;

@@ -6,13 +6,24 @@ Area 4: the runner's real AgentElevation.LineDecoder (CP936 / UTF-8 / UTF-16LE a
 [CmdletBinding()]
 param(
     [string]$RepoRoot,
-    [string]$JsonReport
+    [string]$JsonReport,
+    [string]$CacheDir = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+
+$effectiveCacheDir = if (-not [string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir } else { $env:AE_TEST_CACHE_DIR }
+if (-not [string]::IsNullOrWhiteSpace($effectiveCacheDir) -and (Test-Path -LiteralPath $effectiveCacheDir -PathType Container)) {
+    $runnerCsBytes = [System.IO.File]::ReadAllBytes((Join-Path $RepoRoot 'runner\RunnerNative.cs'))
+    $runnerSha16 = (Get-Sha256Hex $runnerCsBytes).Substring(0, 16)
+    $runnerCachedDll = Join-Path $effectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
+    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
+        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
+    }
+}
 
 . (Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1')
 Initialize-RunnerNativeTypes
@@ -77,20 +88,31 @@ namespace AeDecoderTest {
         [DllImport("kernel32.dll")] private static extern IntPtr GetStdHandle(int n);
         [DllImport("kernel32.dll")] private static extern bool SetStdHandle(int n, IntPtr h);
 
-        // Runs action with STD_INPUT replaced by an inheritable pipe; text is written after delayMs.
+        // Runs action with STD_INPUT replaced by an inheritable pipe; text is written after delayMs (negative skips writer thread).
         public static void Run(Action action, FrameRecorder rec, int delayMs, string text) {
             using (AnonymousPipeServerStream server = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable)) {
                 IntPtr old = GetStdHandle(-10);
                 SetStdHandle(-10, server.ClientSafePipeHandle.DangerousGetHandle());
-                Thread writer = new Thread(delegate() {
-                    Thread.Sleep(delayMs);
-                    rec.Mark("stdin");
-                    try { byte[] b = Encoding.ASCII.GetBytes(text); server.Write(b, 0, b.Length); server.Flush(); } catch (IOException) { }
-                });
-                writer.IsBackground = true;
-                writer.Start();
-                try { action(); }
-                finally { SetStdHandle(-10, old); writer.Join(5000); }
+                if (delayMs < 0) {
+                    try { action(); }
+                    finally { SetStdHandle(-10, old); }
+                    return;
+                }
+                using (ManualResetEventSlim cancel = new ManualResetEventSlim(false)) {
+                    Thread writer = new Thread(delegate() {
+                        if (cancel.Wait(delayMs)) return;
+                        rec.Mark("stdin");
+                        try { byte[] b = Encoding.ASCII.GetBytes(text); server.Write(b, 0, b.Length); server.Flush(); } catch (IOException) { }
+                    });
+                    writer.IsBackground = true;
+                    writer.Start();
+                    try { action(); }
+                    finally {
+                        SetStdHandle(-10, old);
+                        cancel.Set();
+                        writer.Join(1000);
+                    }
+                }
             }
         }
     }
@@ -108,10 +130,17 @@ function Invoke-DecoderSequence {
         [string]$Mode = 'auto',
         [array]$Chunks,
         [switch]$IdleAfterEach,
-        [switch]$ByteAtATime
+        [switch]$ByteAtATime,
+        [int]$OemCodePage = 0
     )
     $emits = New-Object 'System.Collections.Generic.List[string]'
-    $dec = New-Object AgentElevation.LineDecoder($Mode, [System.Action[string]]{ param($s) $emits.Add($s) })
+    $cb = [System.Action[string]]{ param($s) $emits.Add($s) }
+    $dec = if ($OemCodePage -gt 0) {
+        New-Object AgentElevation.LineDecoder($Mode, $cb, $OemCodePage)
+    }
+    else {
+        New-Object AgentElevation.LineDecoder($Mode, $cb)
+    }
     [long]$now = 0
     foreach ($c in $Chunks) {
         [byte[]]$b = $c
@@ -150,8 +179,8 @@ Invoke-TestCase -Id 'A4-T1-01' -Name 'ASCII \r\n and bare \n line splitting pres
 Invoke-TestCase -Id 'A4-T1-02' -Name 'icacls-style CP936 summary line decodes cleanly in auto and oem' -Body {
     $txt = "已成功处理 1 个文件; 处理 0 个文件时失败`r`n"
     $bytes = $cp936.GetBytes($txt)
-    Assert-Emits (Invoke-DecoderSequence -Mode 'auto' -Chunks @(, $bytes)) @($txt) 'auto'
-    Assert-Emits (Invoke-DecoderSequence -Mode 'oem' -Chunks @(, $bytes)) @($txt) 'oem'
+    Assert-Emits (Invoke-DecoderSequence -Mode 'auto' -OemCodePage 936 -Chunks @(, $bytes)) @($txt) 'auto'
+    Assert-Emits (Invoke-DecoderSequence -Mode 'oem' -OemCodePage 936 -Chunks @(, $bytes)) @($txt) 'oem'
     'Decoded icacls-style CP936 in both auto and oem'
 }
 
@@ -181,7 +210,7 @@ Invoke-TestCase -Id 'A4-T1-06' -Name 'Explicit -Encoding utf8/oem/utf16 override
     # CP936 "状态" bytes (D7 B4 CC AC) forced as utf8 yield U+05F4 U+032C instead of the auto fallback
     $cpBytes = $cp936.GetBytes("状态`n")
     Assert-Emits (Invoke-DecoderSequence -Mode 'utf8' -Chunks @(, $cpBytes)) @(([char]0x05F4) + ([char]0x032C) + "`n") 'utf8'
-    Assert-Emits (Invoke-DecoderSequence -Mode 'oem' -Chunks @(, $cpBytes)) @("状态`n") 'oem'
+    Assert-Emits (Invoke-DecoderSequence -Mode 'oem' -OemCodePage 936 -Chunks @(, $cpBytes)) @("状态`n") 'oem'
     Assert-Emits (Invoke-DecoderSequence -Mode 'utf16' -Chunks @(, $utf16le.GetBytes("状态`n"))) @("状态`n") 'utf16'
     'Verified explicit utf8, oem, and utf16 overrides'
 }
@@ -205,7 +234,7 @@ Invoke-TestCase -Id 'A4-T2-02' -Name 'Mixed 3-byte CJK + 2-byte Latin ("状态 �
 Invoke-TestCase -Id 'A4-T2-03' -Name 'Per-line mixed encodings (CP936 -> UTF-8 -> CP936 false-pos) in one stream' -Body {
     $chunks = @($cp936.GetBytes("已成功`r`n"), $utf8.GetBytes("状态 关闭。`n"), $cp936.GetBytes("状态`n"))
     $all = [byte[]]($chunks | ForEach-Object { $_ })
-    Assert-Emits (Invoke-DecoderSequence -Chunks @(, $all)) @("已成功`r`n", "状态 关闭。`n", "状态`n") 'mixed stream'
+    Assert-Emits (Invoke-DecoderSequence -OemCodePage 936 -Chunks @(, $all)) @("已成功`r`n", "状态 关闭。`n", "状态`n") 'mixed stream'
     'Decoded CP936/UTF-8/CP936 lines of one stream independently'
 }
 
@@ -226,7 +255,7 @@ Invoke-TestCase -Id 'A4-T2-04' -Name '64 KB (65536) cap BVA: 65535 buffered, 655
 
     # 65535 'a' + D7 (2-byte CP936 '状' split at 65536) + B4
     $part2 = [byte[]](0x61) * 65536; $part2[65535] = 0xD7
-    $eCp = Invoke-DecoderSequence -Chunks @($part2, [byte[]](0xB4))
+    $eCp = Invoke-DecoderSequence -OemCodePage 936 -Chunks @($part2, [byte[]](0xB4))
     if ($eCp.Count -ne 2 -or $eCp[0].Length -ne 65535 -or $eCp[1] -cne '状') { throw "64KB mid-CP936 split failed: count=$($eCp.Count)" }
     '65535/65536/65537 and 64KB mid-UTF8/mid-CP936 splits passed losslessly'
 }
@@ -235,7 +264,7 @@ Invoke-TestCase -Id 'A4-T2-05' -Name 'Idle holdback (1+2/2+1/3+1 UTF-8, CP936 le
     Assert-Emits (Invoke-DecoderSequence -IdleAfterEach -Chunks @([byte[]](0x48, 0x69, 0x20, 0xE7), [byte[]](0x8A, 0xB6))) @('Hi ', '状') '1+2'
     Assert-Emits (Invoke-DecoderSequence -IdleAfterEach -Chunks @([byte[]](0x48, 0x69, 0x20, 0xE7, 0x8A), [byte[]](0xB6))) @('Hi ', '状') '2+1'
     Assert-Emits (Invoke-DecoderSequence -IdleAfterEach -Chunks @([byte[]](0x48, 0x69, 0x20, 0xF0, 0x9F, 0x98), [byte[]](0x80))) @('Hi ', [System.Char]::ConvertFromUtf32(0x1F600)) '3+1'
-    Assert-Emits (Invoke-DecoderSequence -IdleAfterEach -Chunks @([byte[]](0xD6, 0xD0, 0xB9), [byte[]](0xFA))) @('中', '国') 'CP936 lead'
+    Assert-Emits (Invoke-DecoderSequence -IdleAfterEach -OemCodePage 936 -Chunks @([byte[]](0xD6, 0xD0, 0xB9), [byte[]](0xFA))) @('中', '国') 'CP936 lead'
 
     $emits = New-Object 'System.Collections.Generic.List[string]'
     $dec = New-Object AgentElevation.LineDecoder('auto', [System.Action[string]]{ param($s) $emits.Add($s) })
@@ -303,12 +332,54 @@ Invoke-TestCase -Id 'A4-T2-09' -Name 'Decoder throughput sanity: 50 MB of CRLF l
     "Lossless and bounded: $($summary -join ', ')"
 }
 
+Invoke-TestCase -Id 'A4-T2-10' -Name 'Generic OEM holdback: CP437/CP850 single-byte 0x81..0xFE emits on FlushIfIdle; CP932 0x82 0xA0 holds back lead byte' -Body {
+    foreach ($cp in @(437, 850)) {
+        $enc = [System.Text.Encoding]::GetEncoding($cp)
+        $allBytes = [byte[]](0x81..0xFE)
+        $emits = New-Object 'System.Collections.Generic.List[string]'
+        $dec = New-Object AgentElevation.LineDecoder('oem', [System.Action[string]]{ param($s) $emits.Add($s) }, $cp)
+        $dec.Feed($allBytes, 0, $allBytes.Length, 0)
+        $dec.FlushIfIdle(300, 200)
+        if ($emits.Count -ne 1 -or $emits[0] -cne $enc.GetString($allBytes)) {
+            throw "CP$cp single-byte OEM did not emit 0x81..0xFE immediately on FlushIfIdle (count=$($emits.Count))"
+        }
+        $dec.FlushEof()
+        if ($emits.Count -ne 1) { throw "CP$cp FlushEof emitted extra trailing chunk" }
+
+        # Single byte 0x82 (a DBCS lead in CP932/CP936) must also emit immediately (holdback = 0) on single-byte OEM.
+        $emits2 = New-Object 'System.Collections.Generic.List[string]'
+        $dec2 = New-Object AgentElevation.LineDecoder('oem', [System.Action[string]]{ param($s) $emits2.Add($s) }, $cp)
+        $dec2.Feed([byte[]](0x82), 0, 1, 0)
+        $dec2.FlushIfIdle(300, 200)
+        if ($emits2.Count -ne 1 -or $emits2[0] -cne $enc.GetString([byte[]](0x82))) {
+            throw "CP$cp single-byte 0x82 was held back on FlushIfIdle (count=$($emits2.Count))"
+        }
+    }
+
+    # CP932 (Shift-JIS): 0x82 0xA0 = 'あ' (U+3042); lone 0x82 must hold back on FlushIfIdle, then decode cleanly on 0xA0.
+    $expectedChar = [string][char]0x3042
+    $sjisEmits = New-Object 'System.Collections.Generic.List[string]'
+    $sjisDec = New-Object AgentElevation.LineDecoder('oem', [System.Action[string]]{ param($s) $sjisEmits.Add($s) }, 932)
+    $sjisDec.Feed([byte[]](0x82), 0, 1, 0)
+    $sjisDec.FlushIfIdle(300, 200)
+    if ($sjisEmits.Count -ne 0) {
+        throw "CP932 lone lead 0x82 was not held back on FlushIfIdle (count=$($sjisEmits.Count))"
+    }
+    $sjisDec.Feed([byte[]](0xA0), 0, 1, 400)
+    $sjisDec.FlushIfIdle(700, 200)
+    $sjisDec.FlushEof()
+    Assert-Emits $sjisEmits.ToArray() @($expectedChar) 'CP932 split 0x82 0xA0'
+    Assert-Emits (Invoke-DecoderSequence -Mode 'oem' -IdleAfterEach -OemCodePage 932 -Chunks @([byte[]](0x48, 0x69, 0x20, 0x82), [byte[]](0xA0))) @('Hi ', $expectedChar) 'CP932 prefix+split'
+
+    'Verified CP437/CP850 immediate 0x81..0xFE emit (holdback=0) and CP932 0x82 0xA0 split DBCS holdback'
+}
+
 Invoke-TestCase -Id 'A4-T2-07' -Name 'Real JobProcessRunner pump (200 ms idle flush) on icacls.exe, netsh.exe, cmd /u, and delayed-stdin choice.exe' -Body {
     function Invoke-RealPump([string]$Exe, [string]$ArgLine, [int]$StdinDelayMs = -1) {
         $rec = New-Object AeDecoderTest.FrameRecorder
         $run = [System.Action]{ $script:pumpExit = [AgentElevation.JobProcessRunner]::Run($rec, $Exe, $ArgLine, $env:TEMP, 'auto', 500, 200, 1000, $false) }
         if ($StdinDelayMs -ge 0) { [AeDecoderTest.StdinScope]::Run($run, $rec, $StdinDelayMs, "Y`r`n") }
-        else { [AeDecoderTest.StdinScope]::Run($run, $rec, 60000, '') }
+        else { [AeDecoderTest.StdinScope]::Run($run, $rec, -1, '') }
         return , @($rec.Frames)
     }
     $textOf = { param($frames) (@($frames | Where-Object { $_.Type -eq 1 } | ForEach-Object { $_.Text }) -join '') }
@@ -346,7 +417,7 @@ Invoke-TestCase -Id 'A4-T2-07' -Name 'Real JobProcessRunner pump (200 ms idle fl
 
     # choice.exe prints its prompt without a newline and then blocks on stdin: the idle flush
     # must deliver the prompt BEFORE the delayed stdin answer arrives.
-    $choice = Invoke-RealPump (Join-Path $sys32 'choice.exe') '/C YN /M "状态"' 1500
+    $choice = Invoke-RealPump (Join-Path $sys32 'choice.exe') '/C YN /M "状态"' 750
     $promptRx = if ($isCp936) { '状态 \[Y,N\]\?' } else { '\[Y,N\]\?' }
     $prompt = $choice | Where-Object { $_.Type -eq 1 -and $_.Text -match $promptRx } | Select-Object -First 1
     $stdinMark = $choice | Where-Object { $_.Type -eq -1 } | Select-Object -First 1

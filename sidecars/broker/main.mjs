@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { SidecarApp } from 'sidecar_sdk';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
-import { PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
+import { createHelperTransport, PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
 import { createStateBus } from './stateBus.mjs';
 import { createReminder } from './reminder.mjs';
 import { createJobs } from './jobs.mjs';
@@ -39,16 +39,29 @@ function ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath) {
   }
 }
 
+let cachedUserSidPromise = null;
+
+function getCurrentUserSid() {
+  if (!cachedUserSidPromise) {
+    cachedUserSidPromise = new Promise((resolve) => {
+      execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1000, windowsHide: true }, (err, stdout) => {
+        const match = !err && String(stdout || '').match(/"(S-1-[0-9-]+)"/);
+        resolve(match ? match[1] : null);
+      });
+    });
+  }
+  return cachedUserSidPromise;
+}
+
 // Best-effort ACL hardening; resolves (never rejects) once icacls has finished so the bearer
 // token in runtime.json is only written after the data directory is locked down.
 function hardenDataDirAcls(dataDir) {
-  return new Promise((resolve) => {
-    execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1000, windowsHide: true }, (err, stdout) => {
-      const match = !err && String(stdout || '').match(/"(S-1-[0-9-]+)"/);
-      if (!match) return resolve();
+  return getCurrentUserSid().then((sid) => {
+    if (!sid) return;
+    return new Promise((resolve) => {
       execFile(
         'icacls.exe',
-        [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${match[1]}:(OI)(CI)F`],
+        [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${sid}:(OI)(CI)F`],
         { timeout: 1500, windowsHide: true },
         () => resolve()
       );
@@ -90,8 +103,18 @@ export async function startBroker(options = {}) {
   const runtimePath = path.join(dataDir, 'runtime.json');
   const configPath = path.join(dataDir, 'config.json');
   const runnerPath = options.runnerPath || process.env.ELEVATED_EXEC_RUNNER_PATH || DEFAULT_RUNNER_PATH;
+  const helperPathOverridden = Boolean(options.helperPath);
   const helperPath = options.helperPath || path.join(__dirname, 'broker_helper.ps1');
+  const helperDir = options.helperDir || path.join(__dirname, 'helper');
   const cacheDir = options.cacheDir ? path.resolve(options.cacheDir) : path.join(dataDir, 'bin');
+  const helperTransport = options.helperTransport || createHelperTransport({
+    helperPath,
+    helperDir,
+    helperPathOverridden,
+    runnerPath,
+    cacheDir,
+    allowNonProgramFilesHelperExe: Boolean(options.allowNonProgramFilesHelperExe),
+  });
   const preflightTimeoutMs =
     Number.isFinite(Number(options.preflightTimeoutMs)) && Number(options.preflightTimeoutMs) > 0
       ? Math.trunc(Number(options.preflightTimeoutMs))
@@ -122,14 +145,17 @@ export async function startBroker(options = {}) {
   const reminder = createReminder({
     config,
     helperPath,
+    helperTransport,
     runnerPath,
     cacheDir,
+    reminderIntervalMs: options.reminderIntervalMs,
     context: () => ({ active: jobs.active, queueLength: jobs.queue.length, stopped: jobs.stopped }),
     onChange: bus.bump,
   });
   const jobs = createJobs({
     config,
     helperPath,
+    helperTransport,
     runnerPath,
     cacheDir,
     audit,
@@ -137,6 +163,8 @@ export async function startBroker(options = {}) {
     onChange: bus.bump,
     onOutput: bus.bumpSoon,
     preflightTimeoutMs,
+    click1BackupSlackStartMs: options.click1BackupSlackStartMs,
+    click1BackupSlackShownMs: options.click1BackupSlackShownMs,
   });
 
   let ipcBearerToken = '';
@@ -145,6 +173,7 @@ export async function startBroker(options = {}) {
     getToken: () => ipcBearerToken,
     stagedDir,
     helperPath,
+    helperTransport,
     runnerPath,
     cacheDir,
     getClick1TimeoutSeconds: () => Number(config.click1TimeoutSeconds) || 0,
@@ -162,18 +191,8 @@ export async function startBroker(options = {}) {
 
   await aclHardening;
   let cacheWarmup = null;
-  if (options.buildCache !== false && fs.existsSync(helperPath)) {
-    try {
-      cacheWarmup = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-BuildCache', '-CacheDir', cacheDir],
-        { windowsHide: true, stdio: 'ignore' }
-      );
-      cacheWarmup.on('error', () => {});
-      cacheWarmup.unref?.();
-    } catch {
-      cacheWarmup = null;
-    }
+  if (options.buildCache !== false) {
+    cacheWarmup = helperTransport.spawnBuildCache();
   }
   writeAtomic(
     runtimePath,

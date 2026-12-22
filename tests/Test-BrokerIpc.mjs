@@ -10,8 +10,8 @@ import os from 'node:os';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
-import { spawn, execFileSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 function parseArgs(argv) {
   const opts = { repoRoot: '', jsonReport: '' };
@@ -21,7 +21,7 @@ function parseArgs(argv) {
     else if (a === '--json-report' && i + 1 < argv.length) opts.jsonReport = argv[++i];
   }
   if (!opts.repoRoot) {
-    opts.repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    opts.repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   }
   return opts;
 }
@@ -33,6 +33,8 @@ const { startBroker } = await import(pathToFileURL(mainMjsPath).href);
 
 const results = [];
 const SKIP_MARKER = '__TESTKIT_SKIP__:';
+const registeredCases = [];
+const suiteT0 = Date.now();
 
 function parseIdParts(id) {
   let m = id.match(/^A(\d+)-T(\d+)-/);
@@ -42,7 +44,17 @@ function parseIdParts(id) {
   throw new Error(`Unrecognized test id format: ${id}`);
 }
 
-async function runCase(id, name, fn) {
+function runCase(id, name, fn, caseOpts = {}) {
+  registeredCases.push({
+    index: registeredCases.length,
+    id,
+    name,
+    fn,
+    serial: Boolean(caseOpts.serial),
+  });
+}
+
+async function executeRegisteredCase({ id, name, fn }) {
   const t0 = Date.now();
   const { area, tier } = parseIdParts(id);
   let status = 'PASS';
@@ -60,9 +72,54 @@ async function runCase(id, name, fn) {
     }
   }
   const durationMs = Date.now() - t0;
-  results.push({ id, area, tier, name, status, passed: status !== 'FAIL', detail, durationMs });
+  const record = { id, area, tier, name, status, passed: status !== 'FAIL', detail, durationMs };
   const tierLabel = /^\d+$/.test(tier) ? `Tier ${tier}` : tier;
-  console.log(`[${status}] ${id} (Area ${area} / ${tierLabel}) ${name} - ${detail} (${durationMs} ms)`);
+  const logLine = `[${status}] ${id} (Area ${area} / ${tierLabel}) ${name} - ${detail} (${durationMs} ms)`;
+  return { record, logLine };
+}
+
+async function executeAllCases(concurrency = 5) {
+  const slots = new Array(registeredCases.length);
+  let nextPrint = 0;
+  const flushLogs = () => {
+    while (nextPrint < slots.length && slots[nextPrint]) {
+      results.push(slots[nextPrint].record);
+      console.log(slots[nextPrint].logLine);
+      nextPrint++;
+    }
+  };
+
+  const heavyPriority = new Map([
+    ['A5-REPO-15', 0],
+    ['A5-REPO-01', 1],
+    ['A5-T1-02', 2],
+    ['A5-T1-03', 3],
+    ['A5-T2-08', 4],
+    ['A5-T2-01', 5],
+  ]);
+  const parallel = registeredCases
+    .filter((c) => !c.serial)
+    .sort((a, b) => {
+      const pa = heavyPriority.has(a.id) ? heavyPriority.get(a.id) : 1000 + a.index;
+      const pb = heavyPriority.has(b.id) ? heavyPriority.get(b.id) : 1000 + b.index;
+      return pa - pb;
+    });
+  const serial = registeredCases.filter((c) => c.serial);
+
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, parallel.length) }, async () => {
+    while (cursor < parallel.length) {
+      const c = parallel[cursor++];
+      slots[c.index] = await executeRegisteredCase(c);
+      flushLogs();
+    }
+  });
+  await Promise.all(workers);
+
+  for (const c of serial) {
+    slots[c.index] = await executeRegisteredCase(c);
+    flushLogs();
+  }
 }
 
 function runPs(psScript) {
@@ -80,178 +137,240 @@ function runPs(psScript) {
   });
 }
 
-function writeHelperStub(stubPath, opts = {}) {
-  const buildPreflightExpr = (pfOpt, isOnlyMode) => {
+function createFakeHelperTransport(stubOpts = {}) {
+  const cacheDir = stubOpts.cacheDir || '';
+  const spawnLog = Array.isArray(stubOpts.spawnLog) ? stubOpts.spawnLog : null;
+  const reminderTimes = Array.isArray(stubOpts.reminderTimes) ? stubOpts.reminderTimes : null;
+  const recordSpawn = (tag, dir = cacheDir) => {
+    const line = `${tag}|${dir}`;
+    if (spawnLog) spawnLog.push(line);
+  };
+  const evalPreflight = (pfOpt, timeoutMs = 8000) => {
     if (pfOpt === 'fail-1202') {
-      return isOnlyMode
-        ? `[Console]::Out.WriteLine('{"ok":false,"code":"E_SESSION_NOT_INTERACTIVE","exitCode":1202,"detail":"stub locked"}'); exit 0`
-        : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $false; code = 'E_SESSION_NOT_INTERACTIVE'; exitCode = 1202; detail = 'stub locked' }; continue`;
+      return Promise.resolve({ ok: false, code: 'E_SESSION_NOT_INTERACTIVE', exitCode: 1202, detail: 'stub locked' });
     }
     if (pfOpt === 'fail-1204') {
-      return isOnlyMode
-        ? `[Console]::Out.WriteLine('{"ok":false,"code":"E_RUNNER_INVALID","exitCode":1204,"detail":"stub invalid runner"}'); exit 0`
-        : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $false; code = 'E_RUNNER_INVALID'; exitCode = 1204; detail = 'stub invalid runner' }; continue`;
+      return Promise.resolve({ ok: false, code: 'E_RUNNER_INVALID', exitCode: 1204, detail: 'stub invalid runner' });
     }
     if (pfOpt && typeof pfOpt === 'object' && pfOpt.sleepMs) {
-      return isOnlyMode
-        ? `Start-Sleep -Milliseconds ${Math.trunc(pfOpt.sleepMs)}; [Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"late"}'); exit 0`
-        : `Start-Sleep -Milliseconds ${Math.trunc(pfOpt.sleepMs)}; Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $true; code = 'OK'; exitCode = 0; detail = 'late' }`;
+      const sleepMs = Math.trunc(pfOpt.sleepMs);
+      if (timeoutMs > 0 && sleepMs > timeoutMs) {
+        return new Promise((resolve) => {
+          setTimeout(() => resolve({
+            ok: false,
+            code: 'E_PREFLIGHT_TIMEOUT',
+            exitCode: 1203,
+            detail: `Pre-flight timed out after ${Math.round((timeoutMs / 1000) * 10) / 10} s`,
+          }), timeoutMs).unref();
+        });
+      }
+      return new Promise((resolve) => {
+        setTimeout(() => resolve({ ok: true, code: 'OK', exitCode: 0, detail: 'late' }), sleepMs).unref();
+      });
     }
-    return isOnlyMode
-      ? `[Console]::Out.WriteLine('{"ok":true,"code":"OK","exitCode":0,"detail":"stub"}'); exit 0`
-      : `Emit-Line @{ event = 'preflight_result'; requestId = $reqId; ok = $true; code = 'OK'; exitCode = 0; detail = 'stub' }`;
+    return Promise.resolve({ ok: true, code: 'OK', exitCode: 0, detail: 'stub' });
   };
 
-  const preflightOnlyBehavior = buildPreflightExpr(
-    opts.preflightOnly !== undefined ? opts.preflightOnly : opts.preflight,
-    true
-  );
-  const interactivePreflightBlock = buildPreflightExpr(opts.preflight, false);
+  return {
+    mode: 'fake',
+    exePath: '',
+    sha16: 'stub',
+    isAvailable: () => stubOpts.available !== false,
+    spawnBuildCache: () => {
+      recordSpawn('BUILD_CACHE', cacheDir);
+      return { exitCode: 0, kill() {}, unref() {} };
+    },
+    runPreflightOnly: (timeoutMs = 8000) => {
+      recordSpawn('PREFLIGHT_ONLY', cacheDir);
+      const pfOpt = stubOpts.preflightOnly !== undefined ? stubOpts.preflightOnly : stubOpts.preflight;
+      return evalPreflight(pfOpt, timeoutMs);
+    },
+    spawnHelper: (extraArgs = [], { onEvent, onClose } = {}) => {
+      const argIdx = Array.isArray(extraArgs) ? extraArgs.indexOf('-CacheDir') : -1;
+      const argCacheDir = argIdx >= 0 && argIdx + 1 < extraArgs.length ? extraArgs[argIdx + 1] : cacheDir;
+      const reasons = new Map();
+      const timers = new Set();
+      let ended = false;
+      let closed = false;
+      let exitCode = null;
 
-  const click1DelayBlock = opts.sendClick1Deadline
-    ? `
-        if ($reason -match 'SLOW_START') { Start-Sleep -Milliseconds 2500 }
-        elseif ($reason -match 'OMIT_DEADLINE') { Start-Sleep -Milliseconds 200 }
-        else { Start-Sleep -Milliseconds 600 }`
-    : `
-        if ($reason -match 'SLOW_START') { Start-Sleep -Milliseconds 2500 }
-        elseif ($reason -match 'OMIT_DEADLINE') { Start-Sleep -Milliseconds 200 }`;
+      const schedule = (ms, fn) => {
+        const id = setTimeout(() => {
+          timers.delete(id);
+          if (!closed) fn();
+        }, ms);
+        timers.add(id);
+        return id;
+      };
+      const emit = (ev) => {
+        if (!closed) onEvent?.(ev);
+      };
+      const closeHandle = (code = 0) => {
+        if (closed) return;
+        closed = true;
+        exitCode = code;
+        for (const id of timers) clearTimeout(id);
+        timers.clear();
+        onClose?.(code, '');
+      };
 
-  const autoApproveBlock = opts.autoApprove
-    ? `
-        Emit-Line @{ event = 'click1_shown'; requestId = $reqId }
-        Emit-Line @{ event = 'uac_started'; requestId = $reqId }
-        Emit-Line @{ event = 'runner_connected'; requestId = $reqId }
-        if ($reason -match 'BIG_OUT') {
-            $big = 'OLD_HEAD_' + ('状态' * 1500) + "_FINAL_TAIL\`n"
-            Emit-Line @{ event = 'stdout'; requestId = $reqId; text = $big }
-        } else {
-            Emit-Line @{ event = 'stdout'; requestId = $reqId; text = ("out-" + $reqId + "\`n") }
-        }
-        if ($reason -match 'EXIT_NO_CODE') {
-            Emit-Raw ('{"event":"exit","requestId":"' + $reqId + '"}')
-        } elseif ($reason -match 'EXIT_STR_CODE') {
-            Emit-Raw ('{"event":"exit","requestId":"' + $reqId + '","exitCode":"0"}')
-        } elseif ($reason -match 'EXIT_FLOAT_CODE') {
-            Emit-Raw ('{"event":"exit","requestId":"' + $reqId + '","exitCode":1.5}')
-        } else {
-            Emit-Line @{ event = 'exit'; requestId = $reqId; exitCode = 0 }
-        }`
-    : `${click1DelayBlock}
-        if ($reason -match 'OMIT_DEADLINE' -or -not ${opts.sendClick1Deadline ? '$true' : '$false'}) {
-            Emit-Line @{ event = 'click1_shown'; requestId = $reqId }
-        } else {
-            $nowMs = [int64](([DateTime]::UtcNow.Ticks - 621355968000000000L) / 10000L)
-            Emit-Line @{ event = 'click1_shown'; requestId = $reqId; click1DeadlineAt = ($nowMs + ([int64]$timeoutSec * 1000L)) }
-        }
-        $reasons[$reqId] = $reason`;
+      const handle = {
+        get exitCode() {
+          return exitCode;
+        },
+        stdin: {
+          get destroyed() {
+            return closed || ended;
+          },
+          get writable() {
+            return !closed && !ended;
+          },
+          write: () => !closed && !ended,
+          end: () => {
+            ended = true;
+          },
+          on: () => {},
+        },
+        kill: () => {
+          closeHandle(1);
+          return true;
+        },
+        sendCmd: (msg) => {
+          if (closed || ended || !msg || typeof msg !== 'object') return false;
+          const cmd = String(msg.cmd || '');
+          const reqId = String(msg.requestId || '');
+          if (cmd === 'shutdown') {
+            schedule(0, () => closeHandle(0));
+            return true;
+          }
+          if (cmd === 'start_request') {
+            recordSpawn('INTERACTIVE', argCacheDir);
+            const reason = String(msg.reason || '');
+            const timeoutSec = Number(msg.click1TimeoutSeconds || 0);
+            const pfOpt = stubOpts.preflight;
+            const afterPreflight = () => {
+              if (pfOpt === 'fail-1202') {
+                emit({ event: 'preflight_result', requestId: reqId, ok: false, code: 'E_SESSION_NOT_INTERACTIVE', exitCode: 1202, detail: 'stub locked' });
+                return;
+              }
+              if (pfOpt === 'fail-1204') {
+                emit({ event: 'preflight_result', requestId: reqId, ok: false, code: 'E_RUNNER_INVALID', exitCode: 1204, detail: 'stub invalid runner' });
+                return;
+              }
+              emit({ event: 'preflight_result', requestId: reqId, ok: true, code: 'OK', exitCode: 0, detail: pfOpt?.sleepMs ? 'late' : 'stub' });
 
-  const reminderLogExpr = opts.reminderLogPath ? `'${String(opts.reminderLogPath).replace(/'/g, "''")}'` : '""';
-  const spawnLogExpr = opts.spawnLogPath ? `'${String(opts.spawnLogPath).replace(/'/g, "''")}'` : '""';
-  const dismissMs = Number(opts.dismissFirstReminderMs || 0);
+              if (stubOpts.autoApprove) {
+                emit({ event: 'click1_shown', requestId: reqId });
+                emit({ event: 'uac_started', requestId: reqId });
+                emit({ event: 'runner_connected', requestId: reqId });
+                if (reason.includes('BIG_OUT')) {
+                  emit({ event: 'stdout', requestId: reqId, text: 'OLD_HEAD_' + '状态'.repeat(1500) + '_FINAL_TAIL\n' });
+                } else {
+                  emit({ event: 'stdout', requestId: reqId, text: `out-${reqId}\n` });
+                }
+                if (reason.includes('EXIT_NO_CODE')) emit({ event: 'exit', requestId: reqId });
+                else if (reason.includes('EXIT_STR_CODE')) emit({ event: 'exit', requestId: reqId, exitCode: '0' });
+                else if (reason.includes('EXIT_FLOAT_CODE')) emit({ event: 'exit', requestId: reqId, exitCode: 1.5 });
+                else emit({ event: 'exit', requestId: reqId, exitCode: 0 });
+                return;
+              }
 
-  const script = `param([switch]$PreflightOnly, [switch]$BuildCache, [string]$RunnerPath = '', [string]$CacheDir = '')
-$ErrorActionPreference = 'Stop'
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$spawnLog = ${spawnLogExpr}
-function Record-StubSpawn([string]$line) {
-    if ($spawnLog) {
-        for ($i = 0; $i -lt 20; $i++) {
-            try { [System.IO.File]::AppendAllText($spawnLog, ($line + "\`n"), $utf8NoBom); break }
-            catch { Start-Sleep -Milliseconds 15 }
-        }
-    }
-}
-if ($BuildCache) {
-    Record-StubSpawn ("BUILD_CACHE|" + $CacheDir)
-    [Console]::Out.WriteLine('{"ok":true,"cached":false,"sha16":"stub","dllPath":"stub"}')
-    exit 0
-}
-if ($PreflightOnly) {
-    Record-StubSpawn ("PREFLIGHT_ONLY|" + $CacheDir)
-    ${preflightOnlyBehavior}
-}
-Add-Type -AssemblyName System.Web.Extensions
-$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)
-$stdout = [Console]::OpenStandardOutput()
-$ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-$ser.MaxJsonLength = 16777216
-$reasons = @{}
-$remLog = ${reminderLogExpr}
+              let delayMs = 0;
+              if (reason.includes('SLOW_START')) delayMs = stubOpts.slowStartDelayMs ?? 1500;
+              else if (reason.includes('OMIT_DEADLINE')) delayMs = stubOpts.omitDeadlineDelayMs ?? 50;
+              else if (stubOpts.sendClick1Deadline) delayMs = stubOpts.click1DelayMs ?? 600;
 
-function Emit-Raw([string]$json) {
-    $bytes = $utf8NoBom.GetBytes($json + "\`n")
-    $stdout.Write($bytes, 0, $bytes.Length)
-    $stdout.Flush()
-}
-function Emit-Line([hashtable]$obj) { Emit-Raw ($ser.Serialize($obj)) }
+              const emitClick1 = () => {
+                if (reason.includes('OMIT_DEADLINE') || !stubOpts.sendClick1Deadline) {
+                  emit({ event: 'click1_shown', requestId: reqId });
+                } else {
+                  emit({ event: 'click1_shown', requestId: reqId, click1DeadlineAt: Date.now() + timeoutSec * 1000 });
+                }
+                reasons.set(reqId, reason);
+              };
+              if (delayMs > 0) schedule(delayMs, emitClick1);
+              else emitClick1();
+            };
 
-while ($null -ne ($line = $reader.ReadLine())) {
-    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $msg = $ser.DeserializeObject($line)
-    $cmd = [string]$msg['cmd']
-    if ($cmd -eq 'start_request') {
-        Record-StubSpawn ("INTERACTIVE|" + $CacheDir)
-        $reqId = [string]$msg['requestId']
-        $reason = [string]$msg['reason']
-        $timeoutSec = [int]$msg['click1TimeoutSeconds']
-        ${interactivePreflightBlock}
-        ${autoApproveBlock}
-    } elseif ($cmd -eq 'approve') {
-        $reqId = [string]$msg['requestId']
-        $r = if ($reasons.ContainsKey($reqId)) { $reasons[$reqId] } else { '' }
-        Emit-Line @{ event = 'uac_started'; requestId = $reqId }
-        if ($r -match 'UAC_DENY') {
-            Emit-Line @{ event = 'uac_denied'; requestId = $reqId }
-        } elseif ($r -match 'PRECONNECT_EXIT') {
-            Emit-Line @{ event = 'runner_preconnect_exit'; requestId = $reqId; exitCode = 7 }
-        } elseif ($r -match 'SHA_MISMATCH') {
-            Emit-Line @{ event = 'runner_error'; requestId = $reqId; code = 'SHA256_MISMATCH'; detail = 'tampered manifest' }
-        } elseif ($r -match 'AWAIT_UAC_HANG') {
-            # Hold in AWAITING_UAC until cancel/shutdown
-        } elseif ($r -match 'CHATTY') {
-            Emit-Line @{ event = 'runner_connected'; requestId = $reqId }
-            for ($i = 1; $i -le 300; $i++) { Emit-Line @{ event = 'stdout'; requestId = $reqId; text = ("line-" + $i + "\`n") } }
-            Emit-Line @{ event = 'stderr'; requestId = $reqId; text = "err-line\`n" }
-            $pad = 'P' * 16384
-            for ($i = 1; $i -le 40; $i++) { Emit-Line @{ event = 'stdout'; requestId = $reqId; text = $pad } }
-        } else {
-            Emit-Line @{ event = 'runner_connected'; requestId = $reqId }
-            if ($r -match 'DELAY_EXIT') {
-                Start-Sleep -Milliseconds 1500
-                Emit-Line @{ event = 'stdout'; requestId = $reqId; text = ("done-" + $reqId + "\`n") }
-                Emit-Line @{ event = 'exit'; requestId = $reqId; exitCode = 0 }
-            } elseif ($r -match 'RUN_QUICK') {
-                Emit-Line @{ event = 'stdout'; requestId = $reqId; text = ("quick-" + $reqId + "\`n") }
-                Emit-Line @{ event = 'exit'; requestId = $reqId; exitCode = 0 }
+            if (pfOpt && typeof pfOpt === 'object' && pfOpt.sleepMs) {
+              schedule(Math.trunc(pfOpt.sleepMs), afterPreflight);
+            } else {
+              schedule(0, afterPreflight);
             }
-        }
-    } elseif ($cmd -eq 'show_reminder') {
-        if ($remLog) {
-            $nowMs = [int64](([DateTime]::UtcNow.Ticks - 621355968000000000L) / 10000L)
-            [System.IO.File]::AppendAllText($remLog, "$nowMs\`n", $utf8NoBom)
-            $count = ([System.IO.File]::ReadAllLines($remLog) | Where-Object { $_ -ne '' }).Count
-            Emit-Line @{ event = 'reminder_shown' }
-            if (${dismissMs} -gt 0 -and $count -eq 1) {
-                Start-Sleep -Milliseconds ${dismissMs}
-                Emit-Line @{ event = 'reminder_dismissed' }
-            }
-        } else {
-            Emit-Line @{ event = 'reminder_shown' }
-        }
-    } elseif ($cmd -eq 'deny') {
-        Emit-Line @{ event = 'click1_decision'; requestId = [string]$msg['requestId']; decision = 'deny' }
-    } elseif ($cmd -eq 'cancel') {
-        Emit-Line @{ event = 'cancelled'; requestId = [string]$msg['requestId'] }
-    } elseif ($cmd -eq 'kill') {
-        Emit-Line @{ event = 'killed'; requestId = [string]$msg['requestId'] }
-    } elseif ($cmd -eq 'shutdown') {
-        break
-    }
-}
-exit 0
-`;
-  fs.writeFileSync(stubPath, Buffer.from('\uFEFF' + script, 'utf8'));
+            return true;
+          }
+
+          if (cmd === 'approve') {
+            const r = reasons.get(reqId) || '';
+            schedule(0, () => {
+              emit({ event: 'uac_started', requestId: reqId });
+              if (r.includes('UAC_DENY')) {
+                emit({ event: 'uac_denied', requestId: reqId });
+              } else if (r.includes('PRECONNECT_EXIT')) {
+                emit({ event: 'runner_preconnect_exit', requestId: reqId, exitCode: 7 });
+              } else if (r.includes('SHA_MISMATCH')) {
+                emit({ event: 'runner_error', requestId: reqId, code: 'SHA256_MISMATCH', detail: 'tampered manifest' });
+              } else if (r.includes('AWAIT_UAC_HANG')) {
+                // Hold in AWAITING_UAC until cancel/shutdown
+              } else if (r.includes('CHATTY')) {
+                emit({ event: 'runner_connected', requestId: reqId });
+                for (let i = 1; i <= 300; i++) emit({ event: 'stdout', requestId: reqId, text: `line-${i}\n` });
+                emit({ event: 'stderr', requestId: reqId, text: 'err-line\n' });
+                const pad = 'P'.repeat(16384);
+                for (let i = 1; i <= 40; i++) emit({ event: 'stdout', requestId: reqId, text: pad });
+              } else {
+                emit({ event: 'runner_connected', requestId: reqId });
+                if (r.includes('DELAY_EXIT')) {
+                  schedule(stubOpts.delayExitMs ?? 1500, () => {
+                    emit({ event: 'stdout', requestId: reqId, text: `done-${reqId}\n` });
+                    emit({ event: 'exit', requestId: reqId, exitCode: 0 });
+                  });
+                } else if (r.includes('RUN_QUICK')) {
+                  emit({ event: 'stdout', requestId: reqId, text: `quick-${reqId}\n` });
+                  emit({ event: 'exit', requestId: reqId, exitCode: 0 });
+                }
+              }
+            });
+            return true;
+          }
+
+          if (cmd === 'show_reminder') {
+            schedule(0, () => {
+              if (reminderTimes) reminderTimes.push(Date.now());
+              const count = reminderTimes ? reminderTimes.length : 0;
+              emit({ event: 'reminder_shown' });
+              const dismissMs = Number(stubOpts.dismissFirstReminderMs || 0);
+              if (dismissMs > 0 && count === 1) {
+                schedule(dismissMs, () => emit({ event: 'reminder_dismissed' }));
+              }
+            });
+            return true;
+          }
+
+          if (cmd === 'deny') {
+            schedule(0, () => emit({ event: 'click1_decision', requestId: reqId, decision: 'deny' }));
+            return true;
+          }
+          if (cmd === 'cancel') {
+            schedule(0, () => emit({ event: 'cancelled', requestId: reqId }));
+            return true;
+          }
+          if (cmd === 'kill') {
+            schedule(0, () => emit({ event: 'killed', requestId: reqId }));
+            return true;
+          }
+          return true;
+        },
+      };
+      return handle;
+    },
+    sendCmd: (cp, cmdObj) => (typeof cp?.sendCmd === 'function' ? cp.sendCmd(cmdObj) : false),
+    retireHelper: (cp) => {
+      if (!cp) return;
+      cp.sendCmd?.({ cmd: 'shutdown' });
+      cp.stdin?.end?.();
+    },
+  };
 }
 
 async function postUiJson(port, uiToken, apiPath, body) {
@@ -267,7 +386,7 @@ async function postUiJson(port, uiToken, apiPath, body) {
   return { status: r.status, json };
 }
 
-async function watchStreamUntil(port, uiToken, startSeq, predicate, timeoutMs = 25000) {
+async function watchStreamUntil(port, uiToken, startSeq, predicate, timeoutMs = 45000) {
   let cursorSeq = startSeq;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -294,12 +413,13 @@ async function withBroker(opts, fn) {
     if (opts.beforeStart) {
       await opts.beforeStart({ tempRoot, dataDir, stubPath });
     }
-    if (opts.stub) {
-      writeHelperStub(stubPath, typeof opts.stub === 'function' ? opts.stub({ tempRoot, dataDir }) : opts.stub);
-    }
+    const stubOpts = opts.stub ? (typeof opts.stub === 'function' ? opts.stub({ tempRoot, dataDir }) : opts.stub) : null;
+    const helperTransport = opts.brokerOpts?.helperTransport
+      || (stubOpts ? createFakeHelperTransport({ cacheDir: path.join(dataDir, 'bin'), ...stubOpts }) : undefined);
     const broker = await startBroker({
       dataDir,
-      helperPath: opts.stub ? stubPath : opts.helperPath,
+      helperPath: opts.helperPath,
+      ...(helperTransport ? { helperTransport } : {}),
       webPort: 0,
       uiToken,
       registerSignalHandlers: false,
@@ -451,6 +571,7 @@ function createAppSandbox({ initialSnap, onAction, fake1500Timer = false }) {
     b.classList.add('hidden');
     getEl('action-buttons').appendChild(b);
   }
+  getEl('btn-kill-label').textContent = 'Kill Process Tree';
 
   let fakeNowMs = 1_700_000_000_000;
   class FakeDate extends Date { static now() { return fakeNowMs; } }
@@ -577,9 +698,18 @@ await runCase('A5-T1-01', 'Real startBroker atomic runtime.json (64-hex token), 
     assert.equal(rt.token, broker.ipcBearerToken);
     assert.equal(rt.pid, process.pid);
     assert.ok(Date.parse(rt.startedAt) > 0);
-    const aclCheck = await runPs(`$a = [IO.Directory]::GetAccessControl('${dataDir.replace(/'/g, "''")}'); Write-Output ("PROT=" + $a.AreAccessRulesProtected)`);
-    assert.equal(aclCheck.code, 0, aclCheck.stderr);
-    assert.match(aclCheck.stdout, /PROT=True/, 'dataDir ACL must be hardened before runtime.json is written');
+    const icaclsOut = await new Promise((resolve, reject) => {
+      execFile('icacls.exe', [dataDir], { encoding: 'utf8', windowsHide: true }, (err, stdout, stderr) => {
+        if (err) reject(new Error(stderr || err.message));
+        else resolve(String(stdout || ''));
+      });
+    });
+    const aceLines = icaclsOut
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /\(OI\)\(CI\)\(F\)/i.test(l));
+    assert.equal(/\(I\)/i.test(icaclsOut), false, `dataDir ACL must not contain inherited (I) markers:\n${icaclsOut}`);
+    assert.ok(aceLines.length >= 3, `Expected >= 3 (OI)(CI)(F) ACE lines, got ${aceLines.length}:\n${icaclsOut}`);
     return `Swept stale files, hardened ACLs, and wrote atomic runtime.json on port ${rt.port}`;
   });
 });
@@ -822,7 +952,7 @@ await runCase('A5-T2-03', 'Real startBroker strips argumentsJson from source met
     if (prevMeta === undefined) delete process.env.ANTIGRAVITY_SOURCE_METADATA; else process.env.ANTIGRAVITY_SOURCE_METADATA = prevMeta;
     if (prevExe === undefined) delete process.env.ANTIGRAVITY_AGENTAPI_EXE; else process.env.ANTIGRAVITY_AGENTAPI_EXE = prevExe;
   }
-});
+}, { serial: true });
 
 await runCase('A5-T2-04', 'Real startBroker adversarial outcomes: 409 (1202/1204), DENIED_CLICK1, DENIED_UAC, PRECONNECT_EXIT, SHA256_MISMATCH, KILLED', async () => {
   await Promise.all([
@@ -920,10 +1050,9 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
   // 1. Shutdown while active + queued -> CANCELLED 1201 audited to disk
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-shutdown-audit-'));
   const dataDir = path.join(tempRoot, 'data');
-  const stubPath = path.join(tempRoot, 'stub.ps1');
   try {
-    writeHelperStub(stubPath, {});
-    const b1 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
+    const fakeTransport = createFakeHelperTransport({ cacheDir: path.join(dataDir, 'bin') });
+    const b1 = await startBroker({ dataDir, helperTransport: fakeTransport, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
     const postReq = reason => fetch(`http://127.0.0.1:${b1.ipcPort}/ipc/requests`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${b1.ipcBearerToken}`, 'Content-Type': 'application/json' },
@@ -943,7 +1072,7 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
     assert.deepEqual(audits.map(a => a.reason), ['shutdown-active', 'shutdown-queued']);
     assert.ok(audits.every(a => a.outcome === 'CANCELLED' && a.exitCode === 1201));
 
-    const b2 = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
+    const b2 = await startBroker({ dataDir, helperTransport: fakeTransport, webPort: 0, uiToken: 'tok1', registerSignalHandlers: false, buildCache: false });
     try {
       const stReload = await postUiJson(b2.webPort, 'tok1', '/api/state', {});
       assert.equal(stReload.json.audit.length, 2);
@@ -967,13 +1096,25 @@ await runCase('A5-T2-07', 'Step 1 regression: close() audits active/queued jobs 
   return 'Verified close() CANCELLED/1201 audit persistence and pre-flight timeout 409/1203';
 });
 
-await runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin, idle single-preflight (200 SSE vs 409 no audit/staged), and queued -PreflightOnly', async () => {
-  // 1. Real broker_helper.ps1 non-blocking -BuildCache warm-up on startBroker boot
+await runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin (and .exe skip), idle single-preflight (200 SSE vs 409 no audit/staged), and queued -PreflightOnly', async () => {
+  // 1. Real broker_helper.ps1 non-blocking -BuildCache warm-up on startBroker boot (pass missing runnerPath so .exe does not skip PS -BuildCache)
+  //    plus companion assertion that an active hash-matched .exe skips PS -BuildCache.
+  const { computeHelperSourceSha16 } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'helperProc.mjs')).href);
+  const helperDir = path.join(opts.repoRoot, 'sidecars', 'broker', 'helper');
+  const sha16 = computeHelperSourceSha16(helperDir);
   const realTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-boot-cache-'));
   const realData = path.join(realTemp, 'data');
   try {
     const tBoot0 = Date.now();
-    const bReal = await startBroker({ dataDir: realData, webPort: 0, uiToken: 'tc', registerSignalHandlers: false, buildCache: true, spawnExplorer: () => ({ unref() {} }) });
+    const bReal = await startBroker({
+      dataDir: realData,
+      runnerPath: path.join(realTemp, 'missing_runner', 'Invoke-ElevatedRunner.ps1'),
+      webPort: 0,
+      uiToken: 'tc',
+      registerSignalHandlers: false,
+      buildCache: true,
+      spawnExplorer: () => ({ unref() {} })
+    });
     const bootMs = Date.now() - tBoot0;
     try {
       assert.ok(bootMs < 4000, `startBroker blocked too long on -BuildCache: ${bootMs} ms`);
@@ -991,38 +1132,59 @@ await runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin, idle single-
     } finally {
       await bReal.close();
     }
+
+    const exePfDir = path.join(realTemp, 'exe_pf');
+    const exeData = path.join(realTemp, 'exe_data');
+    fs.mkdirSync(exePfDir, { recursive: true });
+    fs.writeFileSync(path.join(exePfDir, `AgentElevation.Helper.${sha16}.exe`), Buffer.from('MZstub-exe'));
+    const bExeSkip = await startBroker({
+      dataDir: exeData,
+      runnerPath: path.join(exePfDir, 'Invoke-ElevatedRunner.ps1'),
+      allowNonProgramFilesHelperExe: true,
+      webPort: 0,
+      uiToken: 'tc-exe',
+      registerSignalHandlers: false,
+      buildCache: true,
+      spawnExplorer: () => ({ unref() {} })
+    });
+    try {
+      await new Promise(r => setTimeout(r, 100));
+      const dlls = fs.existsSync(bExeSkip.cacheDir) ? fs.readdirSync(bExeSkip.cacheDir) : [];
+      assert.equal(dlls.length, 0, `Active hash-matched .exe must skip -BuildCache, found: ${dlls.join(', ')}`);
+    } finally {
+      await bExeSkip.close();
+    }
   } finally {
     fs.rmSync(realTemp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 
   // 2. Idle direct single-preflight success (boot -BuildCache logged once, 0 -PreflightOnly spawns, 1 interactive spawn)
-  await withBroker({
-    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), autoApprove: true }),
-    brokerOpts: { buildCache: true }
-  }, async ({ tempRoot, broker, submitIpc }) => {
-    const res = await submitIpc('idle-single-ok');
-    assert.equal(res.status, 200);
-    assert.match(res.text, /"outcome":"COMPLETED","exitCode":0/);
-    const logPath = path.join(tempRoot, 'spawns.log');
-    for (let i = 0; i < 60 && (!fs.existsSync(logPath) || !fs.readFileSync(logPath, 'utf8').includes('BUILD_CACHE|')); i++) {
-      await new Promise(r => setTimeout(r, 100));
-    }
-    const lines = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    assert.equal(lines.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0, `Idle request must not spawn -PreflightOnly: ${lines.join(', ')}`);
-    assert.deepEqual(lines.filter(l => l.startsWith('INTERACTIVE|')), [`INTERACTIVE|${broker.cacheDir}`]);
-    assert.deepEqual(lines.filter(l => l.startsWith('BUILD_CACHE|')), [`BUILD_CACHE|${broker.cacheDir}`]);
-  });
+  {
+    const spawnLog = [];
+    await withBroker({
+      stub: { spawnLog, autoApprove: true },
+      brokerOpts: { buildCache: true }
+    }, async ({ broker, submitIpc }) => {
+      const res = await submitIpc('idle-single-ok');
+      assert.equal(res.status, 200);
+      assert.match(res.text, /"outcome":"COMPLETED","exitCode":0/);
+      assert.equal(spawnLog.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0, `Idle request must not spawn -PreflightOnly: ${spawnLog.join(', ')}`);
+      assert.deepEqual(spawnLog.filter(l => l.startsWith('INTERACTIVE|')), [`INTERACTIVE|${broker.cacheDir}`]);
+      assert.deepEqual(spawnLog.filter(l => l.startsWith('BUILD_CACHE|')), [`BUILD_CACHE|${broker.cacheDir}`]);
+    });
+  }
 
   // 3. Idle single-preflight failure -> 409 JSON, 0 -PreflightOnly spawns, 0 audit entries, 0 staged files
   for (const [pfOpt, expOutcome, expCode, brokerExtra] of [
     ['fail-1202', 'SESSION_NOT_INTERACTIVE', 1202, {}],
     ['fail-1204', 'RUNNER_INVALID', 1204, {}],
-    [{ sleepMs: 15000 }, 'SIDECAR_UNAVAILABLE', 1203, { preflightTimeoutMs: 1000 }]
+    [{ sleepMs: 15000 }, 'SIDECAR_UNAVAILABLE', 1203, { preflightTimeoutMs: 600 }]
   ]) {
+    const spawnLog = [];
     await withBroker({
-      stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: pfOpt }),
+      stub: { spawnLog, preflight: pfOpt },
       brokerOpts: brokerExtra
-    }, async ({ tempRoot, dataDir, broker, postIpc, postUi }) => {
+    }, async ({ dataDir, broker, postIpc, postUi }) => {
       const r = await postIpc({ mode: 'ScriptText', reason: `idle-${expCode}`, script: 'Write-Output 1', workDir: 'C:\\Windows' });
       assert.equal(r.status, 409);
       const j = await r.json();
@@ -1034,65 +1196,63 @@ await runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin, idle single-
       const st = (await postUi('/api/state', {})).json;
       assert.equal(st.activeJob, null);
       assert.deepEqual(st.audit, []);
-      const logPath = path.join(tempRoot, 'spawns.log');
-      const lines = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean) : [];
-      assert.equal(lines.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0);
-      if (typeof pfOpt === 'string') {
-        assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`]);
-      } else {
-        assert.ok(lines.every(l => l === `INTERACTIVE|${broker.cacheDir}`), `Unexpected spawns on timeout: ${lines.join(', ')}`);
-      }
+      assert.equal(spawnLog.filter(l => l.startsWith('PREFLIGHT_ONLY|')).length, 0);
+      assert.deepEqual(spawnLog, [`INTERACTIVE|${broker.cacheDir}`]);
     });
   }
 
   // 4. Queued path preserves standalone -PreflightOnly (both success-then-dequeue and failure-409 without disturbing active job)
-  await withBroker({
-    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: 'ok', preflightOnly: 'ok' })
-  }, async ({ tempRoot, broker, postUi, watchStream, openSse }) => {
-    const s1 = await openSse('RUN_QUICK q-idle-1');
-    const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
-    const id1 = st1.state.activeJob.requestId;
+  {
+    const spawnLog = [];
+    await withBroker({
+      stub: { spawnLog, preflight: 'ok', preflightOnly: 'ok' }
+    }, async ({ broker, postUi, watchStream, openSse }) => {
+      const s1 = await openSse('RUN_QUICK q-idle-1');
+      const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
+      const id1 = st1.state.activeJob.requestId;
 
-    const s2 = await openSse('RUN_QUICK q-queued-2');
-    const st2 = await watchStream(st1.seq, sr => sr.state.queue.length === 1);
-    const id2 = st2.state.queue[0].requestId;
+      const s2 = await openSse('RUN_QUICK q-queued-2');
+      const st2 = await watchStream(st1.seq, sr => sr.state.queue.length === 1);
+      const id2 = st2.state.queue[0].requestId;
 
-    await postUi('/api/action', { action: 'approve', requestId: id1 });
-    assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+      await postUi('/api/action', { action: 'approve', requestId: id1 });
+      assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
 
-    const stNext = await watchStream(st2.seq, sr => sr.state.activeJob?.requestId === id2 && sr.state.activeJob?.click1Shown === true);
-    await postUi('/api/action', { action: 'approve', requestId: id2 });
-    assert.match(await s2.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+      const stNext = await watchStream(st2.seq, sr => sr.state.activeJob?.requestId === id2 && sr.state.activeJob?.click1Shown === true);
+      await postUi('/api/action', { action: 'approve', requestId: id2 });
+      assert.match(await s2.textPromise, /"outcome":"COMPLETED","exitCode":0/);
 
-    const lines = fs.readFileSync(path.join(tempRoot, 'spawns.log'), 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`, `INTERACTIVE|${broker.cacheDir}`]);
-  });
+      assert.deepEqual(spawnLog, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`, `INTERACTIVE|${broker.cacheDir}`]);
+    });
+  }
 
-  await withBroker({
-    stub: ({ tempRoot }) => ({ spawnLogPath: path.join(tempRoot, 'spawns.log'), preflight: 'ok', preflightOnly: 'fail-1204' })
-  }, async ({ tempRoot, dataDir, broker, postIpc, postUi, watchStream, openSse }) => {
-    const s1 = await openSse('RUN_QUICK keep-active');
-    const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
-    const id1 = st1.state.activeJob.requestId;
+  {
+    const spawnLog = [];
+    await withBroker({
+      stub: { spawnLog, preflight: 'ok', preflightOnly: 'fail-1204' }
+    }, async ({ dataDir, broker, postIpc, postUi, watchStream, openSse }) => {
+      const s1 = await openSse('RUN_QUICK keep-active');
+      const st1 = await watchStream(0, sr => sr.state.activeJob?.click1Shown === true);
+      const id1 = st1.state.activeJob.requestId;
 
-    const r2 = await postIpc({ mode: 'ScriptText', reason: 'queued-bad-runner', script: '1', workDir: 'C:\\Windows' });
-    assert.equal(r2.status, 409);
-    const j2 = await r2.json();
-    assert.equal(j2.outcome, 'RUNNER_INVALID');
-    assert.equal(j2.exitCode, 1204);
-    assert.equal((await postUi('/api/state', {})).json.queue.length, 0);
+      const r2 = await postIpc({ mode: 'ScriptText', reason: 'queued-bad-runner', script: '1', workDir: 'C:\\Windows' });
+      assert.equal(r2.status, 409);
+      const j2 = await r2.json();
+      assert.equal(j2.outcome, 'RUNNER_INVALID');
+      assert.equal(j2.exitCode, 1204);
+      assert.equal((await postUi('/api/state', {})).json.queue.length, 0);
 
-    await postUi('/api/action', { action: 'approve', requestId: id1 });
-    assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
+      await postUi('/api/action', { action: 'approve', requestId: id1 });
+      assert.match(await s1.textPromise, /"outcome":"COMPLETED","exitCode":0/);
 
-    const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
-    assert.equal(audits.length, 1);
-    assert.equal(audits[0].requestId, id1);
-    const lines = fs.readFileSync(path.join(tempRoot, 'spawns.log'), 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    assert.deepEqual(lines, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`]);
-  });
+      const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0].requestId, id1);
+      assert.deepEqual(spawnLog, [`INTERACTIVE|${broker.cacheDir}`, `PREFLIGHT_ONLY|${broker.cacheDir}`]);
+    });
+  }
 
-  return 'Verified non-blocking boot -BuildCache, idle single-preflight (200 SSE & 409 no audit), and queued -PreflightOnly';
+  return 'Verified non-blocking boot -BuildCache (.exe skip + missing-runner fallback), idle single-preflight, and queued -PreflightOnly';
 });
 
 // ==================== REPO INTEGRATION (A5-REPO-01..13) ====================
@@ -1162,7 +1322,7 @@ await runCase('A5-REPO-01', 'Repo sidecars\\broker\\main.mjs real child spawn (p
     assert.equal(r401.status, 401);
 
     const ipcAc = new AbortController();
-    const tmr = setTimeout(() => ipcAc.abort(), 9000);
+    const tmr = setTimeout(() => ipcAc.abort(), 15000);
     let ipcSummary = '';
     try {
       const rIpc = await fetch(`http://127.0.0.1:${rt.port}/ipc/requests`, {
@@ -1204,7 +1364,10 @@ await runCase('A5-REPO-01', 'Repo sidecars\\broker\\main.mjs real child spawn (p
 });
 
 await runCase('A5-REPO-02', 'Real startBroker click1DeadlineAt propagation, fallback deadline, click1TimeoutSeconds immutability, and non-premature watchdog', async () => {
-  return await withBroker({ stub: { sendClick1Deadline: true } }, async ({ postUi, watchStream, openSse }) => {
+  return await withBroker({
+    stub: { sendClick1Deadline: true, click1DelayMs: 600, omitDeadlineDelayMs: 50, slowStartDelayMs: 1500 },
+    brokerOpts: { click1BackupSlackStartMs: 2500, click1BackupSlackShownMs: 800 }
+  }, async ({ postUi, watchStream, openSse }) => {
     await postUi('/api/action', { action: 'save-config', config: { click1TimeoutSeconds: 8 } });
     const tReq1 = Date.now();
     const sse1 = await openSse('sync-case-1');
@@ -1237,7 +1400,7 @@ await runCase('A5-REPO-02', 'Real startBroker click1DeadlineAt propagation, fall
     await postUi('/api/action', { action: 'deny', requestId: st2Shown.state.activeJob.requestId });
     await sse2.textPromise;
 
-    // SLOW_START (2.5s delay with 1s timeout) must NOT fire initial watchdog prematurely
+    // SLOW_START (1.5s delay with 1s timeout) must NOT fire initial watchdog prematurely (2.5s start slack -> 800ms shown slack)
     await postUi('/api/action', { action: 'save-config', config: { click1TimeoutSeconds: 1 } });
     const seq3 = (await postUi('/api/state', {})).json.seq;
     const sse3 = await openSse('SLOW_START');
@@ -1245,7 +1408,7 @@ await runCase('A5-REPO-02', 'Real startBroker click1DeadlineAt propagation, fall
     const sse3Text = await sse3.textPromise;
     const tTimeout3 = Date.now();
     assert.match(sse3Text, /"outcome":"TIMEOUT_CLICK1","exitCode":1460/);
-    assert.ok(tTimeout3 >= st3Shown.state.activeJob.click1DeadlineAt + 2500, 'Backup timer fired prematurely');
+    assert.ok(tTimeout3 >= st3Shown.state.activeJob.click1DeadlineAt + 700, 'Backup timer fired prematurely');
     return `Verified click1DeadlineAt propagation (${dl1}), fallback, and non-premature watchdog`;
   });
 });
@@ -1299,7 +1462,7 @@ await runCase('A5-REPO-03', 'Live app.js UTC deadline countdown math, paused pre
   }
 });
 
-await runCase('A5-REPO-04', 'Real startBroker clear-audit gzip archival (UTF-8 round-trip), truncation, active/queued preservation, and empty clear', async () => {
+await runCase('A5-REPO-04', 'Real startBroker archive-audit gzip archival (UTF-8 round-trip), truncation, active/queued preservation, and empty clear', async () => {
   return await withBroker({
     stub: {},
     beforeStart: ({ dataDir }) => {
@@ -1321,7 +1484,7 @@ await runCase('A5-REPO-04', 'Real startBroker clear-audit gzip archival (UTF-8 r
     const stQ = await watchStream(stRun.seq, sr => sr.state.queue.length === 1);
     const req2Id = stQ.state.queue[0].requestId;
 
-    const clearRes = (await postUi('/api/action', { action: 'clear-audit' })).json;
+    const clearRes = (await postUi('/api/action', { action: 'archive-audit' })).json;
     assert.equal(clearRes.ok, true);
     assert.equal(clearRes.clearedCount, 2);
     assert.match(clearRes.archiveName, /^audit-[A-Za-z0-9._-]+\.jsonl\.gz$/);
@@ -1338,7 +1501,7 @@ await runCase('A5-REPO-04', 'Real startBroker clear-audit gzip archival (UTF-8 r
     assert.deepEqual(readBack.entries.map(e => e.requestId), ['req-seed-2', 'req-seed-1']);
 
     const archivesBefore = fs.readdirSync(broker.archiveDir);
-    const emptyRes = (await postUi('/api/action', { action: 'clear-audit' })).json;
+    const emptyRes = (await postUi('/api/action', { action: 'archive-audit' })).json;
     assert.equal(emptyRes.clearedCount, 0);
     assert.equal(emptyRes.archivePath, null);
     assert.deepEqual(fs.readdirSync(broker.archiveDir), archivesBefore);
@@ -1385,10 +1548,11 @@ await runCase('A5-REPO-05', 'Real startBroker DI open-audit-archives creates ARC
 });
 
 await runCase('A5-REPO-06', 'Real startBroker one-shot setTimeout reminder re-arm from last dismissal and cancel on config/finish', async () => {
+  const reminderTimes = [];
   return await withBroker({
-    stub: ({ tempRoot }) => ({ reminderLogPath: path.join(tempRoot, 'reminder_spawns.log'), dismissFirstReminderMs: 1200 })
-  }, async ({ tempRoot, postUi, watchStream, openSse }) => {
-    const spawnLogPath = path.join(tempRoot, 'reminder_spawns.log');
+    stub: { reminderTimes, dismissFirstReminderMs: 200 },
+    brokerOpts: { reminderIntervalMs: 900 }
+  }, async ({ postUi, watchStream, openSse }) => {
     await postUi('/api/action', { action: 'save-config', config: { reminderIntervalSeconds: 2 } });
 
     const sse1 = await openSse('rem-run-1');
@@ -1402,8 +1566,8 @@ await runCase('A5-REPO-06', 'Real startBroker one-shot setTimeout reminder re-ar
     const stDismiss1 = await watchStream(stShown1.seq, sr => sr.state.reminder?.active === false);
     const tDismiss1 = Date.now();
 
-    await new Promise(r => setTimeout(r, 1500));
-    assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).length, 1, '2nd reminder spawned prematurely');
+    await new Promise(r => setTimeout(r, 500));
+    assert.equal(reminderTimes.length, 1, '2nd reminder spawned prematurely');
 
     const stShown2 = await watchStream(stDismiss1.seq, sr => sr.state.reminder?.active === true);
     const sse3 = await openSse('rem-queue-3');
@@ -1413,19 +1577,18 @@ await runCase('A5-REPO-06', 'Real startBroker one-shot setTimeout reminder re-ar
     const dRes = await postUi('/api/action', { action: 'dismiss-reminder' });
     assert.equal(dRes.json.state.reminder.active, false);
 
-    await new Promise(r => setTimeout(r, 1500));
-    assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).length, 2, '3rd reminder spawned prematurely');
+    await new Promise(r => setTimeout(r, 500));
+    assert.equal(reminderTimes.length, 2, '3rd reminder spawned prematurely');
 
     await watchStream(Math.max(stQ3.seq, dRes.json.seq), sr => sr.state.reminder?.active === true);
-    const spawnTimes = fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(Number);
-    assert.equal(spawnTimes.length, 3);
-    assert.ok(spawnTimes[1] - tDismiss1 >= 1900, `2nd reminder early: ${spawnTimes[1] - tDismiss1}ms`);
-    assert.ok(spawnTimes[2] - tDismiss2 >= 1900, `3rd reminder early: ${spawnTimes[2] - tDismiss2}ms`);
+    assert.equal(reminderTimes.length, 3);
+    assert.ok(reminderTimes[1] - tDismiss1 >= 800, `2nd reminder early: ${reminderTimes[1] - tDismiss1}ms`);
+    assert.ok(reminderTimes[2] - tDismiss2 >= 800, `3rd reminder early: ${reminderTimes[2] - tDismiss2}ms`);
 
     await postUi('/api/action', { action: 'dismiss-reminder' });
     await postUi('/api/action', { action: 'save-config', config: { reminderIntervalSeconds: 0 } });
-    await new Promise(r => setTimeout(r, 2300));
-    assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).length, 3);
+    await new Promise(r => setTimeout(r, 1100));
+    assert.equal(reminderTimes.length, 3, 'reminderIntervalSeconds=0 must disable reminders even with reminderIntervalMs override');
 
     await postUi('/api/action', { action: 'save-config', config: { reminderIntervalSeconds: 2 } });
     for (const q of (await postUi('/api/state', {})).json.queue) {
@@ -1433,9 +1596,9 @@ await runCase('A5-REPO-06', 'Real startBroker one-shot setTimeout reminder re-ar
     }
     await postUi('/api/action', { action: 'kill', requestId: req1Id });
     await Promise.all([sse1.textPromise, sse2.textPromise, sse3.textPromise]);
-    await new Promise(r => setTimeout(r, 2300));
-    assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).length, 3);
-    return `Verified one-shot reminder timings (+${spawnTimes[1] - tDismiss1}ms native, +${spawnTimes[2] - tDismiss2}ms UI) & cancel`;
+    await new Promise(r => setTimeout(r, 1100));
+    assert.equal(reminderTimes.length, 3);
+    return `Verified one-shot reminder timings (+${reminderTimes[1] - tDismiss1}ms native, +${reminderTimes[2] - tDismiss2}ms UI) & cancel`;
   });
 });
 
@@ -1459,7 +1622,7 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     fake1500Timer: true,
     initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: mockArchives.length, auditArchives: mockArchives },
     onAction: async (payload) => {
-      if (payload.action === 'archive-audit' || payload.action === 'clear-audit') {
+      if (payload.action === 'archive-audit') {
         const newArch = 'audit-2026-11-24T03-00-00-000Z-cccc.jsonl.gz';
         mockArchives = [{ name: newArch, sizeBytes: 1536, createdAt: '2026-11-24T03:00:00.000Z' }, ...mockArchives];
         mockArchiveEntries[newArch] = [...sampleAudit];
@@ -1481,13 +1644,13 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
     }
   });
 
-  sb.getEl('btn-clear-audit-label').textContent = 'Archive';
+  sb.getEl('btn-archive-audit-label').textContent = 'Archive';
   sb.getEl('audit-panel-archived').classList.add('hidden');
   sb.getEl('tab-audit-live').classList.add('active');
 
   try {
     await sb.start();
-    const btnClear = sb.getEl('btn-clear-audit'), lblClear = sb.getEl('btn-clear-audit-label'), btnArchives = sb.getEl('btn-open-archives');
+    const btnClear = sb.getEl('btn-archive-audit'), lblClear = sb.getEl('btn-archive-audit-label'), btnArchives = sb.getEl('btn-open-archives');
     const tabLive = sb.getEl('tab-audit-live'), tabArchived = sb.getEl('tab-audit-archived');
     const panelLive = sb.getEl('audit-panel-live'), panelArchived = sb.getEl('audit-panel-archived');
     const archiveSelect = sb.getEl('archive-select'), archiveList = sb.getEl('archive-list'), archiveEmpty = sb.getEl('archive-empty');
@@ -1624,7 +1787,7 @@ await runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-
   }
 });
 
-await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, and archive-audit/clear-audit -> read-audit-archive round-trip parity', async () => {
+await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, archive-audit -> read-audit-archive round-trip parity, and removed-action 400 rejections', async () => {
   const eBase = { requestId: 'req-rt-0', createdAt: '2026-11-24T00:59:50.000Z', startedAt: '2026-11-24T00:59:51.000Z', finishedAt: '2026-11-24T01:00:00.000Z', mode: 'ScriptText', reason: 'rotated utf8 状态', workDir: 'C:\\Windows', args: ['--flag'], encoding: 'utf8', normalWindow: false, targetMeta: null, attribution: { agentLabel: 'Antigravity', workspace: 'ws', conversationId: 'conv-1', stepIndex: 1 }, manifestSha256: '00'.repeat(32), outcome: 'COMPLETED', exitCode: 0, message: 'done', scriptPreview: 'Write-Output "状态"', outputTail: '状态' };
   const eLive1 = { ...eBase, requestId: 'req-rt-1', finishedAt: '2026-11-24T01:01:00.000Z', reason: 'live entry 1' };
   const eLive2 = { ...eBase, requestId: 'req-rt-2', finishedAt: '2026-11-24T01:02:00.000Z', reason: 'live entry 2', outcome: 'DENIED_CLICK1', exitCode: 1223 };
@@ -1644,7 +1807,7 @@ await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveC
 
     const eLive3 = { ...eBase, requestId: 'req-rt-3', finishedAt: '2026-11-24T02:00:00.000Z', reason: 'second batch' };
     fs.writeFileSync(path.join(dataDir, 'audit.jsonl'), JSON.stringify(eLive3) + '\n', 'utf8');
-    const arch2 = await postUi('/api/action', { action: 'clear-audit' });
+    const arch2 = await postUi('/api/action', { action: 'archive-audit' });
     fs.writeFileSync(path.join(broker.archiveDir, 'notes.txt'), 'ignore', 'utf8');
     fs.writeFileSync(path.join(broker.archiveDir, 'bad.zip'), 'ignore', 'utf8');
     fs.utimesSync(path.join(broker.archiveDir, arch1.json.archiveName), new Date('2026-11-24T01:00:00.000Z'), new Date('2026-11-24T01:00:00.000Z'));
@@ -1653,7 +1816,13 @@ await runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveC
     const listRes = await postUi('/api/action', { action: 'list-audit-archives' });
     assert.deepEqual(listRes.json.archives.map(a => a.name), [arch2.json.archiveName, arch1.json.archiveName]);
     assert.deepEqual((await postUi('/api/action', { action: 'read-audit-archive', name: arch2.json.archiveName })).json.entries, [eLive3]);
-    return 'Verified list-audit-archives, archive-audit/clear-audit round-trip, filtering, and newest-first sort';
+
+    for (const removedAction of ['clear-audit', 'approve-click1']) {
+      const badAct = await postUi('/api/action', { action: removedAction, requestId: 'req-rt-1' });
+      assert.equal(badAct.status, 400, `Removed action ${removedAction} must return 400`);
+      assert.match(String(badAct.json?.error || ''), /Unknown action/i);
+    }
+    return 'Verified list-audit-archives, archive-audit round-trip, filtering, newest-first sort, and removed-action 400 rejections';
   });
 });
 
@@ -1740,9 +1909,8 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
     const persistRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-rot-persist-'));
     try {
       const data1 = path.join(persistRoot, 'data1');
-      const stub1 = path.join(persistRoot, 'stub.ps1');
-      writeHelperStub(stub1, { autoApprove: true });
-      const b1 = await startBroker({ dataDir: data1, helperPath: stub1, webPort: 0, uiToken: 't1', registerSignalHandlers: false, spawnExplorer: () => ({ unref() {} }) });
+      const fakeTransport = createFakeHelperTransport({ cacheDir: path.join(data1, 'bin'), autoApprove: true });
+      const b1 = await startBroker({ dataDir: data1, helperTransport: fakeTransport, webPort: 0, uiToken: 't1', registerSignalHandlers: false, buildCache: false, spawnExplorer: () => ({ unref() {} }) });
       const submit = (b, reason) => fetch(`http://127.0.0.1:${b.ipcPort}/ipc/requests`, {
         method: 'POST', headers: { Authorization: `Bearer ${b.ipcBearerToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: 'ScriptText', reason, script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' })
@@ -1773,7 +1941,7 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
       await submit(b1, 'post-rot-4');
       await b1.close();
 
-      const bRestart = await startBroker({ dataDir: data1, helperPath: stub1, webPort: 0, uiToken: 't1', registerSignalHandlers: false });
+      const bRestart = await startBroker({ dataDir: data1, helperTransport: fakeTransport, webPort: 0, uiToken: 't1', registerSignalHandlers: false, buildCache: false });
       try {
         const stR = (await postUiJson(bRestart.webPort, 't1', '/api/state', {})).json;
         assert.equal(stR.audit.length, 1);
@@ -1800,15 +1968,13 @@ await runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env &
     if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
     if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
   }
-});
+}, { serial: true });
 
 await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, and invalid threshold fallback (200 / 5 MiB)', async () => {
   const prevEnvLines = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
   const prevEnvBytes = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
   try {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-rot-bytes-'));
-    const stubPath = path.join(tempRoot, 'stub.ps1');
-    writeHelperStub(stubPath, { autoApprove: true });
     const openBrokers = [];
     try {
       const mk = async (name, envLines, envBytes, opt = {}) => {
@@ -1816,7 +1982,8 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
         fs.mkdirSync(dataDir, { recursive: true });
         if (envLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = envLines;
         if (envBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = envBytes;
-        const b = await startBroker({ dataDir, helperPath: stubPath, webPort: 0, uiToken: 'tb', registerSignalHandlers: false, buildCache: false, preflightTimeoutMs: 25000, ...opt.brokerOpts });
+        const fakeTransport = createFakeHelperTransport({ cacheDir: path.join(dataDir, 'bin'), autoApprove: true });
+        const b = await startBroker({ dataDir, helperTransport: fakeTransport, webPort: 0, uiToken: 'tb', registerSignalHandlers: false, buildCache: false, preflightTimeoutMs: 25000, ...opt.brokerOpts });
         openBrokers.push(b);
         return { b, dataDir };
       };
@@ -1875,7 +2042,7 @@ await runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line lim
     if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
     if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES; else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
   }
-});
+}, { serial: true });
 
 await runCase('A5-UNIT-01', 'validatePayload (pure): accepts/normalizes valid payloads, rejects each malformed field with a 400 message', async () => {
   const { validatePayload } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'ipc.mjs')).href);
@@ -2227,6 +2394,314 @@ await runCase('A5-INC-04', 'Countdown interval lifecycle: runs only while AWAITI
   }
 });
 
+await runCase('A5-REPO-14', 'Live app.js 2-click 1.5s Kill Process Tree: 250ms guard, delta survival, job-switch/state disarm, global reverts, mutual exclusion & delegator guard', async () => {
+  const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
+  const sampleAudit = [{ requestId: 'req-a1', outcome: 'COMPLETED', exitCode: 0, finishedAt: '2026-11-24T01:02:03.000Z', reason: 'audit', workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32) }];
+  const mkJob = (requestId, state = 'RUNNING', extra = {}) => ({
+    requestId, state, click1Shown: true, detached: false, reason: `job ${requestId}`, mode: 'ScriptText', encoding: 'auto',
+    workDir: 'C:\\Windows', manifestSha256: 'ab'.repeat(32), script: 'Start-Sleep 60', scriptBytes: 14,
+    output: { totalBytes: 0, maxBytes: 512 * 1024, truncated: false, reset: false, chunks: [] }, ...extra
+  });
+  const sb = createAppSandbox({
+    fake1500Timer: true,
+    initialSnap: { seq: 1, activeJob: mkJob('req-k1', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit },
+    onAction: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
+  });
+  sb.getEl('btn-archive-audit-label').textContent = 'Archive';
+
+  try {
+    await sb.start();
+    const btnKill = sb.getEl('btn-kill');
+    const lblKill = sb.getEl('btn-kill-label');
+    const btnClear = sb.getEl('btn-archive-audit');
+    const lblClear = sb.getEl('btn-archive-audit-label');
+
+    assert.equal(btnKill.classList.contains('hidden'), false);
+    assert.equal(btnKill.style['--two-click-ms'], '1500ms');
+
+    // Delegated click on #action-buttons targeting #btn-kill must NOT bypass 2-click and fire kill.
+    sb.getEl('action-buttons').dispatch('click', { target: btnKill });
+    assert.equal(sb.actionCalls.length, 0, 'delegated action-buttons must ignore kill');
+    assert.equal(btnKill.classList.contains('armed'), false);
+
+    // First click arms btn-kill (no immediate API call).
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(lblKill.textContent, 'Confirm Kill');
+    assert.equal(btnKill.attrs['aria-label'], 'Confirm killing process tree');
+    assert.equal(sb.actionCalls.length, 0);
+
+    // Rapid second click within 250 ms anti-double-click guard is ignored.
+    sb.setFakeNow(sb.getFakeNow() + 150);
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(sb.actionCalls.length, 0);
+
+    // Output delta and detached flip on the same RUNNING job keep btn-kill armed.
+    await sb.pushSnap({
+      seq: 2,
+      activeJob: mkJob('req-k1', 'RUNNING', { detached: true, output: { totalBytes: 5, maxBytes: 512 * 1024, truncated: false, reset: false, chunks: [{ seq: 1, stream: 'stdout', text: 'tick\n' }] } }),
+      queue: [], config: cfg, audit: sampleAudit
+    });
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(lblKill.textContent, 'Confirm Kill');
+
+    // Second click after >= 250 ms confirms, disarms, and fires kill for req-k1.
+    sb.setFakeNow(sb.getFakeNow() + 350);
+    btnKill.dispatch('click');
+    await sleepMs(20);
+    assert.equal(btnKill.classList.contains('armed'), false);
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+    assert.equal(btnKill.attrs['aria-label'], 'Kill process tree');
+    assert.deepEqual(sb.actionCalls, [{ action: 'kill', requestId: 'req-k1' }]);
+
+    const callsAfterConfirm = sb.actionCalls.length;
+
+    // 1500 ms timeout reverts without firing kill.
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    const expEntry = Array.from(sb.pendingTimeouts.entries()).find(([, v]) => v.ms === 1500);
+    assert.ok(expEntry, 'expected 1500ms arm timeout');
+    sb.pendingTimeouts.delete(expEntry[0]);
+    expEntry[1].fn();
+    assert.equal(btnKill.classList.contains('armed'), false);
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+
+    // Global revert triggers: Escape, visibilitychange, blur, pagehide, ResizeObserver collapse.
+    btnKill.dispatch('click'); sb.sandbox.document.dispatch('keydown', { key: 'Escape' }); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.sandbox.document.visibilityState = 'hidden'; sb.sandbox.document.dispatch('visibilitychange'); assert.equal(btnKill.classList.contains('armed'), false);
+    sb.sandbox.document.visibilityState = 'visible'; sb.sandbox.document.dispatch('visibilitychange'); await sleepMs(40); await sb.waitStreamReady();
+    btnKill.dispatch('click'); sb.sandbox.window.dispatch('blur'); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.sandbox.window.dispatch('pagehide'); assert.equal(btnKill.classList.contains('armed'), false);
+    btnKill.dispatch('click'); sb.docEl.clientWidth = 0; sb.docEl.clientHeight = 0; sb.triggerResize(); assert.equal(btnKill.classList.contains('armed'), false);
+    sb.docEl.clientWidth = 400; sb.docEl.clientHeight = 600; sb.triggerResize(); await sleepMs(40); await sb.waitStreamReady();
+
+    // Job transitions disarm btn-kill so a late confirm cannot kill the wrong job.
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    await sb.pushSnap({ seq: 3, activeJob: mkJob('req-k2', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'switching requestId must disarm kill');
+    // Subsequent click arms req-k2 instead of killing it immediately.
+    sb.setFakeNow(sb.getFakeNow() + 500);
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    assert.equal(sb.actionCalls.length, callsAfterConfirm);
+
+    // Leaving RUNNING disarms btn-kill.
+    await sb.pushSnap({ seq: 4, activeJob: mkJob('req-k2', 'AWAITING_CLICK1'), queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'leaving RUNNING must disarm kill');
+
+    // Job finishing (activeJob: null) disarms btn-kill.
+    await sb.pushSnap({ seq: 5, activeJob: mkJob('req-k3', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    btnKill.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    await sb.pushSnap({ seq: 6, activeJob: null, queue: [], config: cfg, audit: sampleAudit });
+    assert.equal(btnKill.classList.contains('armed'), false, 'activeJob=null must disarm kill');
+
+    // Mutual exclusion between btn-kill and btn-archive-audit.
+    await sb.pushSnap({ seq: 7, activeJob: mkJob('req-k4', 'RUNNING'), queue: [], config: cfg, audit: sampleAudit });
+    btnClear.dispatch('click');
+    assert.equal(btnClear.classList.contains('armed'), true);
+    assert.equal(lblClear.textContent, 'Confirm');
+    btnKill.dispatch('click');
+    assert.equal(btnClear.classList.contains('armed'), false, 'arming kill must disarm Archive');
+    assert.equal(lblClear.textContent, 'Archive');
+    assert.equal(btnKill.classList.contains('armed'), true);
+    btnClear.dispatch('click');
+    assert.equal(btnKill.classList.contains('armed'), false, 'arming Archive must disarm kill');
+    assert.equal(lblKill.textContent, 'Kill Process Tree');
+    assert.equal(btnClear.classList.contains('armed'), true);
+
+    assert.equal(sb.actionCalls.length, callsAfterConfirm, 'no unexpected actions during revert/safety checks');
+    return 'Verified 2-click 1.5s Kill Process Tree (250ms guard, delta survival, job-switch/null/state disarm, global reverts, mutual exclusion, delegator guard)';
+  } finally {
+    sb.closeLoop();
+  }
+});
+
+await runCase('A5-REPO-15', 'helperProc.mjs .exe fast-path, -BuildCache skip, ProgramFiles trust boundary, missing/ENOENT fallback, and reparse/EACCES fail-closed (1204)', async () => {
+  const { computeHelperSourceSha16, createHelperTransport } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'helperProc.mjs')).href);
+  const helperDir = path.join(opts.repoRoot, 'sidecars', 'broker', 'helper');
+  const helperPath = path.join(opts.repoRoot, 'sidecars', 'broker', 'broker_helper.ps1');
+  const sha16 = computeHelperSourceSha16(helperDir);
+  assert.match(sha16, /^[0-9a-f]{16}$/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-exe-fastpath-'));
+  let deniedExe = null;
+  try {
+    const pfDir = path.join(tmpRoot, 'CustomPf', 'AgentElevation');
+    const cacheDir = path.join(tmpRoot, 'cache_bin');
+    fs.mkdirSync(pfDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const runnerPath = path.join(pfDir, 'Invoke-ElevatedRunner.ps1');
+    fs.writeFileSync(runnerPath, '# dummy runner\r\n', 'utf8');
+    const exeName = `AgentElevation.Helper.${sha16}.exe`;
+    const exePath = path.join(pfDir, exeName);
+
+    // Compile a lightweight C# stub .exe matching the AgentElevation.Helper CLI contract (--preflight-only / --interactive)
+    const stubCs = `
+using System;
+using System.IO;
+using System.Text;
+public static class StubHelperExe {
+    public static int Main(string[] args) {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        foreach (string a in args) {
+            if (a == "--preflight-only") {
+                Console.WriteLine("{\\"ok\\":true,\\"code\\":\\"OK\\",\\"exitCode\\":0,\\"detail\\":\\"exe-fast-path\\"}");
+                return 0;
+            }
+        }
+        string line;
+        while ((line = Console.In.ReadLine()) != null) {
+            if (line.Contains("\\"start_request\\"")) {
+                int i = line.IndexOf("\\"requestId\\":\\"");
+                string reqId = "req";
+                if (i >= 0) {
+                    int s = i + 13;
+                    int e = line.IndexOf('"', s);
+                    if (e > s) reqId = line.Substring(s, e - s);
+                }
+                Console.WriteLine("{\\"event\\":\\"preflight_result\\",\\"requestId\\":\\"" + reqId + "\\",\\"ok\\":true,\\"code\\":\\"OK\\",\\"exitCode\\":0,\\"detail\\":\\"exe-fast-path\\"}");
+                Console.WriteLine("{\\"event\\":\\"click1_shown\\",\\"requestId\\":\\"" + reqId + "\\"}");
+                Console.WriteLine("{\\"event\\":\\"uac_started\\",\\"requestId\\":\\"" + reqId + "\\"}");
+                Console.WriteLine("{\\"event\\":\\"runner_connected\\",\\"requestId\\":\\"" + reqId + "\\"}");
+                Console.WriteLine("{\\"event\\":\\"stdout\\",\\"requestId\\":\\"" + reqId + "\\",\\"text\\":\\"FROM_EXE_FAST_PATH\\\\n\\"}");
+                Console.WriteLine("{\\"event\\":\\"exit\\",\\"requestId\\":\\"" + reqId + "\\",\\"exitCode\\":0}");
+                Console.Out.Flush();
+            } else if (line.Contains("\\"shutdown\\"")) {
+                break;
+            }
+        }
+        return 0;
+    }
+}`;
+    const stubCsPath = path.join(tmpRoot, 'StubHelperExe.cs');
+    fs.writeFileSync(stubCsPath, stubCs, 'utf8');
+    const cscPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe');
+    if (fs.existsSync(cscPath)) {
+      await new Promise((resolve, reject) => {
+        execFile(
+          cscPath,
+          ['/nologo', '/target:exe', `/out:${exePath}`, '/reference:System.dll', stubCsPath],
+          { windowsHide: true, timeout: 20000 },
+          (err, stdout, stderr) => {
+            if (err) reject(new Error(String(stderr || stdout || err.message)));
+            else resolve();
+          }
+        );
+      });
+    } else {
+      const compRes = await runPs(`
+        $src = [System.IO.File]::ReadAllText('${stubCsPath.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8)
+        $prov = New-Object Microsoft.CSharp.CSharpCodeProvider
+        try {
+          $cp = New-Object System.CodeDom.Compiler.CompilerParameters(@('System.dll'))
+          $cp.GenerateExecutable = $true
+          $cp.OutputAssembly = '${exePath.replace(/'/g, "''")}'
+          $cr = $prov.CompileAssemblyFromSource($cp, $src)
+          if ($cr.Errors.HasErrors) { throw ($cr.Errors[0].ToString()) }
+        } finally { $prov.Dispose() }
+      `);
+      assert.equal(compRes.code, 0, compRes.stderr + compRes.stdout);
+    }
+
+    const dllName = `AgentElevation.Helper.${sha16}.dll`;
+    const precompiledDll = process.env.AE_TEST_CACHE_DIR
+      ? path.join(process.env.AE_TEST_CACHE_DIR, dllName)
+      : '';
+    const hasPrecompiledDll = Boolean(precompiledDll && fs.existsSync(precompiledDll));
+
+    // 1. Default allowNonProgramFilesHelperExe=false rejects non-ProgramFiles .exe -> falls back to PS (-BuildCache NOT skipped)
+    if (hasPrecompiledDll) fs.copyFileSync(precompiledDll, path.join(cacheDir, dllName));
+    const untrustedTr = createHelperTransport({ helperPath, helperDir, runnerPath, cacheDir });
+    const untrustedBuild = untrustedTr.spawnBuildCache();
+    assert.ok(untrustedBuild !== null, 'Non-ProgramFiles .exe must not skip PS -BuildCache');
+    await new Promise((resolve) => {
+      untrustedBuild.on('close', resolve);
+      setTimeout(() => { try { untrustedBuild.kill(); } catch {} resolve(); }, 25000);
+    });
+
+    // 2. allowNonProgramFilesHelperExe=true activates .exe fast-path, skips -BuildCache, and runs IPC via .exe
+    const cacheDirExe = path.join(tmpRoot, 'cache_exe_skip');
+    fs.mkdirSync(cacheDirExe, { recursive: true });
+    const trustedTr = createHelperTransport({ helperPath, helperDir, runnerPath, cacheDir: cacheDirExe, allowNonProgramFilesHelperExe: true });
+    assert.equal(trustedTr.sha16, sha16);
+    assert.equal(trustedTr.exePath, exePath);
+    assert.equal(trustedTr.spawnBuildCache(), null, 'Active .exe fast-path must skip PS -BuildCache');
+    const pfFast = await trustedTr.runPreflightOnly(10000);
+    assert.equal(pfFast.ok, true);
+    assert.equal(pfFast.detail, 'exe-fast-path');
+
+    const brokerDataExe = path.join(tmpRoot, 'broker_data_exe');
+    const bExe = await startBroker({
+      dataDir: brokerDataExe,
+      runnerPath,
+      allowNonProgramFilesHelperExe: true,
+      webPort: 0,
+      uiToken: 't-exe',
+      registerSignalHandlers: false,
+      buildCache: true,
+      spawnExplorer: () => ({ unref() {} })
+    });
+    try {
+      const sseResp = await fetch(`http://127.0.0.1:${bExe.ipcPort}/ipc/requests`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bExe.ipcBearerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'ScriptText', reason: 'exe-fast-path-ipc', script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' })
+      });
+      assert.equal(sseResp.status, 200);
+      const sseBody = await sseResp.text();
+      assert.match(sseBody, /FROM_EXE_FAST_PATH/);
+      assert.match(sseBody, /"outcome":"COMPLETED","exitCode":0/);
+      const binFiles = fs.existsSync(bExe.cacheDir) ? fs.readdirSync(bExe.cacheDir) : [];
+      assert.equal(binFiles.filter(n => /^AgentElevation\.Helper\./.test(n)).length, 0, 'Broker boot with active .exe must skip -BuildCache DLL creation');
+    } finally {
+      await bExe.close();
+    }
+
+    // 3. Missing / ENOENT dynamic fallback: delete exe -> runPreflightOnly falls back to PS (returns real preflight result, not exe-fast-path)
+    if (hasPrecompiledDll) fs.copyFileSync(precompiledDll, path.join(cacheDirExe, dllName));
+    const savedExeBytes = fs.readFileSync(exePath);
+    fs.rmSync(exePath, { force: true, maxRetries: 30, retryDelay: 100 });
+    const pfFallback = await trustedTr.runPreflightOnly(25000);
+    assert.notEqual(pfFallback.detail, 'exe-fast-path', 'Deleted .exe must fall back to PS');
+    assert.ok(typeof pfFallback.exitCode === 'number' && [0, 1202, 1204].includes(pfFallback.exitCode));
+
+    // 4. Reparse point (directory junction at exePath) -> fail closed 1204 E_RUNNER_INVALID (isAvailable stays true, spawnBuildCache returns null)
+    const juncTarget = path.join(tmpRoot, 'junc_target');
+    fs.mkdirSync(juncTarget, { recursive: true });
+    fs.symlinkSync(juncTarget, exePath, 'junction');
+    assert.equal(trustedTr.isAvailable(), true);
+    assert.equal(trustedTr.spawnBuildCache(), null, 'Fail-closed reparse .exe must not fall back to -BuildCache');
+    const pfReparse = await trustedTr.runPreflightOnly(10000);
+    assert.equal(pfReparse.ok, false);
+    assert.equal(pfReparse.code, 'E_RUNNER_INVALID');
+    assert.equal(pfReparse.exitCode, 1204);
+    fs.rmSync(exePath, { recursive: true, force: true });
+
+    // 5. EACCES on exePath -> fail closed 1204 E_RUNNER_INVALID
+    fs.writeFileSync(exePath, savedExeBytes);
+    const denyRes = execFileSync('icacls.exe', [exePath, '/deny', `${process.env.USERNAME}:(R,X)`], { encoding: 'utf8' });
+    assert.ok(denyRes !== undefined);
+    deniedExe = exePath;
+    const pfEacces = await trustedTr.runPreflightOnly(10000);
+    assert.equal(pfEacces.ok, false);
+    assert.equal(pfEacces.code, 'E_RUNNER_INVALID');
+    assert.equal(pfEacces.exitCode, 1204);
+    assert.equal(trustedTr.spawnBuildCache(), null);
+
+    return 'Verified helperProc .exe fast-path, -BuildCache skip, ProgramFiles boundary, ENOENT fallback, and reparse/EACCES 1204 fail-closed';
+  } finally {
+    if (deniedExe && fs.existsSync(deniedExe)) {
+      try { execFileSync('icacls.exe', [deniedExe, '/remove:d', process.env.USERNAME], { stdio: 'ignore' }); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+await executeAllCases(4);
+
 const total = results.length;
 const failedCount = results.filter(r => r.status === 'FAIL').length;
 const skippedCount = results.filter(r => r.status === 'SKIP').length;
@@ -2241,5 +2716,5 @@ if (opts.jsonReport) {
   }, null, 2), 'utf8');
 }
 
-console.log(`Test-BrokerIpc.mjs Summary: ${passedCount}/${total} passed (${failedCount} failed, ${skippedCount} skipped)`);
+console.log(`Test-BrokerIpc.mjs Summary: ${passedCount}/${total} passed (${failedCount} failed, ${skippedCount} skipped) in ${Date.now() - suiteT0} ms`);
 process.exit(failedCount > 0 || total === 0 ? 1 : 0);

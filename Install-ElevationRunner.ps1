@@ -1,13 +1,15 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    One-time elevated bootstrap for the High-IL Antigravity elevation runner.
+    Elevated host bootstrap for the Antigravity elevation runner and helper executable.
 .DESCRIPTION
     Creates and hardens C:\Program Files\AgentElevation\ and
     C:\ProgramData\AgentElevation\tmp\ with raw-SID ACLs and disabled inheritance,
-    deploys and unblocks runner\Invoke-ElevatedRunner.ps1, optionally reaps an
-    orphaned consent.exe PID when -StaleConsentPid is specified, and performs
-    raw-SID self-verification.
+    deploys and unblocks runner\Invoke-ElevatedRunner.ps1 and runner\RunnerNative.cs,
+    precompiles AgentElevation.Runner.<sha16>.dll and runner.json, compiles
+    sidecars\broker\helper\*.cs into AgentElevation.Helper.<sha16>.exe, optionally
+    reaps an orphaned consent.exe PID when -StaleConsentPid is specified, and
+    performs raw-SID self-verification.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -27,7 +29,6 @@ $script:StaleConsentPid   = $StaleConsentPid
 $script:SidSystem       = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
 $script:SidAdmins       = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
 $script:SidUsers        = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
-$script:SidTrustedInst  = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 
 function Test-IsAdministrator {
     [CmdletBinding()]
@@ -143,7 +144,10 @@ function Install-HardenedDirectory {
 }
 
 function Get-BytesSha256Hex {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) {
+        throw 'Bytes must not be null.'
+    }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant()
@@ -390,6 +394,177 @@ function Install-RunnerPayload {
     }
 }
 
+function Get-HelperSourceHash {
+    param([Parameter(Mandatory = $true)][string]$HelperDir)
+
+    Test-PathSegmentChainNoReparsePoint -Path $HelperDir -RequireLeafDirectory -CheckChildren
+
+    $di = New-Object System.IO.DirectoryInfo($HelperDir)
+    $csFiles = @($di.GetFiles('*.cs') | Where-Object { $_.Extension -ieq '.cs' })
+    if ($csFiles.Count -eq 0) {
+        throw "No .cs source files found in helper directory: '$HelperDir'."
+    }
+
+    $entries = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.FileInfo]' ([System.StringComparer]::Ordinal)
+    $lowerNames = New-Object string[] $csFiles.Count
+    for ($i = 0; $i -lt $csFiles.Count; $i++) {
+        $fi = $csFiles[$i]
+        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "ReparsePoint detected on helper source file: '$($fi.FullName)'."
+        }
+        Test-RunnerSourceFile -SourcePath $fi.FullName | Out-Null
+        $lower = $fi.Name.ToLowerInvariant()
+        if ($entries.ContainsKey($lower)) {
+            throw "Duplicate case-insensitive helper source filename: '$($fi.Name)'."
+        }
+        $lowerNames[$i] = $lower
+        $entries[$lower] = $fi
+    }
+    [Array]::Sort($lowerNames, [System.StringComparer]::Ordinal)
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $sources = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        foreach ($lower in $lowerNames) {
+            $fi = $entries[$lower]
+            $rawBytes = [System.IO.File]::ReadAllBytes($fi.FullName)
+            if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
+                throw "Source artifact '$($fi.FullName)' must have a UTF-8 BOM (EF BB BF)."
+            }
+            $sources.Add($strictUtf8.GetString($rawBytes, 3, $rawBytes.Length - 3)) | Out-Null
+
+            $headerBytes = $utf8NoBom.GetBytes("$lower`n$($rawBytes.Length)`n")
+            [void]$sha.TransformBlock($headerBytes, 0, $headerBytes.Length, $null, 0)
+            if ($rawBytes.Length -gt 0) {
+                [void]$sha.TransformBlock($rawBytes, 0, $rawBytes.Length, $null, 0)
+            }
+        }
+        $empty = New-Object byte[] 0
+        [void]$sha.TransformFinalBlock($empty, 0, 0)
+        $sha256Hex = ([System.BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+
+    return [pscustomobject]@{
+        HelperDir = $HelperDir
+        Sha16     = $sha256Hex.Substring(0, 16)
+        Sources   = $sources.ToArray()
+    }
+}
+
+function Test-HelperExecutableAssembly {
+    param([Parameter(Mandatory = $true)][string]$ExePath)
+    if (-not [System.IO.File]::Exists($ExePath)) {
+        return $false
+    }
+    try {
+        $attrs = [System.IO.File]::GetAttributes($ExePath)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            ($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            return $false
+        }
+        $asm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($ExePath))
+        return ($null -ne $asm.GetType('AgentElevation.Program', $false) -and
+                $null -ne $asm.GetType('AgentElevation.PreflightNative', $false) -and
+                $null -ne $asm.GetType('AgentElevation.BrokerEngine', $false))
+    } catch {
+        return $false
+    }
+}
+
+function Install-HelperExecutable {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)][string]$HelperDir,
+        [Parameter(Mandatory = $true)][string]$DestDir,
+        [System.Security.Principal.SecurityIdentifier]$OwnerSid = $script:SidAdmins,
+        [string[]]$AllowedOwnerSids = @($script:SidAdmins.Value),
+        [string[]]$ExtraTrustedWriteSids = @()
+    )
+
+    $srcBundle = Get-HelperSourceHash -HelperDir $HelperDir
+    $sha16 = $srcBundle.Sha16
+    $exeName = "AgentElevation.Helper.$sha16.exe"
+    $exeDest = Join-Path $DestDir $exeName
+
+    Test-PathSegmentChainNoReparsePoint -Path $DestDir -RequireLeafDirectory -AllowMissing
+    Test-PathSegmentChainNoReparsePoint -Path $exeDest -AllowMissing
+
+    if (-not $PSCmdlet.ShouldProcess($exeDest, "Compile/verify hardened helper executable ($exeName)")) {
+        return $null
+    }
+    if ($WhatIfPreference) {
+        return $null
+    }
+
+    $skippedExisting = $false
+    if ([System.IO.File]::Exists($exeDest) -and (Test-HelperExecutableAssembly -ExePath $exeDest)) {
+        Set-HardenedInheritedFileAcl -Path $exeDest -OwnerSid $OwnerSid
+        Test-RawSidAclCompliance -Path $exeDest -Mode 'ProgramFilesFile' -AllowedOwnerSids $AllowedOwnerSids -ExtraTrustedWriteSids $ExtraTrustedWriteSids | Out-Null
+        $skippedExisting = $true
+    } else {
+        $tempExe = Join-Path $DestDir ("AgentElevation.Helper.tmp.$([Guid]::NewGuid().ToString('N')).exe")
+        $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+        $cp.GenerateInMemory = $false
+        $cp.GenerateExecutable = $true
+        $cp.MainClass = 'AgentElevation.Program'
+        $cp.OutputAssembly = $tempExe
+        $cp.TreatWarningsAsErrors = $false
+        foreach ($refAsm in @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll')) {
+            [void]$cp.ReferencedAssemblies.Add($refAsm)
+        }
+
+        $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+        try {
+            $cr = $provider.CompileAssemblyFromSource($cp, $srcBundle.Sources)
+            $errs = @($cr.Errors | Where-Object { -not $_.IsWarning })
+            if ($cr.Errors.HasErrors -or $errs.Count -gt 0) {
+                $msg = ($errs | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
+                if ([string]::IsNullOrWhiteSpace($msg)) {
+                    $msg = 'Unknown C# compilation error.'
+                }
+                throw "Helper executable compilation failed:`n$msg"
+            }
+
+            Test-PathSegmentChainNoReparsePoint -Path $tempExe
+            Set-HardenedInheritedFileAcl -Path $tempExe -OwnerSid $OwnerSid
+            Test-PathSegmentChainNoReparsePoint -Path $exeDest -AllowMissing
+            Move-Item -LiteralPath $tempExe -Destination $exeDest -Force
+        } finally {
+            $provider.Dispose()
+            Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue
+        }
+
+        if (-not (Test-HelperExecutableAssembly -ExePath $exeDest)) {
+            throw "Precompiled helper executable '$exeDest' failed verification or is missing required AgentElevation types."
+        }
+        Test-RawSidAclCompliance -Path $exeDest -Mode 'ProgramFilesFile' -AllowedOwnerSids $AllowedOwnerSids -ExtraTrustedWriteSids $ExtraTrustedWriteSids | Out-Null
+    }
+
+    # Prune stale precompiled helper executables (tolerate locks if an older version is still running).
+    foreach ($f in (New-Object System.IO.DirectoryInfo($DestDir)).GetFiles('AgentElevation.Helper.*.exe')) {
+        if ($f.Name -match '^AgentElevation\.Helper\.[0-9a-fA-F]{16}\.exe$' -and
+            $f.Name -ine $exeName -and
+            ($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            try {
+                [System.IO.File]::Delete($f.FullName)
+            } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+                Write-Warning "Unable to remove stale helper executable '$($f.FullName)': $($_.Exception.Message)"
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Sha16           = $sha16
+        ExeName         = $exeName
+        ExePath         = $exeDest
+        SkippedExisting = $skippedExisting
+    }
+}
+
 function Invoke-StaleConsentCleanup {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -434,9 +609,11 @@ function Invoke-InstallElevationRunnerMain {
     }
 
     $sourceDir = Join-Path $PSScriptRoot 'runner'
+    $helperDir = Join-Path $PSScriptRoot 'sidecars\broker\helper'
 
     Install-HardenedDirectory -Path $script:ProgramFilesDir -IncludeUsersReadExecute $true
     $installed = Install-RunnerPayload -SourceDir $sourceDir -DestDir $script:ProgramFilesDir
+    $installedHelper = Install-HelperExecutable -HelperDir $helperDir -DestDir $script:ProgramFilesDir
     Install-HardenedDirectory -Path $script:ProgramDataDir -IncludeUsersReadExecute $false
     Install-HardenedDirectory -Path $script:ProgramDataTmpDir -IncludeUsersReadExecute $false
     Invoke-StaleConsentCleanup -TargetPid $script:StaleConsentPid
@@ -454,6 +631,7 @@ function Invoke-InstallElevationRunnerMain {
         Write-Host "  [OK] $($script:ProgramFilesDir) (Owner=S-1-5-32-544, Protected=True, SYSTEM:F, Admins:F, Users:RX)"
         Write-Host "  [OK] $($script:RunnerDestPath) (Owner=S-1-5-32-544, Unblocked, Non-Reparse, Protocol=$($installed.Protocol))"
         Write-Host "  [OK] $($installed.DllPath) (Precompiled RunnerNative, Hash-Matched)"
+        Write-Host "  [OK] $($installedHelper.ExePath) (Precompiled Helper EXE, Hash-Matched)"
         Write-Host "  [OK] $($installed.ManifestPath) (protocol=$($installed.Protocol), runner+native SHA-256)"
         Write-Host "  [OK] $($script:ProgramDataDir) (Owner=S-1-5-32-544, Protected=True, SYSTEM:F, Admins:F ONLY)"
         Write-Host "  [OK] $($script:ProgramDataTmpDir) (Owner=S-1-5-32-544, Protected=True, SYSTEM:F, Admins:F ONLY)"

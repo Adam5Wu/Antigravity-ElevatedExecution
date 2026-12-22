@@ -148,7 +148,6 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
 
   const actions = {
     approve: click1Decision('approve'),
-    'approve-click1': click1Decision('approve'),
     deny: click1Decision('deny'),
 
     cancel: (data, requestId) => {
@@ -205,7 +204,6 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
       return okState();
     },
 
-    'clear-audit': archive,
     'archive-audit': archive,
 
     'list-audit-archives': () => {

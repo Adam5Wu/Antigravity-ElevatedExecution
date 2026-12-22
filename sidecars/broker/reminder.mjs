@@ -1,10 +1,21 @@
-import fs from 'node:fs';
-import { retireHelper, sendCmd, spawnHelper } from './helperProc.mjs';
+import { createHelperTransport, retireHelper, sendCmd } from './helperProc.mjs';
 
 // "Jobs are waiting" reminder: while a job runs and others are queued, a helper process shows a
 // topmost reminder dialog every `config.reminderIntervalSeconds`.
 // `context()` supplies { active, queueLength, stopped } from the job manager.
-export function createReminder({ config, helperPath, runnerPath, cacheDir, context, onChange }) {
+export function createReminder({ config, helperPath, helperTransport, runnerPath, cacheDir, reminderIntervalMs, context, onChange }) {
+  const transport = helperTransport || createHelperTransport({
+    helperPath,
+    helperPathOverridden: true,
+    runnerPath,
+    cacheDir,
+  });
+  const sendToHelper = (cp, cmd) => (
+    typeof transport.sendCmd === 'function' ? transport.sendCmd(cp, cmd) : sendCmd(cp, cmd)
+  );
+  const retireReminderHelper = (cp) => (
+    typeof transport.retireHelper === 'function' ? transport.retireHelper(cp) : retireHelper(cp)
+  );
   const r = { state: 'idle', helper: null, lastShownAt: null }; // state: idle | pending | shown
   let timer = null;
 
@@ -28,7 +39,7 @@ export function createReminder({ config, helperPath, runnerPath, cacheDir, conte
     const helper = r.helper;
     const wasOpen = r.state !== 'idle';
     resetReminder();
-    retireHelper(helper);
+    retireReminderHelper(helper);
     return wasOpen;
   }
 
@@ -48,11 +59,15 @@ export function createReminder({ config, helperPath, runnerPath, cacheDir, conte
       if (!reset) return;
       clearTimer();
     }
+    const overrideMs = reminderIntervalMs !== undefined && reminderIntervalMs !== null ? Number(reminderIntervalMs) : NaN;
+    const delayMs = Number.isFinite(overrideMs) && overrideMs > 0
+      ? Math.trunc(overrideMs)
+      : config.reminderIntervalSeconds * 1000;
     timer = setTimeout(() => {
       timer = null;
       if (isEligible()) trigger();
       else stop();
-    }, config.reminderIntervalSeconds * 1000);
+    }, delayMs);
     timer.unref();
   }
 
@@ -68,9 +83,9 @@ export function createReminder({ config, helperPath, runnerPath, cacheDir, conte
   }
 
   function trigger() {
-    if (!isEligible() || r.helper || !fs.existsSync(helperPath)) return;
+    if (!isEligible() || r.helper || !transport.isAvailable()) return;
     r.state = 'pending';
-    const cp = spawnHelper(helperPath, ['-RunnerPath', runnerPath, '-CacheDir', cacheDir], {
+    const cp = transport.spawnHelper(['-CacheDir', cacheDir], {
       stderr: 'ignore',
       onEvent: (ev) => {
         if (!ev || typeof ev !== 'object' || r.helper !== cp) return;
@@ -80,7 +95,7 @@ export function createReminder({ config, helperPath, runnerPath, cacheDir, conte
           onChange();
         } else if (ev.event === 'reminder_dismissed' || ev.event === 'reminder_skipped') {
           resetReminder();
-          retireHelper(cp);
+          retireReminderHelper(cp);
           schedule();
           onChange();
         }
@@ -91,7 +106,7 @@ export function createReminder({ config, helperPath, runnerPath, cacheDir, conte
     r.helper = cp;
 
     const { active, queueLength } = context();
-    const sent = sendCmd(cp, {
+    const sent = sendToHelper(cp, {
       cmd: 'show_reminder',
       activeSummary: `${active.reason} (${active.requestId})`,
       queueCount: queueLength,

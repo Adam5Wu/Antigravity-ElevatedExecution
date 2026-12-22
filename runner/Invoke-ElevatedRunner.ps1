@@ -7,8 +7,9 @@
     to the Medium-IL Named Pipe server, verifies caller PID and StartTime, reads and
     SHA-256-verifies the frozen manifest once, writes script.ps1 verbatim with UTF-8
     BOM, runs child powershell.exe inside a Win32 Job Object (without
-    KILL_ON_JOB_CLOSE), pumps stdout/stderr with per-line and idle-flush zh-CN
-    decoding plus 500 ms heartbeats, and terminates the full job tree on pipe Kill.
+    KILL_ON_JOB_CLOSE), pumps stdout/stderr with per-line and idle-flush
+    UTF-8 / active Windows system OEM code page (GetOEMCP()) decoding plus 500 ms
+    heartbeats, and terminates the full job tree on pipe Kill.
 #>
 [CmdletBinding()]
 param(

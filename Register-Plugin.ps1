@@ -37,20 +37,29 @@ if ($srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [System.StringC
 # The single bundle list. Every sidecars\broker\*.mjs is picked up by the glob below, so adding a broker
 # module needs no edit here; list any other new payload file in $bundle.
 $bundle = @(
-    'plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg',
+    'plugin.json', 'README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg',
     'tools\Invoke-Elevated.ps1',
     'skills\elevated-execution\SKILL.md'
 )
-$optional = @('README.md', 'LICENSE', 'assets\logo.svg')
+$optional = @('README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg')
 $docsDir = Join-Path $srcRoot 'docs'
 if ([System.IO.Directory]::Exists($docsDir)) {
     $docFiles = @(Get-ChildItem -LiteralPath $docsDir -Filter '*.md' -File | ForEach-Object { "docs\$($_.Name)" })
     $bundle += $docFiles
     $optional += $docFiles
 }
-$brokerBundle = @('package.json', 'broker_helper.ps1', 'BrokerHelper.cs', 'index.html', 'styles.css', 'app.js') |
+$brokerBundle = @('package.json', 'broker_helper.ps1', 'index.html', 'styles.css', 'app.js') |
     ForEach-Object { "sidecars\broker\$_" }
 $brokerBundle += @(Get-ChildItem -LiteralPath (Join-Path $srcRoot 'sidecars\broker') -Filter '*.mjs' -File | ForEach-Object { "sidecars\broker\$($_.Name)" })
+$helperCsDir = Join-Path $srcRoot 'sidecars\broker\helper'
+if (-not [System.IO.Directory]::Exists($helperCsDir)) {
+    throw "Required helper C# source directory not found: $helperCsDir"
+}
+$helperCsFiles = @(Get-ChildItem -LiteralPath $helperCsDir -Filter '*.cs' -File | Where-Object { $_.Extension -ieq '.cs' } | ForEach-Object { "sidecars\broker\helper\$($_.Name)" })
+if ($helperCsFiles.Count -eq 0) {
+    throw "No helper C# source files found in: $helperCsDir"
+}
+$brokerBundle += $helperCsFiles
 
 # -LinkSource runs the broker straight from this checkout, so none of it is copied.
 if (-not $LinkSource) { $bundle += $brokerBundle }
@@ -83,6 +92,13 @@ foreach ($managed in @('assets', 'docs', 'tools', 'skills\elevated-execution', '
     foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -File)) {
         if (-not $copied.Contains($f.FullName.Substring($regDir.Length).TrimStart('\'))) {
             Remove-Item -LiteralPath $f.FullName -Force
+        }
+    }
+    $subDirs = @(Get-ChildItem -LiteralPath $dir -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($sd in $subDirs) {
+        if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
+            @($sd.GetFileSystemInfos()).Count -eq 0) {
+            [System.IO.Directory]::Delete($sd.FullName, $false)
         }
     }
 }

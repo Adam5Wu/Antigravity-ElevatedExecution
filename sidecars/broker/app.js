@@ -48,6 +48,7 @@
     btnDeny: $('btn-deny'),
     btnCancel: $('btn-cancel'),
     btnKill: $('btn-kill'),
+    btnKillLabel: $('btn-kill-label'),
     uacHint: $('uac-hint'),
     scriptSizeBadge: $('script-size-badge'),
     btnCopyScript: $('btn-copy-script'),
@@ -65,8 +66,8 @@
     archiveCountBadge: $('archive-count-badge'),
     panelAuditLive: $('audit-panel-live'),
     panelAuditArchived: $('audit-panel-archived'),
-    btnClearAudit: $('btn-clear-audit'),
-    btnClearAuditLabel: $('btn-clear-audit-label'),
+    btnArchiveAudit: $('btn-archive-audit'),
+    btnArchiveAuditLabel: $('btn-archive-audit-label'),
     auditEmpty: $('audit-empty'),
     auditList: $('audit-list'),
     archiveSelect: $('archive-select'),
@@ -76,8 +77,8 @@
     archiveList: $('archive-list'),
   };
 
-  const CLEAR_AUDIT_GUARD_MS = 250;
-  const CLEAR_AUDIT_TIMEOUT_MS = 1500;
+  const TWO_CLICK_GUARD_MS = 250;
+  const TWO_CLICK_TIMEOUT_MS = 1500;
   const OUT_NODE_MAX_BYTES = 16 * 1024;
   const OUT_NODE_MAX_CHARS = 8192;
   const DEFAULT_OUTPUT_CAP_BYTES = 512 * 1024;
@@ -97,8 +98,6 @@
     AWAITING_UAC: ['UAC', 'Awaiting UAC', 'info'],
     RUNNING: ['Running', 'Running', 'live'],
   };
-
-  els.btnClearAudit.style.setProperty?.('--clear-audit-ms', `${CLEAR_AUDIT_TIMEOUT_MS}ms`);
 
   const utf8Encoder = new TextEncoder();
   const state = {
@@ -128,7 +127,96 @@
     lastConfigKey: '',
   };
 
-  const clearAuditState = { armed: false, armedAt: 0, timerId: null, inFlight: false };
+  let archiveAuditInFlight = false;
+  const twoClickControls = [];
+
+  function createTwoClickControl({ btn, labelEl, idleLabel, armedLabel, idleAria, armedAria, onDisarm = null }) {
+    btn.style?.setProperty?.('--two-click-ms', `${TWO_CLICK_TIMEOUT_MS}ms`);
+    const ctrl = {
+      armed: false,
+      armedAt: 0,
+      armedKey: '',
+      timerId: null,
+      clearTimer() {
+        if (this.timerId !== null) {
+          clearTimeout(this.timerId);
+          this.timerId = null;
+        }
+      },
+      disarm() {
+        this.clearTimer();
+        if (!this.armed) return;
+        this.armed = false;
+        this.armedAt = 0;
+        this.armedKey = '';
+        btn.classList.remove('armed');
+        btn.setAttribute('aria-label', idleAria);
+        labelEl.textContent = idleLabel;
+        if (onDisarm) onDisarm();
+      },
+      arm(key = '') {
+        for (const other of twoClickControls) {
+          if (other !== this) other.disarm();
+        }
+        this.clearTimer();
+        this.armed = true;
+        this.armedAt = Date.now();
+        this.armedKey = String(key || '');
+        btn.classList.remove('armed');
+        void btn.offsetWidth;
+        btn.classList.add('armed');
+        btn.setAttribute('aria-label', armedAria);
+        labelEl.textContent = armedLabel;
+        this.timerId = setTimeout(() => {
+          this.timerId = null;
+          this.disarm();
+        }, TWO_CLICK_TIMEOUT_MS);
+      },
+      handleClick(key, onConfirmed) {
+        if (btn.disabled) return;
+        const normKey = String(key || '');
+        if (!this.armed || this.armedKey !== normKey) {
+          this.arm(normKey);
+          return;
+        }
+        if (Date.now() - this.armedAt < TWO_CLICK_GUARD_MS) return;
+        this.disarm();
+        onConfirmed();
+      },
+    };
+    twoClickControls.push(ctrl);
+    return ctrl;
+  }
+
+  function disarmAllTwoClick() {
+    for (const ctrl of twoClickControls) ctrl.disarm();
+  }
+
+  function syncArchiveBtn() {
+    if (!archiveAuditCtrl.armed && !archiveAuditInFlight) {
+      els.btnArchiveAudit.disabled = auditCount() === 0;
+    }
+  }
+
+  const archiveAuditCtrl = createTwoClickControl({
+    btn: els.btnArchiveAudit,
+    labelEl: els.btnArchiveAuditLabel,
+    idleLabel: 'Archive',
+    armedLabel: 'Confirm',
+    idleAria: 'Archive completed audit history',
+    armedAria: 'Confirm archiving audit history',
+    onDisarm: syncArchiveBtn,
+  });
+
+  const killCtrl = createTwoClickControl({
+    btn: els.btnKill,
+    labelEl: els.btnKillLabel,
+    idleLabel: 'Kill Process Tree',
+    armedLabel: 'Confirm Kill',
+    idleAria: 'Kill process tree',
+    armedAria: 'Confirm killing process tree',
+  });
+
   let openArchivesBusy = false;
   const liveAuditNodes = new Map();
   const auditUiState = {
@@ -303,6 +391,10 @@
   function renderActiveJob(snap, { skipOutput = false } = {}) {
     const job = snap.activeJob;
     const qLen = snap.queue?.length || 0;
+
+    if (!job || job.state !== 'RUNNING' || state.actionBusy || (killCtrl.armed && killCtrl.armedKey !== job.requestId)) {
+      killCtrl.disarm();
+    }
 
     if (!job) {
       els.activeCard.classList.add('hidden');
@@ -565,50 +657,11 @@
     });
   }
 
-  // ---------- 2-Click Archive Button ----------
-  function clearAuditTimer() {
-    if (clearAuditState.timerId !== null) {
-      clearTimeout(clearAuditState.timerId);
-      clearAuditState.timerId = null;
-    }
-  }
-
-  function syncClearBtn() {
-    if (!clearAuditState.armed && !clearAuditState.inFlight) {
-      els.btnClearAudit.disabled = auditCount() === 0;
-    }
-  }
-
-  function disarmClearAudit() {
-    clearAuditTimer();
-    if (!clearAuditState.armed) return;
-    clearAuditState.armed = false;
-    clearAuditState.armedAt = 0;
-    els.btnClearAudit.classList.remove('armed');
-    els.btnClearAudit.setAttribute('aria-label', 'Archive completed audit history');
-    els.btnClearAuditLabel.textContent = 'Archive';
-    syncClearBtn();
-  }
-
-  function armClearAudit() {
-    clearAuditTimer();
-    clearAuditState.armed = true;
-    clearAuditState.armedAt = Date.now();
-    els.btnClearAudit.classList.remove('armed');
-    void els.btnClearAudit.offsetWidth;
-    els.btnClearAudit.classList.add('armed');
-    els.btnClearAudit.setAttribute('aria-label', 'Confirm archiving audit history');
-    els.btnClearAuditLabel.textContent = 'Confirm';
-    clearAuditState.timerId = setTimeout(() => {
-      clearAuditState.timerId = null;
-      disarmClearAudit();
-    }, CLEAR_AUDIT_TIMEOUT_MS);
-  }
-
-  async function executeClearAudit() {
-    disarmClearAudit();
-    clearAuditState.inFlight = true;
-    els.btnClearAudit.disabled = true;
+  // ---------- 2-Click Archive Execution ----------
+  async function executeArchiveAudit() {
+    archiveAuditCtrl.disarm();
+    archiveAuditInFlight = true;
+    els.btnArchiveAudit.disabled = true;
     try {
       const res = await apiPostJson('/api/action', { action: 'archive-audit' });
       const count = Number(res?.clearedCount || 0);
@@ -622,8 +675,8 @@
     } catch (err) {
       showToast(`Action "archive-audit" failed: ${err.message}`, true);
     } finally {
-      clearAuditState.inFlight = false;
-      syncClearBtn();
+      archiveAuditInFlight = false;
+      syncArchiveBtn();
     }
   }
 
@@ -884,7 +937,7 @@
   function setAuditTab(tab) {
     const prevTab = auditUiState.activeTab;
     const nextTab = tab === 'archived' ? 'archived' : 'live';
-    if (nextTab !== 'live') disarmClearAudit();
+    if (nextTab !== 'live') archiveAuditCtrl.disarm();
     auditUiState.activeTab = nextTab;
 
     for (const [key, tabEl, panelEl] of [
@@ -908,7 +961,7 @@
   function renderAudit(snap) {
     const audit = Array.isArray(snap.audit) ? snap.audit : [];
     els.auditCountBadge.textContent = String(audit.length);
-    syncClearBtn();
+    syncArchiveBtn();
 
     if (audit.length === 0) {
       els.auditEmpty.classList.remove('hidden');
@@ -1077,7 +1130,23 @@
   els.actionButtons.addEventListener('click', (e) => {
     const btn = e.target?.closest?.('button[data-action]') || (e.target?.dataset?.action ? e.target : null);
     const reqId = state.snapshot?.activeJob?.requestId;
-    if (btn && !btn.disabled && reqId) runAction(btn.dataset.action, reqId);
+    if (btn && !btn.disabled && reqId && btn.dataset.action !== 'kill') {
+      runAction(btn.dataset.action, reqId);
+    }
+  });
+
+  els.btnKill.addEventListener('click', () => {
+    const job = state.snapshot?.activeJob;
+    if (state.actionBusy || !job || job.state !== 'RUNNING' || !job.requestId) {
+      killCtrl.disarm();
+      return;
+    }
+    const reqId = job.requestId;
+    killCtrl.handleClick(reqId, () => {
+      const cur = state.snapshot?.activeJob;
+      if (state.actionBusy || !cur || cur.state !== 'RUNNING' || cur.requestId !== reqId) return;
+      runAction('kill', reqId);
+    });
   });
 
   els.btnDismissReminder.addEventListener('click', () => runAction('dismiss-reminder'));
@@ -1092,19 +1161,14 @@
     loadArchiveEntries(nextName);
   });
 
-  els.btnClearAudit.addEventListener('click', () => {
-    if (clearAuditState.inFlight) return;
-    if (!clearAuditState.armed) {
-      if (auditCount() === 0) return;
-      armClearAudit();
-      return;
-    }
-    if (Date.now() - clearAuditState.armedAt < CLEAR_AUDIT_GUARD_MS) return;
-    executeClearAudit();
+  els.btnArchiveAudit.addEventListener('click', () => {
+    if (archiveAuditInFlight) return;
+    if (!archiveAuditCtrl.armed && auditCount() === 0) return;
+    archiveAuditCtrl.handleClick('audit', executeArchiveAudit);
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && clearAuditState.armed) disarmClearAudit();
+    if (e.key === 'Escape') disarmAllTwoClick();
   });
 
   async function copyWithToast(value, label) {
@@ -1156,7 +1220,7 @@
     state.paneVisible = visible;
     syncCountdownTimer();
     if (!visible) {
-      disarmClearAudit();
+      disarmAllTwoClick();
       cancelPoll();
     } else {
       startPollLoop();
@@ -1169,10 +1233,10 @@
     new ResizeObserver(updatePaneVisibility).observe(document.documentElement);
   }
   window.addEventListener('pagehide', () => {
-    disarmClearAudit();
+    disarmAllTwoClick();
     cancelPoll();
   });
-  window.addEventListener('blur', disarmClearAudit);
+  window.addEventListener('blur', disarmAllTwoClick);
 
   if (state.paneVisible) startPollLoop();
 })();

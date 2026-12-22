@@ -17,9 +17,74 @@ Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 
 $binaryExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.dll', '.exe')
 
+function Resolve-NodeLaunchSpec {
+    param([Parameter(Mandatory = $true)][string]$NodePath)
+    $ext = [System.IO.Path]::GetExtension($NodePath).ToLowerInvariant()
+    if ($ext -in @('.cmd', '.bat') -and [System.IO.File]::Exists($NodePath)) {
+        $cmdText = [System.IO.File]::ReadAllText($NodePath)
+        $envVars = @{}
+        foreach ($m in [regex]::Matches($cmdText, '(?im)^\s*set\s+([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*)')) {
+            $envVars[$m.Groups[1].Value] = $m.Groups[2].Value.Trim()
+        }
+        $exeMatch = [regex]::Match($cmdText, '(?im)^\s*(?:"([^"]+\.exe)"|([^\s"]+\.exe))\s+%\*')
+        if ($exeMatch.Success) {
+            $candidate = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
+            if ([System.IO.File]::Exists($candidate)) {
+                return [pscustomobject]@{
+                    FilePath = $candidate
+                    UseCmd   = $false
+                    CmdPath  = $NodePath
+                    Env      = $envVars
+                }
+            }
+        }
+        return [pscustomobject]@{
+            FilePath = 'cmd.exe'
+            UseCmd   = $true
+            CmdPath  = $NodePath
+            Env      = @{}
+        }
+    }
+    return [pscustomobject]@{
+        FilePath = $NodePath
+        UseCmd   = $false
+        CmdPath  = $NodePath
+        Env      = @{}
+    }
+}
+
+function Invoke-NodeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [string]$StdIn = $null,
+        [int]$TimeoutMs = 30000
+    )
+    $spec = Resolve-NodeLaunchSpec -NodePath $AgyNodePath
+    $invokeParams = @{
+        TimeoutMs = $TimeoutMs
+    }
+    if ($spec.Env.Count -gt 0) {
+        $invokeParams.Env = $spec.Env
+    }
+    if ($null -ne $StdIn) {
+        $invokeParams.StdIn = $StdIn
+    }
+    if ($spec.UseCmd) {
+        $invokeParams.FilePath = 'cmd.exe'
+        $invokeParams.RawArguments = '/d /c "' + (Join-ArgLine (@($spec.CmdPath) + $Arguments)) + '"'
+    } else {
+        $invokeParams.FilePath = $spec.FilePath
+        $invokeParams.ArgumentList = $Arguments
+    }
+    return Invoke-Child @invokeParams
+}
+
 function Test-FileEncodingAndSyntax {
     <# .ps1/.psm1/.cs => UTF-8 BOM (PS files parse); other text => no BOM + strict UTF-8; .json parses; .mjs/.js node --check. #>
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$SkipNodeCheck
+    )
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $hasBom = Test-HasBom $bytes
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
@@ -42,8 +107,8 @@ function Test-FileEncodingAndSyntax {
         try { $null = $text | ConvertFrom-Json -ErrorAction Stop }
         catch { throw "Invalid JSON in ${Path}: $($_.Exception.Message)" }
     }
-    elseif ($ext -in @('.mjs', '.js')) {
-        $r = Invoke-Child -FilePath $AgyNodePath -ArgumentList @('--check', $Path) -TimeoutMs 30000
+    elseif (-not $SkipNodeCheck -and ($ext -in @('.mjs', '.js'))) {
+        $r = Invoke-NodeCommand -Arguments @('--check', $Path) -TimeoutMs 30000
         if ($r.ExitCode -ne 0) { throw "Node --check failed for ${Path} (exit $($r.ExitCode)): $($r.Stderr) $($r.Stdout)" }
     }
 }
@@ -61,15 +126,35 @@ function Get-RepoTextFiles {
 Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs BOM + PS 5.1 parse, others no BOM + strict UTF-8, JSON parse, node --check' -Body {
     $files = @(Get-RepoTextFiles)
     $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
-        'sidecars\broker\broker_helper.ps1', 'sidecars\broker\BrokerHelper.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
+        'sidecars\broker\broker_helper.ps1', 'sidecars\broker\helper\Program.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
         'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
     foreach ($r in $required) {
         if ($files -notcontains (Join-Path $RepoRoot $r)) { throw "Scan did not include required file: $r" }
     }
-    $failures = foreach ($f in $files) {
-        try { Test-FileEncodingAndSyntax -Path $f } catch { $_.Exception.Message }
+    $helperCsFiles = @($files | Where-Object { $_ -like (Join-Path $RepoRoot 'sidecars\broker\helper\*.cs') })
+    if ($helperCsFiles.Count -lt 9) { throw "Expected all 9 helper/*.cs files in Get-RepoTextFiles, found $($helperCsFiles.Count)" }
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $jsFiles = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($f in $files) {
+        try {
+            Test-FileEncodingAndSyntax -Path $f -SkipNodeCheck
+            $ext = [System.IO.Path]::GetExtension($f).ToLowerInvariant()
+            if ($ext -in @('.mjs', '.js')) {
+                $jsFiles.Add($f) | Out-Null
+            }
+        } catch {
+            $failures.Add($_.Exception.Message) | Out-Null
+        }
     }
-    if ($failures) { throw ($failures -join ' | ') }
+    if ($jsFiles.Count -gt 0) {
+        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8'));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');if(p.toLowerCase().endsWith('.mjs'))new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
+        $filesJson = ConvertTo-Json -InputObject @($jsFiles.ToArray()) -Compress
+        $nr = Invoke-NodeCommand -Arguments @('--experimental-vm-modules', '--no-warnings', '-e', $vmCheckJs) -StdIn $filesJson -TimeoutMs 30000
+        if ($nr.ExitCode -ne 0) {
+            $failures.Add("Batched Node syntax check failed (exit $($nr.ExitCode)): $($nr.Stderr) $($nr.Stdout)") | Out-Null
+        }
+    }
+    if ($failures.Count -gt 0) { throw ($failures -join ' | ') }
     $byExt = ($files | Group-Object { [System.IO.Path]::GetExtension($_).ToLowerInvariant() } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     "All $($files.Count) text files compliant ($byExt)"
 }
@@ -88,6 +173,15 @@ Invoke-TestCase -Id 'A1-REPO-02' -Name 'Repo plugin.json, sidecar.json, and pack
     }
     $pkg = & $read 'sidecars\broker\package.json'
     if ($pkg.type -ne 'module') { throw "package.json type must be 'module', got: $($pkg.type)" }
+    if (-not $plugin.PSObject.Properties['version'] -or [string]::IsNullOrWhiteSpace($plugin.version)) {
+        throw 'plugin.json missing non-empty version'
+    }
+    if (-not $pkg.PSObject.Properties['version'] -or [string]::IsNullOrWhiteSpace($pkg.version)) {
+        throw 'package.json missing non-empty version'
+    }
+    if ($pkg.version -cne $plugin.version) {
+        throw "package.json version ($($pkg.version)) does not match plugin.json version ($($plugin.version))"
+    }
     'Verified plugin.json, sidecar.json, and package.json schemas'
 }
 
