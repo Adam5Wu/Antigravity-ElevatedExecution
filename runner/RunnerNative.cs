@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -204,7 +205,8 @@ namespace AgentElevation
 
         private readonly UTF8Encoding _utf8Strict = new UTF8Encoding(false, true);
         private readonly Encoding _cp936Strict;
-        private readonly Encoding _cp936Replace;
+        private readonly int _oemCodePage;
+        private readonly Encoding _oemReplace;
         private readonly Encoding _utf16Le;
 
         private long _lastByteMs;
@@ -214,25 +216,54 @@ namespace AgentElevation
         private bool _lineSawMultiByteUtf8;
         private bool _pendingLoneLf;
 
+        [DllImport("kernel32.dll")]
+        private static extern uint GetOEMCP();
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsDBCSLeadByteEx(uint CodePage, byte TestChar);
+
+        private static int ResolveActiveOemCodePage()
+        {
+            try
+            {
+                uint cp = GetOEMCP();
+                if (cp > 0 && cp <= int.MaxValue)
+                {
+                    Encoding.GetEncoding((int)cp);
+                    return (int)cp;
+                }
+            }
+            catch { }
+
+            try
+            {
+                int fallback = CultureInfo.CurrentCulture.TextInfo.OEMCodePage;
+                if (fallback > 0)
+                {
+                    Encoding.GetEncoding(fallback);
+                    return fallback;
+                }
+            }
+            catch { }
+
+            return 936;
+        }
+
         public LineDecoder(string encodingMode, Action<string> onText)
+            : this(encodingMode, onText, ResolveActiveOemCodePage())
+        {
+        }
+
+        public LineDecoder(string encodingMode, Action<string> onText, int oemCodePage)
         {
             string m = string.IsNullOrEmpty(encodingMode) ? "auto" : encodingMode.ToLowerInvariant();
             _mode = m == "utf8" ? Mode.Utf8 : m == "oem" ? Mode.Oem : m == "utf16" ? Mode.Utf16 : Mode.Auto;
             _onText = onText;
+            _oemCodePage = oemCodePage > 0 ? oemCodePage : ResolveActiveOemCodePage();
             _cp936Strict = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
-            _cp936Replace = Encoding.GetEncoding(936);
+            _oemReplace = Encoding.GetEncoding(_oemCodePage);
             _utf16Le = new UnicodeEncoding(false, false, false);
-        }
-
-        public int PendingCount
-        {
-            get
-            {
-                lock (SyncRoot)
-                {
-                    return _len;
-                }
-            }
         }
 
         // Absolute stopwatch time at which buffered bytes become idle-flushable; Int64.MaxValue when none.
@@ -474,10 +505,10 @@ namespace AgentElevation
 
             if (_mode == Mode.Oem)
             {
-                return _cp936Replace.GetString(_buf, 0, len);
+                return _oemReplace.GetString(_buf, 0, len);
             }
 
-            // auto mode (non-UTF-16LE): strict UTF-8 -> 2-byte CJK CP936 heuristic -> CP936 fallback
+            // auto mode (non-UTF-16LE): strict UTF-8 -> 2-byte CJK CP936 heuristic -> OEM fallback
             int utf8Start = StripUtf8BomOffset(_buf, len);
             try
             {
@@ -519,7 +550,7 @@ namespace AgentElevation
             }
             catch (DecoderFallbackException)
             {
-                return _cp936Replace.GetString(_buf, 0, len);
+                return _oemReplace.GetString(_buf, 0, len);
             }
         }
 
@@ -568,7 +599,7 @@ namespace AgentElevation
             }
             if (_mode == Mode.Oem)
             {
-                return ComputeCp936TailHoldback(_buf, _len);
+                return ComputeOemTailHoldback(_buf, _len);
             }
 
             // auto mode: hold leading 0xFF until potential UTF-16LE BOM second byte 0xFE arrives
@@ -606,11 +637,11 @@ namespace AgentElevation
                 }
                 catch (DecoderFallbackException)
                 {
-                    // Prefix is not valid UTF-8 -> fall through to CP936 pairing scan
+                    // Prefix is not valid UTF-8 -> fall through to OEM pairing scan
                 }
             }
 
-            // If entire buffer fails strict UTF-8, check CP936 pairing tail holdback
+            // If entire buffer fails strict UTF-8, check OEM pairing tail holdback
             try
             {
                 int allStart = StripUtf8BomOffset(_buf, _len);
@@ -619,7 +650,7 @@ namespace AgentElevation
             }
             catch (DecoderFallbackException)
             {
-                return ComputeCp936TailHoldback(_buf, _len);
+                return ComputeOemTailHoldback(_buf, _len);
             }
         }
 
@@ -658,6 +689,37 @@ namespace AgentElevation
                 }
             }
 
+            return 0;
+        }
+
+        private int ComputeOemTailHoldback(byte[] buf, int n)
+        {
+            if (_oemReplace.IsSingleByte)
+            {
+                return 0;
+            }
+            if (_oemCodePage == 936)
+            {
+                return ComputeCp936TailHoldback(buf, n);
+            }
+            for (int i = 0; i < n; )
+            {
+                if (IsDBCSLeadByteEx((uint)_oemCodePage, buf[i]))
+                {
+                    if (i + 1 < n)
+                    {
+                        i += 2;
+                    }
+                    else
+                    {
+                        return 1;
+                    }
+                }
+                else
+                {
+                    i += 1;
+                }
+            }
             return 0;
         }
 

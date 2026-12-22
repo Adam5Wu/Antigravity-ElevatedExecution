@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { OutputRingBuffer } from './ring.mjs';
 import { auditEntryFromJob } from './audit.mjs';
-import { preflightTimeoutResult, retireHelper, sendCmd, spawnHelper } from './helperProc.mjs';
+import { createHelperTransport, preflightTimeoutResult, retireHelper, sendCmd } from './helperProc.mjs';
 import { truncateUtf8Head } from './util.mjs';
 
 const HELPER_PREVIEW_MAX_BYTES = 64 * 1024;
@@ -67,6 +67,7 @@ export function preflightFailureBody(pf) {
 export function createJobs({
   config,
   helperPath,
+  helperTransport,
   runnerPath,
   cacheDir,
   audit,
@@ -74,14 +75,34 @@ export function createJobs({
   onChange,
   onOutput,
   preflightTimeoutMs,
+  click1BackupSlackStartMs,
+  click1BackupSlackShownMs,
 }) {
+  const resolveSlackMs = (val, fallback) => {
+    if (val === undefined || val === null) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+  };
+  const backupSlackStartMs = resolveSlackMs(click1BackupSlackStartMs, CLICK1_BACKUP_SLACK_START_MS);
+  const backupSlackShownMs = resolveSlackMs(click1BackupSlackShownMs, CLICK1_BACKUP_SLACK_SHOWN_MS);
+  const transport = helperTransport || createHelperTransport({
+    helperPath,
+    helperPathOverridden: true,
+    runnerPath,
+    cacheDir,
+  });
   let active = null;
   const queue = [];
   let idleInFlight = false;
   let idleHelper = null;
   let stopped = false;
 
-  const toHelper = (job, cmd) => sendCmd(job.helper, cmd);
+  const toHelper = (job, cmd) => (
+    typeof transport.sendCmd === 'function' ? transport.sendCmd(job.helper, cmd) : sendCmd(job.helper, cmd)
+  );
+  const retireJobHelper = (helper) => (
+    typeof transport.retireHelper === 'function' ? transport.retireHelper(helper) : retireHelper(helper)
+  );
 
   // ---- timers ------------------------------------------------------------
 
@@ -181,7 +202,7 @@ export function createJobs({
       }
     }
 
-    retireHelper(job.helper);
+    retireJobHelper(job.helper);
     job.helper = null;
 
     if (active === job) {
@@ -226,7 +247,7 @@ export function createJobs({
           job.click1DeadlineAt = Number.isFinite(deadline) && deadline > 0
             ? Math.trunc(deadline)
             : Date.now() + job.click1TimeoutSeconds * 1000;
-          armClick1Backup(job, Math.max(0, job.click1DeadlineAt - Date.now()) + CLICK1_BACKUP_SLACK_SHOWN_MS);
+          armClick1Backup(job, Math.max(0, job.click1DeadlineAt - Date.now()) + backupSlackShownMs);
         }
         sendSse(job, 'state', {
           requestId: job.requestId,
@@ -319,7 +340,7 @@ export function createJobs({
 
   // Spawns the job's helper. While `job.hold` is set (idle pre-flight), events are routed to it.
   function launchHelper(job) {
-    job.helper = spawnHelper(helperPath, ['-CacheDir', cacheDir], {
+    job.helper = transport.spawnHelper(['-CacheDir', cacheDir], {
       onEvent: (ev) => (job.hold ? job.hold.onEvent(ev) : handleHelperEvent(job, ev)),
       onError: (err, tail) => {
         if (job.hold) job.hold.onGone(-1, `Failed to spawn helper: ${err.message}`, tail || err.message);
@@ -369,14 +390,14 @@ export function createJobs({
     });
     onChange();
 
-    if (!fs.existsSync(helperPath)) {
+    if (!transport.isAvailable()) {
       finalize(job, 'RUNNER_INVALID', 1204, `Helper missing: ${helperPath}`);
       return;
     }
     launchHelper(job);
     toHelper(job, buildStartRequestCmd(job));
     if (job.click1TimeoutSeconds > 0) {
-      armClick1Backup(job, job.click1TimeoutSeconds * 1000 + CLICK1_BACKUP_SLACK_START_MS);
+      armClick1Backup(job, job.click1TimeoutSeconds * 1000 + backupSlackStartMs);
     }
   }
 
@@ -474,7 +495,7 @@ export function createJobs({
   // Idle pre-flight failed or the client left: discard the candidate.
   function abandonIdle(job) {
     idleHelper = null;
-    retireHelper(job.helper);
+    retireJobHelper(job.helper);
     job.helper = null;
     try {
       fs.rmSync(job.manifestFile, { force: true });
@@ -498,7 +519,7 @@ export function createJobs({
       click1DeadlineAt: job.click1DeadlineAt,
     });
     if (job.click1TimeoutSeconds > 0) {
-      armClick1Backup(job, job.click1TimeoutSeconds * 1000 + CLICK1_BACKUP_SLACK_START_MS);
+      armClick1Backup(job, job.click1TimeoutSeconds * 1000 + backupSlackStartMs);
     }
     onChange();
 

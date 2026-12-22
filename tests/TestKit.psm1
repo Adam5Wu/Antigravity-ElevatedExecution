@@ -328,14 +328,16 @@ function Import-ScriptFunctions {
 }
 
 function Test-HasBom {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { throw 'Bytes must not be null.' }
     return ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
 }
 
 function Get-Sha256Hex {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { throw 'Bytes must not be null.' }
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { return (-join ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') })) }
+    try { return [System.BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
     finally { $sha.Dispose() }
 }
 

@@ -44,13 +44,13 @@ Invoke the bundled validating CLI directly inside the registered plugin director
 & "$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1" ...
 ```
 
-All 4 parameter sets require **`-Reason`** (shown in Click 1, Side Panel, and audit history) and accept optional `-WorkDir <path>`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`; only needed for non-UTF-8 output — `auto` handles UTF-8, CP936, and UTF-16LE), and `-NormalWindow`. Use **`-ArgumentList`** (not `-Args`); there is no `-NoWait`.
+All 4 parameter sets require **`-Reason`** (shown in Click 1, Side Panel, and audit history) and accept optional `-WorkDir <path>`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`; only needed for non-UTF-8 output — `auto` handles UTF-8, the active Windows system OEM code page such as CP936 on zh-CN, and UTF-16LE), and `-NormalWindow`. Use **`-ArgumentList`** (not `-Args`); there is no `-NoWait`.
 
 | Mode | Required Flag | Notes |
 | :--- | :--- | :--- |
 | `ScriptBlock` *(default)* | `-ScriptBlock { ... }` | Sends literal source text — **no** outer variable or `$using:` capture. |
 | `ScriptText` | `-ScriptText "..."` | Explicit inline script string. |
-| `ScriptFile` | `-ScriptFile <path.ps1>` | Must be **self-contained** (no relative `$PSScriptRoot` dot-sourcing). Accepts `-ArgumentList`. UTF-8 BOM or BOM-less UTF-8 (`-Encoding oem` for CP936). |
+| `ScriptFile` | `-ScriptFile <path.ps1>` | Must be **self-contained** (no relative `$PSScriptRoot` dot-sourcing). Accepts `-ArgumentList`. UTF-8 BOM or BOM-less UTF-8 (`-Encoding oem` for the active Windows system OEM code page, e.g., CP936 on zh-CN). |
 | `FilePath` | `-FilePath <target>` | Convenience wrapper for `.exe`, `.com`, `.msc`, `.cpl`, `.msi` only (`.ps1` → use `-ScriptFile`; `.bat`/`.cmd`/`.lnk`/UNC/device/URI rejected `1206`). Accepts `-ArgumentList`. Unqualified names resolve strictly from `System32` / `HKLM PATH` with allowlisted extensions only. |
 
 ```powershell
@@ -70,11 +70,11 @@ All 4 parameter sets require **`-Reason`** (shown in Click 1, Side Panel, and au
 ## 4. `run_command` & PowerShell 5.1 Rules
 
 - **Reactive wakeup (`WaitMsBeforeAsync = 5000`)**: Briefly pre-announce the request in chat, then run `Invoke-Elevated.ps1` with `WaitMsBeforeAsync = 5000` (never `IsDaemon = true`).
-  - Pre-flight (typically `< 2 s`, hard limit `8 s`; `1203` on timeout) fails synchronously on `1202`, `1203`, `1204`, or `1206`.
+  - Pre-flight (~0.8–0.9 s with the precompiled `AgentElevation.Helper.<sha16>.exe` fast path, or ~6 s warm PowerShell fallback; `8 s` hard limit, `1203` on timeout) fails synchronously on `1202`, `1203`, `1204`, or `1206`.
   - Valid requests print `ELEVATION_PENDING: <requestId>` and background at `5 s`. Tell the user Click 1 + UAC awaits on their desktop or in [Elevated Execution](sidecar://elevated-exec/broker/) and **end your turn without polling** — Antigravity wakes you reactively on completion, denial, or timeout.
 - **Exit codes**: Always end elevated scripts calling native EXEs with `exit $LASTEXITCODE`.
 - **`CONOUT$` prompts**: `Read-Host`, `Read-Host -AsSecureString`, and `-Confirm` bypass stdout/stderr; instruct the user to restore the minimized taskbar PowerShell window to reply.
-- **Native UTF-8 output**: Never capture UTF-8 native EXE output into a PS 5.1 variable (`$x = netsh.exe ...` decodes as CP936); let it stream directly to stdout.
+- **Native UTF-8 output**: Never capture UTF-8 native EXE output into a PS 5.1 variable (`$x = netsh.exe ...` decodes as the active Windows system OEM code page, e.g., CP936 on zh-CN); let it stream directly to stdout.
 - **Disconnect behavior**: Cancelling while `QUEUED` / `AWAITING_CLICK1` / `AWAITING_UAC` aborts pre-execution (`1201`). Cancelling while `RUNNING` detaches safely so OS changes finish cleanly; use Side Panel **`Kill Process Tree`** to terminate (`1207`).
 
 ---

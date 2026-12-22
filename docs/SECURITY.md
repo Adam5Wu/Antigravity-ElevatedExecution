@@ -1,4 +1,4 @@
-# Security Model (`elevated-exec` v1.1.0)
+# Security Model (`elevated-exec` v1.2.0)
 
 `elevated-exec` preserves Windows OS privilege boundaries (`PromptOnSecureDesktop` and `fDenyTSConnections` remain untouched) and enforces defense-in-depth across every hop between `run_command` and High-IL execution.
 
@@ -9,13 +9,13 @@
 ```text
 run_command (WinSta0\exebox-*, Medium IL)
   ──[Loopback HTTP + 256-bit Bearer Token]──>
-Sidecar Broker + broker_helper.ps1 (WinSta0\Default, Medium IL)
+Sidecar Broker + AgentElevation.Helper.<sha16>.exe / broker_helper.ps1 (WinSta0\Default, Medium IL)
   ──[Click 1 Modal/Panel + UAC Click 2 (consent.exe)]──>
 C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1 (WinSta0\Default, High IL)
 ```
 
 - **Medium-IL cannot execute High-IL code without UAC Click 2**: Every elevated launch passes through Windows `ShellExecuteExW("runas")` -> `Appinfo` / `consent.exe` pointing strictly at the immutable, admin-only runner in `C:\Program Files\AgentElevation\`.
-- **No mixed-version runner support**: `BrokerHelper.cs` enforces `ExpectedRunnerProtocol = 2` and verifies `runner.json` SHA-256 digests against the installed runner files before any UAC prompt is shown. Upgrading requires re-running `Install-ElevationRunner.ps1` as Administrator.
+- **No mixed-version runner support**: `sidecars/broker/helper/PreflightNative.cs` enforces `ExpectedRunnerProtocol = 2` and verifies `runner.json` SHA-256 digests against the installed runner files before any UAC prompt is shown. Upgrading from `v1.0.0` requires re-running `Install-ElevationRunner.ps1` as Administrator (`v1.1.0 -> v1.2.0` retains `protocol: 2` and works via PowerShell fallback until Admin reinstall deploys `AgentElevation.Helper.<sha16>.exe`).
 
 ---
 
@@ -23,7 +23,7 @@ C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1 (WinSta0\Default, High
 
 Configured once by `Install-ElevationRunner.ps1` (which dot-sources the vetted source runner's own `Test-PathSegmentChainNoReparsePoint` and `Test-RunnerTmpDirectory` so install-time verification matches run-time enforcement):
 
-- **`C:\Program Files\AgentElevation\`** (`Invoke-ElevatedRunner.ps1`, `RunnerNative.cs`, `AgentElevation.Runner.<sha16>.dll`, `runner.json`):
+- **`C:\Program Files\AgentElevation\`** (`Invoke-ElevatedRunner.ps1`, `RunnerNative.cs`, `AgentElevation.Runner.<sha16>.dll`, `AgentElevation.Helper.<sha16>.exe`, `runner.json`):
   - Owner: `Administrators` (`S-1-5-32-544`), inheritance disabled (`AreAccessRulesProtected = True`).
   - Explicit Allow-only ACEs (`ContainerInherit, ObjectInherit`): `SYSTEM` (`S-1-5-18`) `FullControl`, `Administrators` (`S-1-5-32-544`) `FullControl`, `Users` (`S-1-5-32-545`) `ReadAndExecute`.
   - Zero reparse points along the entire ancestry chain and direct children; zero `:Zone.Identifier` alternate data streams.
@@ -49,14 +49,17 @@ Configured once by `Install-ElevationRunner.ps1` (which dot-sources the vetted s
 
 ---
 
-## 4. C# Pre-Flight Gate (`PreflightNative`)
+## 4. C# Pre-Flight Gate (`PreflightNative`) & Helper Executable Verification
 
-Implemented directly in `sidecars/broker/BrokerHelper.cs` (`PreflightNative`) and enforced synchronously on request arrival, before Click 1, and before `ShellExecuteExW("runas")` (`PREFLIGHT_TIMEOUT_MS = 8000 ms`, failing with `1203` on timeout):
+Implemented in `sidecars/broker/helper/PreflightNative.cs` (`PreflightNative`, zero `System.Web.Extensions` and zero `Regex` dependencies) and enforced synchronously on request arrival, before Click 1, and before `ShellExecuteExW("runas")` (`PREFLIGHT_TIMEOUT_MS = 8000 ms`, failing with `1203` on timeout):
 
 - **Interactive Session & Desktop (`1202` `SESSION_NOT_INTERACTIVE`)**:
   - Verifies `SessionId != 0`, Window Station == `WinSta0`, `GetThreadDesktop() == "Default"`, `WTSActive`, `WTSSessionInfoEx.SessionFlags == 1` (`0` = `Win+L` lock `WTS_SESSIONSTATE_LOCK` fails fast), and `OpenInputDesktop() == "Default"` (catches Secure Desktop).
 - **Runner Integrity & Protocol (`1204` `RUNNER_INVALID`)**:
-  - Walks the entire path segment chain for reparse points, verifies parent and file ACLs (protected inheritance, trusted owner SID, no non-admin write ACEs, no Deny ACEs, no `:Zone.Identifier` ADS), and verifies `runner.json` (`protocol == 2`) plus exact SHA-256 matches for `Invoke-ElevatedRunner.ps1` and `RunnerNative.cs` and presence of the matching precompiled DLL.
+  - Walks the entire path segment chain for reparse points, verifies parent and file ACLs (protected inheritance, trusted owner SID, no non-admin write ACEs, no Deny ACEs, no `:Zone.Identifier` ADS), and parses `runner.json` with a strict char-by-char scanner (rejecting duplicate keys, invalid UTF-8, trailing data, and non-integer `protocol` tokens), verifying `protocol == 2` and exact SHA-256 matches for `Invoke-ElevatedRunner.ps1` and `RunnerNative.cs`.
+- **Helper Executable Trust Boundary (`helperProc.mjs`)**:
+  - Never executes unsigned `.exe` binaries from user-writable `DATA_DIR` (`DATA_DIR\bin\` stores only cached `.dll` files for the PowerShell fallback).
+  - Before dispatching `AgentElevation.Helper.<sha16>.exe`, `createHelperTransport()` computes `<sha16>` deterministically across `sidecars/broker/helper/*.cs`, requires the executable path to reside strictly under `%ProgramFiles%` or `%ProgramW6432%`, and verifies per dispatch via `fs.lstatSync` and `fs.realpathSync` that it is a non-empty regular file with no symlink/reparse points along the path. Missing/`ENOENT` falls back cleanly to `broker_helper.ps1`; `EACCES`/`EPERM`, symlink/reparse mismatch, or helper source tampering fail closed with `1204`.
 
 ---
 
@@ -77,7 +80,7 @@ Implemented directly in `sidecars/broker/BrokerHelper.cs` (`PreflightNative`) an
 
 ## 6. Archive, IPC & Side Panel UI Security
 
-- **Upfront Constant-Time Bearer Auth (`ipc.mjs`)**: Checks `Authorization: Bearer <token>` using `crypto.timingSafeEqual` on request headers before buffering any body; unauthenticated requests drain via `req.resume()` and return `401`.
+- **Upfront Constant-Time Bearer Auth (`ipc.mjs`)**: Checks `Authorization: Bearer <token>` using `crypto.timingSafeEqual` on request headers before buffering any body; unauthenticated `POST /ipc/requests` requests drain the incoming body via an ignoring `req.on('data')` listener (never buffering chunks) and return `401` on `end`, while non-`/ipc/requests` or non-`POST` requests drain via `req.resume()` and return `404`/`405`.
 - **Archive Containment & Anti-Bomb Guard (`audit.mjs`)**:
   - Archive filenames must match `^audit-[A-Za-z0-9._-]+\.jsonl\.gz$`.
   - Every directory/file access validates non-reparse containment with `lstat`, `realpath`, and `fstat` (rejecting junctions/symlinks).

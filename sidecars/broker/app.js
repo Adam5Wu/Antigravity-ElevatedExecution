@@ -66,8 +66,8 @@
     archiveCountBadge: $('archive-count-badge'),
     panelAuditLive: $('audit-panel-live'),
     panelAuditArchived: $('audit-panel-archived'),
-    btnClearAudit: $('btn-clear-audit'),
-    btnClearAuditLabel: $('btn-clear-audit-label'),
+    btnArchiveAudit: $('btn-archive-audit'),
+    btnArchiveAuditLabel: $('btn-archive-audit-label'),
     auditEmpty: $('audit-empty'),
     auditList: $('audit-list'),
     archiveSelect: $('archive-select'),
@@ -127,7 +127,7 @@
     lastConfigKey: '',
   };
 
-  let clearAuditInFlight = false;
+  let archiveAuditInFlight = false;
   const twoClickControls = [];
 
   function createTwoClickControl({ btn, labelEl, idleLabel, armedLabel, idleAria, armedAria, onDisarm = null }) {
@@ -192,20 +192,20 @@
     for (const ctrl of twoClickControls) ctrl.disarm();
   }
 
-  function syncClearBtn() {
-    if (!clearAuditCtrl.armed && !clearAuditInFlight) {
-      els.btnClearAudit.disabled = auditCount() === 0;
+  function syncArchiveBtn() {
+    if (!archiveAuditCtrl.armed && !archiveAuditInFlight) {
+      els.btnArchiveAudit.disabled = auditCount() === 0;
     }
   }
 
-  const clearAuditCtrl = createTwoClickControl({
-    btn: els.btnClearAudit,
-    labelEl: els.btnClearAuditLabel,
+  const archiveAuditCtrl = createTwoClickControl({
+    btn: els.btnArchiveAudit,
+    labelEl: els.btnArchiveAuditLabel,
     idleLabel: 'Archive',
     armedLabel: 'Confirm',
     idleAria: 'Archive completed audit history',
     armedAria: 'Confirm archiving audit history',
-    onDisarm: syncClearBtn,
+    onDisarm: syncArchiveBtn,
   });
 
   const killCtrl = createTwoClickControl({
@@ -658,10 +658,10 @@
   }
 
   // ---------- 2-Click Archive Execution ----------
-  async function executeClearAudit() {
-    clearAuditCtrl.disarm();
-    clearAuditInFlight = true;
-    els.btnClearAudit.disabled = true;
+  async function executeArchiveAudit() {
+    archiveAuditCtrl.disarm();
+    archiveAuditInFlight = true;
+    els.btnArchiveAudit.disabled = true;
     try {
       const res = await apiPostJson('/api/action', { action: 'archive-audit' });
       const count = Number(res?.clearedCount || 0);
@@ -675,8 +675,8 @@
     } catch (err) {
       showToast(`Action "archive-audit" failed: ${err.message}`, true);
     } finally {
-      clearAuditInFlight = false;
-      syncClearBtn();
+      archiveAuditInFlight = false;
+      syncArchiveBtn();
     }
   }
 
@@ -937,7 +937,7 @@
   function setAuditTab(tab) {
     const prevTab = auditUiState.activeTab;
     const nextTab = tab === 'archived' ? 'archived' : 'live';
-    if (nextTab !== 'live') clearAuditCtrl.disarm();
+    if (nextTab !== 'live') archiveAuditCtrl.disarm();
     auditUiState.activeTab = nextTab;
 
     for (const [key, tabEl, panelEl] of [
@@ -961,7 +961,7 @@
   function renderAudit(snap) {
     const audit = Array.isArray(snap.audit) ? snap.audit : [];
     els.auditCountBadge.textContent = String(audit.length);
-    syncClearBtn();
+    syncArchiveBtn();
 
     if (audit.length === 0) {
       els.auditEmpty.classList.remove('hidden');
@@ -1161,10 +1161,10 @@
     loadArchiveEntries(nextName);
   });
 
-  els.btnClearAudit.addEventListener('click', () => {
-    if (clearAuditInFlight) return;
-    if (!clearAuditCtrl.armed && auditCount() === 0) return;
-    clearAuditCtrl.handleClick('audit', executeClearAudit);
+  els.btnArchiveAudit.addEventListener('click', () => {
+    if (archiveAuditInFlight) return;
+    if (!archiveAuditCtrl.armed && auditCount() === 0) return;
+    archiveAuditCtrl.handleClick('audit', executeArchiveAudit);
   });
 
   document.addEventListener('keydown', (e) => {
