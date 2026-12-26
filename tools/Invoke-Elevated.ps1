@@ -503,8 +503,15 @@ try {
             }
         }
         'ScriptFile' {
-            $scriptBody = Read-ScriptFileStrict -Path $ScriptFile -EncodingHint $Encoding
+            $resolvedScriptFile = Resolve-LocalFsPath -Path $ScriptFile -ParamName '-ScriptFile' -Kind Leaf
+            $scriptBody = Read-ScriptFileStrict -Path $resolvedScriptFile -EncodingHint $Encoding
             $payloadArgs = [string[]]$ArgumentList
+            $targetMeta = [ordered]@{
+                originalPath  = $ScriptFile
+                canonicalPath = $resolvedScriptFile
+                extension     = [System.IO.Path]::GetExtension($resolvedScriptFile).ToLowerInvariant()
+                subsystem     = 'PS1'
+            }
         }
         'FilePath' {
             $targetMeta = Resolve-AllowedElevatedTarget -TargetPath $FilePath
@@ -534,15 +541,17 @@ $sseSerializer.MaxJsonLength = [int]::MaxValue
 $sourceMeta = Get-SanitizedSourceMetadata
 
 $payload = [ordered]@{
-    mode         = $mode
-    reason       = $Reason
-    script       = $scriptBody
-    args         = @($payloadArgs)
-    workDir      = $resolvedWorkDir
-    encoding     = $Encoding
-    normalWindow = [bool]$NormalWindow
-    targetMeta   = $targetMeta
-    sourceMeta   = $sourceMeta
+    protocolVersion = 1
+    mode            = $mode
+    callerPlugin    = 'elevated-exec'
+    reason          = $Reason
+    script          = $scriptBody
+    args            = @($payloadArgs)
+    workDir         = $resolvedWorkDir
+    encoding        = $Encoding
+    normalWindow    = [bool]$NormalWindow
+    targetMeta      = $targetMeta
+    sourceMeta      = $sourceMeta
 }
 
 $jsonBody = $payload | ConvertTo-Json -Depth 6 -Compress

@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Response } from 'sidecar_sdk';
+import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { HttpError, writeAtomic } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
 
 const MAX_STREAM_WAIT_MS = 15000;
 const DEFAULT_STREAM_WAIT_MS = 12000;
-const JSON_TYPE = 'application/json; charset=utf-8';
 
-const fail = (status, error) => new Response(JSON.stringify({ ok: false, error }), { status, contentType: JSON_TYPE });
+const fail = (status, error, code = null) => jsonError(Response, error, status, { code });
 
 function serializeJob(job, { output = false, afterChunkSeq = null, includeScript = false } = {}) {
   if (!job) return null;
@@ -22,6 +22,7 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
     click1TimeoutSeconds: job.click1TimeoutSeconds,
     click1DeadlineAt: job.click1DeadlineAt,
     mode: job.mode,
+    callerPlugin: job.callerPlugin || '',
     reason: job.reason,
     workDir: job.workDir,
     args: job.args,
@@ -40,11 +41,21 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
 // Registers the SidecarApp routes: static UI, /api/state, /api/stream (long poll), /api/action.
 export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath, assetVersion }) {
   // ---- static assets: read once at boot, served from memory ----
+  const sharedTwoClickPath = path.resolve(webRoot, '..', '..', 'shared', 'ui', 'twoClickArm.js');
   const assets = [
     ['/styles.css', path.join(webRoot, 'styles.css'), 'text/css; charset=utf-8'],
     ['/app.js', path.join(webRoot, 'app.js'), 'application/javascript; charset=utf-8'],
+    ['/shared/ui/twoClickArm.js', sharedTwoClickPath, 'application/javascript; charset=utf-8'],
     ['/assets/logo.svg', logoPath, 'image/svg+xml; charset=utf-8'],
   ];
+  const uiDir = path.join(webRoot, 'ui');
+  if (fs.existsSync(uiDir)) {
+    for (const fileName of fs.readdirSync(uiDir)) {
+      if (fileName.endsWith('.js')) {
+        assets.push([`/ui/${fileName}`, path.join(uiDir, fileName), 'application/javascript; charset=utf-8']);
+      }
+    }
+  }
   const noStore = { 'Cache-Control': 'no-store' };
   for (const [route, file, contentType] of assets) {
     const body = fs.readFileSync(file, 'utf8');
@@ -230,7 +241,7 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
         if (!Object.hasOwn(actions, action)) throw new HttpError(400, `Unknown action: ${action}`);
         return await actions[action](data, requestId);
       } catch (err) {
-        if (err instanceof HttpError) return fail(err.status, err.message);
+        if (err instanceof HttpError) return fail(err.status, err.message, err.status === 409 ? 'CONFLICT' : 'INVALID_ACTION');
         throw err;
       }
     },

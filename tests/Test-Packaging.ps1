@@ -1,0 +1,135 @@
+﻿<#
+.SYNOPSIS
+Area 2 (part 3): Register-Plugin Mirror-PluginFiles bundling, -Force guard,
+-LinkSource cleanup, and standalone release zip build/unpack verification.
+#>
+[CmdletBinding()]
+param(
+    [string]$RepoRoot,
+    [string]$AgyNodePath = (Join-Path $env:APPDATA 'Antigravity\bin\agy-node.cmd'),
+    [string]$JsonReport
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+
+Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
+
+$ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -TempPrefix 'ae-pack-'
+$tempRoot = $ctx.TempRoot
+
+try {
+    Invoke-TestCase -Id 'A2-T1-08' -Name 'Register-Plugin uses Mirror-PluginFiles, bundles ui/*.js + shared/, drops stale files, merges sidecar.json, and -LinkSource clears broker copies' -Body {
+        $fakeSrc = Join-Path $tempRoot 'reg_src'
+        $files = [ordered]@{
+            'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
+            'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v1.schema.json' = '{}'
+            'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
+            'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
+            'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\helper\Program.cs' = 'c'; 'sidecars\broker\helper\BrokerEngine.cs' = 'e'
+            'sidecars\broker\index.html' = 'i'; 'sidecars\broker\styles.css' = 'c'; 'sidecars\broker\app.js' = 'a'; 'sidecars\broker\ui\twoClick.js' = 'u'
+            'sidecars\broker\sidecar.json' = '{"command":"node","args":["main.mjs"],"env":{"FOO":"bar"},"x_custom":{"keep":[1,2]},"ui_config":{"views":[{"path":"/"},{"path":"/second"}]}}'
+        }
+        foreach ($rel in $files.Keys) {
+            $p = Join-Path $fakeSrc $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
+            [System.IO.File]::WriteAllText($p, $files[$rel], $Utf8NoBom)
+        }
+        foreach ($shDir in @('ps', 'js', 'ui')) {
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "shared\$shDir") -Destination (Join-Path $fakeSrc "shared\$shDir") -Recurse -Force
+        }
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'shared\LICENSE') -Destination (Join-Path $fakeSrc 'shared\LICENSE') -Force
+        $fakeReg = Join-Path $fakeSrc 'Register-Plugin.ps1'
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'Register-Plugin.ps1') -Destination $fakeReg -Force
+
+        $unsafeDest = Join-Path $tempRoot 'reg_unsafe'
+        New-Item -ItemType Directory -Path $unsafeDest -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $unsafeDest 'unrelated.txt'), 'keep', $Utf8NoBom)
+        $null = Assert-Throws { & $fakeReg -PluginDir $unsafeDest 6>$null } -Pattern 'Force' -Because 'Register-Plugin safety guard'
+
+        $dest = Join-Path $tempRoot 'reg_dest'
+        foreach ($stale in @('sidecars\broker\old_module.mjs', 'assets\old-screenshot.png', 'docs\old_doc.md', 'tools\gone.ps1', 'sidecars\broker\ui\old.js')) {
+            $p = Join-Path $dest $stale
+            New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
+            [System.IO.File]::WriteAllText($p, 'stale', $Utf8NoBom)
+        }
+
+        $null = & $fakeReg -PluginDir $dest -Force 6>$null
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v1.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\dataDir.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\twoClickArm.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
+        }
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js')) {
+            if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
+        }
+        $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
+        if (@($sc.args).Count -ne 1 -or $sc.args[0] -ne 'main.mjs') { throw "args mismatch: $($sc.args -join ',')" }
+        if ($sc.env.FOO -ne 'bar' -or -not $sc.env.ELEVATED_EXEC_SYNCED_AT) { throw "env merge failed: $($sc.env | ConvertTo-Json -Compress)" }
+        if (@($sc.x_custom.keep).Count -ne 2 -or @($sc.ui_config.views).Count -ne 2) { throw "unknown keys/extra views dropped: $($sc | ConvertTo-Json -Depth 8 -Compress)" }
+        if (Test-HasBom ([System.IO.File]::ReadAllBytes((Join-Path $dest 'sidecars\broker\sidecar.json')))) { throw 'sidecar.json must not have a BOM' }
+        if (Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Filter '*.tmp') { throw 'temp sidecar left behind' }
+
+        $null = & $fakeReg -PluginRoot $dest -LinkSource -Force 6>$null
+        $left = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -File | ForEach-Object { $_.Name })
+        if ($left.Count -ne 1 -or $left[0] -ne 'sidecar.json') { throw "Link mode must leave only sidecar.json in broker dir, got: $($left -join ',')" }
+        if (Test-Path -LiteralPath (Join-Path $dest 'shared')) { throw 'Link mode must remove bundled shared directory' }
+        $leftDirs = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -Directory)
+        if ($leftDirs.Count -ne 0) { throw "Link mode left empty subdirectories behind: $(($leftDirs | ForEach-Object { $_.FullName }) -join ',')" }
+        $sc2 = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
+        if ($sc2.args[0] -ne (($fakeSrc -replace '\\', '/') + '/sidecars/broker/main.mjs')) { throw "link args mismatch: $($sc2.args -join ',')" }
+        if (-not (Test-Path -LiteralPath (Join-Path $fakeSrc 'sidecars\broker\extra_module.mjs'))) { throw 'source was modified' }
+        'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, and -LinkSource cleanup'
+    }
+
+    Invoke-TestCase -Id 'A2-REPO-02' -Name 'Build-PluginRelease builds standalone zip + SHA256SUMS.txt and unpacks cleanly for isolated Register-Plugin' -Body {
+        . (Join-Path $RepoRoot 'shared\ps\Mirror-PluginFiles.ps1')
+        $plugin = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'plugin.json'), $Utf8Strict) | ConvertFrom-Json
+        $pluginId = if ($plugin.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$plugin.id)) { [string]$plugin.id } else { [string]$plugin.name }
+        $tagName = 'v' + [string]$plugin.version
+        $distOut = Join-Path $tempRoot 'rel_dist'
+        $buildScript = Join-Path $RepoRoot 'shared\ps\Build-PluginRelease.ps1'
+        $null = & $buildScript -RepoRoot $RepoRoot -TagName $tagName -OutputDir $distOut 6>$null
+
+        $zipPath = Join-Path $distOut "$pluginId-$tagName.zip"
+        $sumsPath = Join-Path $distOut 'SHA256SUMS.txt'
+        if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or -not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw "Release builder did not emit expected zip or SHA256SUMS.txt in $distOut"
+        }
+
+        $unpackedDir = Join-Path $tempRoot 'rel_unpacked'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $unpackedDir)
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir '.git')) { throw 'Release zip must not contain .git' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'tests')) { throw 'Release zip must not contain tests/' }
+        if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\ps\Mirror-PluginFiles.ps1') -PathType Leaf)) {
+            throw 'Release zip missing flattened shared\ps\Mirror-PluginFiles.ps1'
+        }
+        $pngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter '*.png' -Recurse -File)
+        if ($pngs.Count -gt 0) { throw "Release zip unexpectedly included PNG screenshots: $($pngs[0].FullName)" }
+
+        $isoRegDir = Join-Path $tempRoot 'rel_iso_registered'
+        $unpackedReg = Join-Path $unpackedDir 'Register-Plugin.ps1'
+        $null = & $unpackedReg -PluginDir $isoRegDir 6>$null
+        $null = Test-PluginRegisteredLayout -PluginRoot $isoRegDir -RequiredRelPaths @(
+            'plugin.json',
+            'LICENSE',
+            'README.md',
+            'docs\IPC.md',
+            'docs\ipc-requests.v1.schema.json',
+            'tools\Invoke-Elevated.ps1',
+            'sidecars\broker\main.mjs',
+            'sidecars\broker\ui\twoClick.js',
+            'shared\js\dataDir.mjs',
+            'shared\js\sidecarBootstrap.mjs',
+            'shared\ui\twoClickArm.js'
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png') -ThrowOnFailure
+        "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, and isolated Register-Plugin -PluginDir passed"
+    }
+}
+finally {
+    Clear-SecurityTestContext -Context $ctx
+}
+
+exit (Complete-TestModule -Module 'Test-Packaging.ps1' -JsonReport $JsonReport)

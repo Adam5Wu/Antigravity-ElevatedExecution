@@ -1,96 +1,70 @@
-# Security Model (`elevated-exec` v1.2.0)
+# Elevated Execution Security Model
 
-`elevated-exec` preserves Windows OS privilege boundaries (`PromptOnSecureDesktop` and `fDenyTSConnections` remain untouched) and enforces defense-in-depth across every hop between `run_command` and High-IL execution.
+Elevated Execution preserves Windows OS privilege boundaries (`PromptOnSecureDesktop` and `fDenyTSConnections` remain untouched) and enforces defense-in-depth across every hop between `run_command` and High-IL execution.
 
 ---
 
 ## 1. Trust Boundary
 
 ```text
-run_command (WinSta0\exebox-*, Medium IL)
-  ──[Loopback HTTP + 256-bit Bearer Token]──>
-Sidecar Broker + AgentElevation.Helper.<sha16>.exe / broker_helper.ps1 (WinSta0\Default, Medium IL)
-  ──[Click 1 Modal/Panel + UAC Click 2 (consent.exe)]──>
+run_command or Peer Plugin (WinSta0\exebox-*, Medium IL)
+  --[Loopback HTTP + 256-bit Bearer Token]--&gt;
+Sidecar Broker + Helper (WinSta0\Default, Medium IL)
+  --[Click-1 Informed Consent + Windows UAC Click-2]--&gt;
 C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1 (WinSta0\Default, High IL)
 ```
 
-- **Medium-IL cannot execute High-IL code without UAC Click 2**: Every elevated launch passes through Windows `ShellExecuteExW("runas")` -> `Appinfo` / `consent.exe` pointing strictly at the immutable, admin-only runner in `C:\Program Files\AgentElevation\`.
-- **No mixed-version runner support**: `sidecars/broker/helper/PreflightNative.cs` enforces `ExpectedRunnerProtocol = 2` and verifies `runner.json` SHA-256 digests against the installed runner files before any UAC prompt is shown. Upgrading from `v1.0.0` requires re-running `Install-ElevationRunner.ps1` as Administrator (`v1.1.0 -> v1.2.0` retains `protocol: 2` and works via PowerShell fallback until Admin reinstall deploys `AgentElevation.Helper.<sha16>.exe`).
+- **Click-1 is informed consent**: The Click-1 dialog and Side Pane present the caller plugin identity, execution mode, reason banner, verified target publisher or unsigned text notice, manifest SHA-256, and script preview so the user understands what is being requested.
+- **Windows UAC Click-2 is the OS security boundary**: Medium-IL processes cannot execute High-IL code without user confirmation in `consent.exe`. Every elevated launch passes through `ShellExecuteExW` (`runas`) targeting the immutable Administrator-owned runner in `C:\Program Files\AgentElevation\`.
+- **Protocol enforcement**: `PreflightNative.cs` requires runner protocol version 2 and validates `runner.json` SHA-256 digests against the installed runner and native helper source files before any UAC prompt is presented.
 
 ---
 
-## 2. Directory & File Hardening
+## 2. Fail-Closed Directory and File Hardening
 
-Configured once by `Install-ElevationRunner.ps1` (which dot-sources the vetted source runner's own `Test-PathSegmentChainNoReparsePoint` and `Test-RunnerTmpDirectory` so install-time verification matches run-time enforcement):
-
-- **`C:\Program Files\AgentElevation\`** (`Invoke-ElevatedRunner.ps1`, `RunnerNative.cs`, `AgentElevation.Runner.<sha16>.dll`, `AgentElevation.Helper.<sha16>.exe`, `runner.json`):
-  - Owner: `Administrators` (`S-1-5-32-544`), inheritance disabled (`AreAccessRulesProtected = True`).
-  - Explicit Allow-only ACEs (`ContainerInherit, ObjectInherit`): `SYSTEM` (`S-1-5-18`) `FullControl`, `Administrators` (`S-1-5-32-544`) `FullControl`, `Users` (`S-1-5-32-545`) `ReadAndExecute`.
-  - Zero reparse points along the entire ancestry chain and direct children; zero `:Zone.Identifier` alternate data streams.
-- **`C:\ProgramData\AgentElevation\` and `C:\ProgramData\AgentElevation\tmp\`**:
-  - Owner: `Administrators` (`S-1-5-32-544`), inheritance disabled.
-  - Explicit Allow-only ACEs: `SYSTEM` `FullControl` and `Administrators` `FullControl` **only** (non-admin users have zero access).
-  - Each run creates an isolated `tmp\<runId>\` directory (`TEMP`/`TMP` locked to it before any C# compilation or child execution) and sweeps stale `> 24 h` subdirs while preserving `last-error.log`.
-  - **Junction-safe cleanup (`Remove-DirectoryTreeNoFollow`)**: Unlinks reparse points without traversing into them (avoiding Windows PowerShell 5.1 `Remove-Item -Recurse` junction-following data loss).
-- **Medium-IL `DATA_DIR`**:
-  - `hardenDataDirAcls()` in `sidecars/broker/main.mjs` locks `DATA_DIR` (`runtime.json`, `staged/`, `audit.jsonl`, `archives/`, `bin/`) to current user + `SYSTEM` + `Administrators` (`FullControl`).
+- **Medium-IL `DATA_DIR`**: During startup in `sidecars/broker/main.mjs`, `hardenDataDirAcls()` disables ACL inheritance and restricts `DATA_DIR` (`runtime.json`, `staged/`, `audit.jsonl`, `archives/`, `bin/`) to the current user, `SYSTEM`, and `Administrators` (`FullControl`). This step fails closed — throwing an error and aborting startup if user SID resolution or `icacls.exe` exits non-zero — before `runtime.json` is written or any HTTP listener binds.
+- **High-IL `C:\Program Files\AgentElevation\`**: Configured once by `Install-ElevationRunner.ps1`, owned by `Administrators` with inheritance disabled. Only `SYSTEM` and `Administrators` hold write rights; `Users` hold `ReadAndExecute`. Reparse points along the entire parent chain and direct children are rejected, along with `:Zone.Identifier` streams.
+- **Admin-Only `C:\ProgramData\AgentElevation\tmp\`**: Owned by `Administrators` with inheritance disabled and writable exclusively by `SYSTEM` and `Administrators`. Each elevated invocation isolates its `TEMP` and `TMP` directories to a fresh per-run subdirectory and prunes stale runs using junction-safe deletion (`Remove-DirectoryTreeNoFollow`).
 
 ---
 
-## 3. Hardened Named Pipe & Caller Authentication
+## 3. Broker-Side Target Attribution
 
-- Each run creates a single-instance (`maxInstances = 1`, `FILE_FLAG_FIRST_PIPE_INSTANCE`), **output-only** Named Pipe (`ag-elev-<32-hex-GUID>`, `65536`-byte input buffer).
-- `PipeSecurityFactory.CreateHardenedPipeSecurity` constructs and asserts the exact SDDL:
-  ```text
-  D:P(D;;0x1f019f;;;NU)(A;;0x100000;;;OW)(A;;0x1f019f;;;SY)(A;;0x12019b;;;BA)
-  ```
-  (protected DACL; Deny Network logon; Allow Owner `SYNCHRONIZE`, `SYSTEM` full, `Administrators` read/write).
-- The High-IL runner connects with `TokenImpersonationLevel.Anonymous` and immediately calls `RunnerNative.VerifyPipeServerIdentity` (`GetNamedPipeServerProcessId` + `OpenProcess` + `GetProcessTimes`) to verify the server matches the UAC-passed `CallerPid` and `CallerStart` file time before reading the manifest or running any code.
+Because `POST /ipc/requests` accepts requests from any local plugin holding the `runtime.json` bearer token, Click-1 never trusts client-asserted publisher claims:
+
+- **`ScriptFile` and `FilePath` modes**: When validating a request, `sidecars/broker/ipc.mjs` strips any client-supplied `targetMeta.publisher` via `sanitizeTargetMeta()` and invokes `resolveTargetAttribution()` in `attribution.mjs` to inspect the on-disk target's Authenticode signature directly (`Get-AuthenticodeSignature` on a verified non-reparse path). Only `Valid` signatures display green signed styling; `Unsigned` and `Untrusted signature (...)` badges use unsigned warning styling in Click-1.
+- **`ScriptText` and `ScriptBlock` modes**: Client-supplied `targetMeta` is cleared to null. Click-1 renders `"Unsigned script text, requested by <callerPlugin>"` using neutral foreground colors rather than signed-publisher green styling.
 
 ---
 
-## 4. C# Pre-Flight Gate (`PreflightNative`) & Helper Executable Verification
+## 4. Hardened Named Pipe and Caller Authentication
 
-Implemented in `sidecars/broker/helper/PreflightNative.cs` (`PreflightNative`, zero `System.Web.Extensions` and zero `Regex` dependencies) and enforced synchronously on request arrival, before Click 1, and before `ShellExecuteExW("runas")` (`PREFLIGHT_TIMEOUT_MS = 8000 ms`, failing with `1203` on timeout):
-
-- **Interactive Session & Desktop (`1202` `SESSION_NOT_INTERACTIVE`)**:
-  - Verifies `SessionId != 0`, Window Station == `WinSta0`, `GetThreadDesktop() == "Default"`, `WTSActive`, `WTSSessionInfoEx.SessionFlags == 1` (`0` = `Win+L` lock `WTS_SESSIONSTATE_LOCK` fails fast), and `OpenInputDesktop() == "Default"` (catches Secure Desktop).
-- **Runner Integrity & Protocol (`1204` `RUNNER_INVALID`)**:
-  - Walks the entire path segment chain for reparse points, verifies parent and file ACLs (protected inheritance, trusted owner SID, no non-admin write ACEs, no Deny ACEs, no `:Zone.Identifier` ADS), and parses `runner.json` with a strict char-by-char scanner (rejecting duplicate keys, invalid UTF-8, trailing data, and non-integer `protocol` tokens), verifying `protocol == 2` and exact SHA-256 matches for `Invoke-ElevatedRunner.ps1` and `RunnerNative.cs`.
-- **Helper Executable Trust Boundary (`helperProc.mjs`)**:
-  - Never executes unsigned `.exe` binaries from user-writable `DATA_DIR` (`DATA_DIR\bin\` stores only cached `.dll` files for the PowerShell fallback).
-  - Before dispatching `AgentElevation.Helper.<sha16>.exe`, `createHelperTransport()` computes `<sha16>` deterministically across `sidecars/broker/helper/*.cs`, requires the executable path to reside strictly under `%ProgramFiles%` or `%ProgramW6432%`, and verifies per dispatch via `fs.lstatSync` and `fs.realpathSync` that it is a non-empty regular file with no symlink/reparse points along the path. Missing/`ENOENT` falls back cleanly to `broker_helper.ps1`; `EACCES`/`EPERM`, symlink/reparse mismatch, or helper source tampering fail closed with `1204`.
+Each elevated launch hosts a single-instance (`maxInstances = 1`, `FILE_FLAG_FIRST_PIPE_INSTANCE`), output-only Named Pipe (`ag-elev-<32-hex>`). `PipeSecurityFactory.CreateHardenedPipeSecurity` enforces a protected DACL denying Network logons while permitting `OWNER RIGHTS` synchronization, `SYSTEM` full control, and `Administrators` read/write access. The High-IL runner connects with anonymous impersonation and verifies the Named Pipe server PID and process start time against the UAC command-line caller arguments before reading the manifest.
 
 ---
 
-## 5. Manifest & CLI Hardening
+## 5. Pre-Flight Gate and Helper Executable Boundary
 
-- **Single-Read Manifest Verification (`1205` `SHA256_MISMATCH`)**:
-  - The broker freezes `{ script, args, workDir, encoding }` (`1 B..10 MiB`) to `DATA_DIR\staged\<requestId>.json` and passes its path and `ManifestSha256` through the UAC command line.
-  - The High-IL runner opens the manifest once (`FileShare.Read`), reads raw bytes, verifies SHA-256 against `ManifestSha256`, validates `workDir` and `encoding`, and writes `tmp\<runId>\script.ps1` verbatim with UTF-8 BOM (no injected prelude).
-- **Locked High-IL Environment**:
-  - Before `Initialize-RunnerNativeTypes` or child launch, `Set-LockedRunnerEnvironment` locks `TEMP`/`TMP` to `tmp\<runId>\`, `PATH`/`PATHEXT` from `HKLM`, and `PSModulePath` to system defaults.
-- **CLI Path & Wrapper Hardening (`tools/Invoke-Elevated.ps1`, `1206` `INVALID_ARGS`)**:
-  - **Pre-check before filesystem I/O**: `Resolve-LocalFsPath` rejects empty strings, URI schemes (`scheme://`, `scheme:`, `::`), UNC/device paths (`\\...`, `//...`, `\\?\`, `\\.\`, `\??\`), `Network`/`Unknown` drive letters, and non-local CWD **before** any filesystem call (preventing UNC/WebDAV I/O and NTLM credential leakage).
-  - **Extension allowlist & unqualified lookup**: `-FilePath` allows only `.exe`, `.com`, `.msc`, `.cpl`, `.msi` (`.ps1` redirects to `-ScriptFile`). Unqualified names probe only `[Environment]::SystemDirectory` and `HKLM` `PATH` (never CWD or `-WorkDir`) using allowlisted extensions only, so `.bat`/`.vbs` earlier in `PATH` cannot shadow a later `.exe`.
-  - **Injection-safe wrapper quoting**: `Escape-PsSingleQuoted` uses `[System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent` (escaping ASCII `'` and Unicode single-quote variants `U+2018..U+201B`). GUI/MSC/CPL/MSI wrappers pass a single `CommandLineToArgvW`-quoted argument string (`ConvertTo-Win32CommandLine`) to `Start-Process`.
-  - **Authenticode publisher integrity**: Only `SignatureStatus.Valid` reports the signer certificate subject; tampered/untrusted binaries report `Untrusted signature (<Status>)` or `Unsigned`.
+`PreflightNative` (`sidecars/broker/helper/PreflightNative.cs`, zero `System.Web.Extensions` or regex dependencies) validates desktop interactivity and runner integrity synchronously on request arrival, prior to Click-1, and prior to UAC launch within an `8 s` limit:
+
+- **Session checks (exit 1202)**: Rejects Session 0, non-`WinSta0` window stations, non-`Default` or hidden `exebox-*` thread desktops, disconnected or locked WTS sessions (`Win+L`), and Secure Desktop input locks.
+- **Runner integrity checks (exit 1204)**: Walks every path segment for reparse points, checks raw-SID ACL compliance on parent and files, rejects `:Zone.Identifier` streams, and parses `runner.json` using a strict char-by-char scanner rejecting duplicate keys, invalid UTF-8, trailing data, and non-integer tokens.
+- **Helper executable trust boundary**: `helperProc.mjs` never launches unsigned executables from user-writable `DATA_DIR`. `AgentElevation.Helper.<sha16>.exe` is compiled from the 9 helper C# sources, deployed under Program Files, and checked per dispatch with `lstatSync` and `realpathSync` to verify zero reparse points and hash parity. Missing binaries fall back to `broker_helper.ps1`; permission errors, symlink tampering, or source mismatches fail closed with exit 1204.
 
 ---
 
-## 6. Archive, IPC & Side Panel UI Security
+## 6. Manifest, CLI, IPC, and Archive Hardening
 
-- **Upfront Constant-Time Bearer Auth (`ipc.mjs`)**: Checks `Authorization: Bearer <token>` using `crypto.timingSafeEqual` on request headers before buffering any body; unauthenticated `POST /ipc/requests` requests drain the incoming body via an ignoring `req.on('data')` listener (never buffering chunks) and return `401` on `end`, while non-`/ipc/requests` or non-`POST` requests drain via `req.resume()` and return `404`/`405`.
-- **Archive Containment & Anti-Bomb Guard (`audit.mjs`)**:
-  - Archive filenames must match `^audit-[A-Za-z0-9._-]+\.jsonl\.gz$`.
-  - Every directory/file access validates non-reparse containment with `lstat`, `realpath`, and `fstat` (rejecting junctions/symlinks).
-  - Decompression enforces `maxOutputLength: 16 * 1024 * 1024` (`16 MiB`) and gzip CRC verification, rejecting zip/gzip bombs (`413`) and corrupt streams (`422`) without crashing.
-- **XSS-Free Side Panel (`app.js`)**: All dynamic fields (reasons, scripts, output, audit records) are rendered via `textContent` and DOM APIs only — zero `innerHTML`.
+- **Single-read frozen manifest (exit 1205)**: The broker writes `{ script, args, workDir, encoding }` atomically to `DATA_DIR\staged\<requestId>.json`. The High-IL runner reads the raw bytes once, validates the SHA-256 digest, verifies `workDir` and `encoding`, and writes `script.ps1` verbatim with UTF-8 BOM.
+- **Locked High-IL environment**: Prior to type loading or script execution, the runner locks `TEMP`, `TMP`, `PATH`, `PATHEXT`, and `PSModulePath` to admin-controlled locations.
+- **CLI path validation (exit 1206)**: `tools/Invoke-Elevated.ps1` rejects empty inputs, URI schemes, UNC or device paths, and non-local working directories before touching the filesystem. `-FilePath` restricts targets to `.exe`, `.com`, `.msc`, `.cpl`, and `.msi`, resolving unqualified executable names strictly from `System32` and `HKLM` `PATH` while preserving injection-safe escaping and Win32 argument quoting.
+- **Constant-time bearer auth and no JSON `GET` routes**: `ipc.mjs` validates `Authorization: Bearer <token>` with `crypto.timingSafeEqual` on headers before buffering payloads, draining unauthenticated bodies without buffering and rejecting non-`POST` requests with HTTP 405. `uiApi.mjs` exposes zero JSON data `GET` routes (`GET` serves static assets only; all UI state and actions require `x-sidecar-token`-protected `POST` requests).
+- **Archive anti-bomb protection**: `audit.mjs` restricts archive names to `audit-[A-Za-z0-9._-]+\.jsonl\.gz`, verifies non-reparse containment on every access, caps decompressed archive output at 16 MiB, and renders all Side Pane text strictly through `textContent` (zero `innerHTML`).
 
 ---
 
-## 7. Disconnect, Detach & Kill Process Tree
+## 7. Disconnect, Detach, and Kill Semantics
 
-- **Pre-execution cancel (`1201`)**: Client disconnect (`res.on('close')`) while `QUEUED`, `AWAITING_CLICK1`, or `AWAITING_UAC` cancels the request and immediately closes the Named Pipe so any late UAC approval aborts before script execution.
-- **Running detach**: Client disconnect while `RUNNING` detaches safely (`Detached` badge in the Side Panel) so OS/driver changes are not left half-applied.
-- **Explicit kill (`1207`)**: Clicking **`Kill Process Tree`** closes the Named Pipe; the runner detects the broken pipe (`onPipeBroken`) and calls `TerminateJobObject` on the entire child/grandchild process tree. The Job Object is intentionally created **without** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+- **Pre-execution cancel (exit 1201)**: Disconnecting while `QUEUED`, `AWAITING_CLICK1`, or `AWAITING_UAC` cancels the request and closes the Named Pipe so late UAC approval aborts before script execution.
+- **Running detach**: Disconnecting while `RUNNING` detaches safely so partial administrative changes complete uninterrupted (`Detached` status in the Side Pane).
+- **Explicit Kill Process Tree (exit 1207)**: Triggering **Kill Process Tree** closes the Named Pipe; the runner detects pipe closure and invokes `TerminateJobObject` on the active child process tree.

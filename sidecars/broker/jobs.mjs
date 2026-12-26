@@ -357,6 +357,8 @@ export function createJobs({
     return {
       cmd: 'start_request',
       requestId: job.requestId,
+      mode: job.mode || '',
+      callerPlugin: job.callerPlugin || '',
       runnerPath,
       manifestFile: job.manifestFile,
       manifestSha256: job.manifestSha256,
@@ -479,8 +481,13 @@ export function createJobs({
     launchHelper(job);
     idleHelper = job.helper;
 
-    attributionPromise.then((attr) => {
-      job.attribution = attr;
+    Promise.resolve(attributionPromise).then((resolved) => {
+      if (resolved && typeof resolved === 'object' && ('attribution' in resolved || 'targetMeta' in resolved)) {
+        job.attribution = resolved.attribution ?? null;
+        if (resolved.targetMeta !== undefined) job.targetMeta = resolved.targetMeta;
+      } else {
+        job.attribution = resolved;
+      }
       if (!hold.done && !stopped) toHelper(job, buildStartRequestCmd(job));
     }).catch(() => {});
 

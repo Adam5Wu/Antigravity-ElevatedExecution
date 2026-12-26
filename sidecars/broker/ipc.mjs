@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { sanitizeSourceMeta, sanitizeTargetMeta, resolveAttribution } from './attribution.mjs';
+import { sanitizeSourceMeta, sanitizeTargetMeta, resolveAttribution, resolveTargetAttribution } from './attribution.mjs';
 import { createJob, preflightFailureBody } from './jobs.mjs';
 import { createHelperTransport } from './helperProc.mjs';
 
@@ -11,14 +11,18 @@ const MAX_IPC_BODY_BYTES = 11 * 1024 * 1024;
 
 const VALID_MODES = new Set(['ScriptBlock', 'ScriptText', 'ScriptFile', 'FilePath']);
 const VALID_ENCODINGS = new Set(['auto', 'utf8', 'oem', 'utf16']);
+const CALLER_PLUGIN_RE = /^[a-z0-9-]+$/;
 
 const isNonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
 
 // Pure validation of the decoded IPC payload.
-// Returns { error: { status, message } } or { value: { mode, reason, script, workDir, args, encoding, normalWindow } }.
+// Returns { error: { status, message } } or { value: { protocolVersion, mode, reason, script, workDir, args, encoding, normalWindow, callerPlugin } }.
 export function validatePayload(p) {
   const bad = (message, status = 400) => ({ error: { status, message } });
   if (!p || typeof p !== 'object' || Array.isArray(p)) return bad('Payload must be a JSON object');
+  if (p.protocolVersion !== undefined && p.protocolVersion !== null && p.protocolVersion !== 1) {
+    return bad('protocolVersion must be 1');
+  }
   if (!VALID_MODES.has(p.mode)) return bad('mode must be one of ScriptBlock, ScriptText, ScriptFile, FilePath');
   if (!isNonEmptyString(p.reason)) return bad('reason must be a non-empty string');
   if (typeof p.script !== 'string') return bad('script must be a string');
@@ -31,8 +35,17 @@ export function validatePayload(p) {
   const encoding = p.encoding === undefined || p.encoding === null || p.encoding === '' ? 'auto' : String(p.encoding);
   if (!VALID_ENCODINGS.has(encoding)) return bad('encoding must be one of auto, utf8, oem, utf16');
 
+  let callerPlugin = '';
+  if (p.callerPlugin !== undefined && p.callerPlugin !== null && p.callerPlugin !== '') {
+    if (typeof p.callerPlugin !== 'string' || !CALLER_PLUGIN_RE.test(p.callerPlugin)) {
+      return bad('callerPlugin must match ^[a-z0-9-]+$');
+    }
+    callerPlugin = p.callerPlugin;
+  }
+
   return {
     value: {
+      protocolVersion: 1,
       mode: p.mode,
       reason: p.reason.trim(),
       script: p.script,
@@ -40,6 +53,7 @@ export function validatePayload(p) {
       args: hasArgs ? p.args : [],
       encoding,
       normalWindow: Boolean(p.normalWindow),
+      callerPlugin,
     },
   };
 }
@@ -60,6 +74,8 @@ export function createIpcServer({
   cacheDir,
   getClick1TimeoutSeconds,
   preflightTimeoutMs,
+  verifyAuthenticode,
+  logger = console,
 }) {
   const transport = helperTransport || createHelperTransport({
     helperPath,
@@ -85,7 +101,10 @@ export function createIpcServer({
     const checked = validatePayload(payload);
     if (checked.error) return sendBad(checked.error.status, checked.error.message);
     const fields = checked.value;
-    fields.targetMeta = sanitizeTargetMeta(payload.targetMeta);
+
+    const sanitizedTargetMeta =
+      fields.mode === 'ScriptFile' || fields.mode === 'FilePath' ? sanitizeTargetMeta(payload.targetMeta) : null;
+    fields.targetMeta = null;
 
     const manifestBuf = Buffer.from(
       JSON.stringify({ script: fields.script, args: fields.args, workDir: fields.workDir, encoding: fields.encoding }),
@@ -93,7 +112,16 @@ export function createIpcServer({
     );
     if (manifestBuf.length > MAX_MANIFEST_BYTES) return sendBad(413, 'Serialized manifest exceeds 10 MiB limit');
 
-    const attributionPromise = resolveAttribution(sanitizeSourceMeta(payload.sourceMeta), fields.workDir);
+    const resolvedMetaPromise = Promise.all([
+      resolveAttribution(sanitizeSourceMeta(payload.sourceMeta), fields.workDir, {
+        callerPlugin: fields.callerPlugin,
+      }),
+      resolveTargetAttribution({
+        mode: fields.mode,
+        targetMeta: sanitizedTargetMeta,
+        verifyAuthenticode,
+      }),
+    ]).then(([attribution, targetMeta]) => ({ attribution, targetMeta }));
 
     const stageJob = (extra) => {
       const requestId = `req-${crypto.randomBytes(6).toString('hex')}`;
@@ -124,24 +152,28 @@ export function createIpcServer({
         startedAt: new Date().toISOString(),
         click1TimeoutSeconds: timeoutSec,
       });
-      const pending = jobs.preflightIdle(job, attributionPromise);
+      const pending = jobs.preflightIdle(job, resolvedMetaPromise);
       ctx.cancelWait = pending.cancel;
       const pf = await pending.result;
       ctx.cancelWait = null;
 
       let failure = pf.ok ? null : pf;
       if (!failure) {
-        job.attribution ??= await attributionPromise;
+        const resolved = await resolvedMetaPromise;
+        job.attribution ??= resolved.attribution;
+        if (!job.targetMeta) job.targetMeta = resolved.targetMeta;
         if (gone()) {
           failure = { ok: false, code: 'E_PREFLIGHT_TIMEOUT', exitCode: 1203, detail: 'Broker shutting down' };
         }
       }
       if (failure) {
+        logger?.warn?.(`[broker] IPC preflight failed (${job.requestId}): ${failure.code} ${failure.detail}`);
         jobs.abandonIdle(job);
         if (!socketClosed()) sendJson(res, 409, preflightFailureBody(failure));
         return;
       }
       ctx.job = job;
+      logger?.info?.(`[broker] IPC request accepted idle (${job.requestId}, mode=${job.mode})`);
       jobs.promoteIdle(job, res);
       return;
     }
@@ -149,12 +181,16 @@ export function createIpcServer({
     // Busy: standalone pre-flight first, then queue.
     const pf = await transport.runPreflightOnly(preflightTimeoutMs);
     if (gone()) return;
-    if (!pf.ok) return sendJson(res, 409, preflightFailureBody(pf));
-    const attribution = await attributionPromise;
+    if (!pf.ok) {
+      logger?.warn?.(`[broker] IPC preflight failed (busy): ${pf.code} ${pf.detail}`);
+      return sendJson(res, 409, preflightFailureBody(pf));
+    }
+    const { attribution, targetMeta } = await resolvedMetaPromise;
     if (gone()) return;
 
-    const job = stageJob({ attribution });
+    const job = stageJob({ attribution, targetMeta });
     ctx.job = job;
+    logger?.info?.(`[broker] IPC request queued (${job.requestId}, mode=${job.mode})`);
     jobs.admit(job, res);
   }
 
@@ -199,7 +235,8 @@ export function createIpcServer({
 
     req.on('end', () => {
       if (ctx.aborted || ctx.resClosed || res.destroyed || res.writableEnded || jobs.stopped) return;
-      handleArrival(req, res, ctx, body).catch(() => {
+      handleArrival(req, res, ctx, body).catch((err) => {
+        logger?.error?.('[broker] IPC handler error:', err?.message || err);
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'internal_error' });
       });
     });

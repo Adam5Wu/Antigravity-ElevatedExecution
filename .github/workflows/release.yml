@@ -1,0 +1,16 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: Adam5Wu/Antigravity-PluginCommon/.github/workflows/plugin-release.yml@dev
+    with:
+      plugin_id: elevated-exec
+      eslint_targets: '.'

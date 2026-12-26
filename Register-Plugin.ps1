@@ -21,7 +21,10 @@ param(
     [string]$PluginRoot = (Join-Path $HOME '.gemini\config\plugins\elevated-exec'),
 
     [Parameter(Mandatory = $false)]
-    [switch]$LinkSource
+    [switch]$LinkSource,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -34,76 +37,92 @@ if ($srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [System.StringC
     return
 }
 
-# The single bundle list. Every sidecars\broker\*.mjs is picked up by the glob below, so adding a broker
-# module needs no edit here; list any other new payload file in $bundle.
-$bundle = @(
-    'plugin.json', 'README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg',
+$mirrorHelper = Join-Path $srcRoot 'shared\ps\Mirror-PluginFiles.ps1'
+if (-not [System.IO.File]::Exists($mirrorHelper)) {
+    throw "Required shared mirror helper not found: $mirrorHelper"
+}
+. $mirrorHelper
+
+Assert-SafePluginRoot -PluginRoot $regDir -ExpectedPluginId 'elevated-exec' -AllowForce:$Force
+
+$bundle = New-Object 'System.Collections.Generic.List[string]'
+foreach ($rel in @(
+    'plugin.json',
+    'README.md',
+    'CHANGELOG.md',
+    'LICENSE',
+    'assets\logo.svg',
     'tools\Invoke-Elevated.ps1',
     'skills\elevated-execution\SKILL.md'
-)
-$optional = @('README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg')
+)) {
+    [void]$bundle.Add($rel)
+}
+
+$optional = @('README.md', 'CHANGELOG.md')
 $docsDir = Join-Path $srcRoot 'docs'
 if ([System.IO.Directory]::Exists($docsDir)) {
-    $docFiles = @(Get-ChildItem -LiteralPath $docsDir -Filter '*.md' -File | ForEach-Object { "docs\$($_.Name)" })
-    $bundle += $docFiles
-    $optional += $docFiles
-}
-$brokerBundle = @('package.json', 'broker_helper.ps1', 'index.html', 'styles.css', 'app.js') |
-    ForEach-Object { "sidecars\broker\$_" }
-$brokerBundle += @(Get-ChildItem -LiteralPath (Join-Path $srcRoot 'sidecars\broker') -Filter '*.mjs' -File | ForEach-Object { "sidecars\broker\$($_.Name)" })
-$helperCsDir = Join-Path $srcRoot 'sidecars\broker\helper'
-if (-not [System.IO.Directory]::Exists($helperCsDir)) {
-    throw "Required helper C# source directory not found: $helperCsDir"
-}
-$helperCsFiles = @(Get-ChildItem -LiteralPath $helperCsDir -Filter '*.cs' -File | Where-Object { $_.Extension -ieq '.cs' } | ForEach-Object { "sidecars\broker\helper\$($_.Name)" })
-if ($helperCsFiles.Count -eq 0) {
-    throw "No helper C# source files found in: $helperCsDir"
-}
-$brokerBundle += $helperCsFiles
-
-# -LinkSource runs the broker straight from this checkout, so none of it is copied.
-if (-not $LinkSource) { $bundle += $brokerBundle }
-
-foreach ($rel in $bundle) {
-    if ($optional -notcontains $rel -and -not [System.IO.File]::Exists((Join-Path $srcRoot $rel))) {
-        throw "Required plugin source file not found: $(Join-Path $srcRoot $rel)"
+    foreach ($df in @(Get-ChildItem -LiteralPath $docsDir -File | Where-Object { $_.Extension -in @('.md', '.json') })) {
+        [void]$bundle.Add("docs\$($df.Name)")
     }
-}
-if ($LinkSource -and -not [System.IO.File]::Exists((Join-Path $srcRoot 'sidecars\broker\main.mjs'))) {
-    throw "Required plugin source file not found: $(Join-Path $srcRoot 'sidecars\broker\main.mjs')"
 }
 
 $sidecarRel = 'sidecars\broker\sidecar.json'
-$copied = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$copied.Add($sidecarRel) | Out-Null
-foreach ($rel in $bundle) {
-    $src = Join-Path $srcRoot $rel
-    if (-not [System.IO.File]::Exists($src)) { continue }
-    $dst = Join-Path $regDir $rel
-    New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
-    Copy-Item -LiteralPath $src -Destination $dst -Force
-    $copied.Add($rel) | Out-Null
+if (-not $LinkSource) {
+    foreach ($rel in @(
+        'sidecars\broker\package.json',
+        'sidecars\broker\broker_helper.ps1',
+        'sidecars\broker\index.html',
+        'sidecars\broker\styles.css',
+        'sidecars\broker\app.js',
+        'shared\js\sidecarBootstrap.mjs',
+        'shared\js\dataDir.mjs',
+        'shared\ui\twoClickArm.js'
+    )) {
+        [void]$bundle.Add($rel)
+    }
+    foreach ($mjs in @(Get-ChildItem -LiteralPath (Join-Path $srcRoot 'sidecars\broker') -Filter '*.mjs' -File)) {
+        [void]$bundle.Add("sidecars\broker\$($mjs.Name)")
+    }
+    $uiDir = Join-Path $srcRoot 'sidecars\broker\ui'
+    if ([System.IO.Directory]::Exists($uiDir)) {
+        foreach ($uiJs in @(Get-ChildItem -LiteralPath $uiDir -Filter '*.js' -File)) {
+            [void]$bundle.Add("sidecars\broker\ui\$($uiJs.Name)")
+        }
+    }
+    $helperCsDir = Join-Path $srcRoot 'sidecars\broker\helper'
+    if (-not [System.IO.Directory]::Exists($helperCsDir)) {
+        throw "Required helper C# source directory not found: $helperCsDir"
+    }
+    $helperCsFiles = @(Get-ChildItem -LiteralPath $helperCsDir -Filter '*.cs' -File | Where-Object { $_.Extension -ieq '.cs' })
+    if ($helperCsFiles.Count -eq 0) {
+        throw "No helper C# source files found in: $helperCsDir"
+    }
+    foreach ($cs in $helperCsFiles) {
+        [void]$bundle.Add("sidecars\broker\helper\$($cs.Name)")
+    }
+}
+elseif (-not [System.IO.File]::Exists((Join-Path $srcRoot 'sidecars\broker\main.mjs'))) {
+    throw "Required plugin source file not found: $(Join-Path $srcRoot 'sidecars\broker\main.mjs')"
 }
 
-# Remove files left behind by earlier bundles (renamed/deleted sources, old screenshots, link-mode leftovers).
-foreach ($managed in @('assets', 'docs', 'tools', 'skills\elevated-execution', 'sidecars\broker')) {
-    $dir = Join-Path $regDir $managed
-    if (-not [System.IO.Directory]::Exists($dir)) { continue }
-    foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -File)) {
-        if (-not $copied.Contains($f.FullName.Substring($regDir.Length).TrimStart('\'))) {
-            Remove-Item -LiteralPath $f.FullName -Force
-        }
-    }
-    $subDirs = @(Get-ChildItem -LiteralPath $dir -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending)
-    foreach ($sd in $subDirs) {
-        if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
-            @($sd.GetFileSystemInfos()).Count -eq 0) {
-            [System.IO.Directory]::Delete($sd.FullName, $false)
-        }
-    }
+$pruneDirs = @('assets', 'docs', 'tools', 'skills\elevated-execution', 'sidecars\broker')
+if (-not $LinkSource) {
+    $pruneDirs += 'shared'
 }
+
+$null = Sync-PluginBundleFiles `
+    -SourceRoot $srcRoot `
+    -DestRoot $regDir `
+    -BundleFiles $bundle.ToArray() `
+    -OptionalFiles $optional `
+    -PruneDirs $pruneDirs `
+    -PreserveDestRelPaths @($sidecarRel)
 
 if ($LinkSource) {
+    $regSharedDir = Join-Path $regDir 'shared'
+    if (Test-Path -LiteralPath $regSharedDir) {
+        Remove-DirectoryReparseSafe -Path $regSharedDir
+    }
     $sidecarArgs = @(($srcRoot -replace '\\', '/') + '/sidecars/broker/main.mjs')
     $targetDesc = "$($sidecarArgs[0]) (linked)"
 }
@@ -114,7 +133,8 @@ else {
 
 # sidecar.json = source manifest (all keys preserved) + args + sync stamp, replaced atomically because the
 # running sidecar may restart on change.
-$sidecar = [System.IO.File]::ReadAllText((Join-Path $srcRoot $sidecarRel), (New-Object System.Text.UTF8Encoding($false, $true))) | ConvertFrom-Json
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+$sidecar = [System.IO.File]::ReadAllText((Join-Path $srcRoot $sidecarRel), $utf8Strict) | ConvertFrom-Json
 $sidecar | Add-Member -NotePropertyName args -NotePropertyValue $sidecarArgs -Force
 if (-not $sidecar.PSObject.Properties['env'] -or $null -eq $sidecar.env) {
     $sidecar | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{}) -Force
@@ -122,8 +142,23 @@ if (-not $sidecar.PSObject.Properties['env'] -or $null -eq $sidecar.env) {
 $sidecar.env | Add-Member -NotePropertyName ELEVATED_EXEC_SYNCED_AT -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
 
 $regSidecarPath = Join-Path $regDir $sidecarRel
-New-Item -ItemType Directory -Path (Split-Path -Parent $regSidecarPath) -Force | Out-Null
-$tempSidecar = "$regSidecarPath.tmp"
-[System.IO.File]::WriteAllText($tempSidecar, ($sidecar | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
-Move-Item -LiteralPath $tempSidecar -Destination $regSidecarPath -Force
+Write-TextAtomicUtf8NoBom -Path $regSidecarPath -Content ($sidecar | ConvertTo-Json -Depth 8)
+
+$requiredVerify = @('plugin.json', 'LICENSE', 'assets\logo.svg', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', $sidecarRel)
+if (-not $LinkSource) {
+    $requiredVerify += @(
+        'sidecars\broker\main.mjs',
+        'sidecars\broker\app.js',
+        'sidecars\broker\ui\twoClick.js',
+        'shared\js\sidecarBootstrap.mjs',
+        'shared\js\dataDir.mjs',
+        'shared\ui\twoClickArm.js'
+    )
+}
+$null = Test-PluginRegisteredLayout `
+    -PluginRoot $regDir `
+    -RequiredRelPaths $requiredVerify `
+    -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png') `
+    -ThrowOnFailure
+
 Write-Host "Registered plugin 'elevated-exec' -> $targetDesc" -ForegroundColor Green

@@ -15,6 +15,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
+    $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
+    if (-not [string]::IsNullOrWhiteSpace($resolvedNode)) { $AgyNodePath = $resolvedNode }
+}
 
 $cliPath = Join-Path $RepoRoot 'tools\Invoke-Elevated.ps1'
 Import-ScriptFunctions -Path $cliPath -Name @(

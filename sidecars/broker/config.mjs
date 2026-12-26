@@ -1,14 +1,10 @@
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { resolveOwnSidecarDataDir } from '../../shared/js/dataDir.mjs';
 
 const DEFAULT_SECONDS = 300;
 
 export function resolveDataDir() {
-  const explicit = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR?.trim();
-  if (explicit) return path.resolve(explicit);
-  const appDataRoot = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || path.join(os.homedir(), '.gemini', 'antigravity');
-  return path.join(appDataRoot, 'sidecar_data', 'elevated-exec', 'broker', 'data');
+  return resolveOwnSidecarDataDir({ pluginId: 'elevated-exec', sidecarName: 'broker' });
 }
 
 // Integer 0..86400 (number or digit string), else null.

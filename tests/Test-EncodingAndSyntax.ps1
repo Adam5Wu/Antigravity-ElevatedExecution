@@ -14,6 +14,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
+    $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
+    if (-not [string]::IsNullOrWhiteSpace($resolvedNode)) { $AgyNodePath = $resolvedNode }
+}
 
 $binaryExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.dll', '.exe')
 
@@ -119,7 +124,15 @@ function Get-RepoTextFiles {
     try { $rel = @(& git -C $RepoRoot ls-files --cached --others --exclude-standard 2>$null) }
     finally { $ErrorActionPreference = $prevEap }
     if ($LASTEXITCODE -ne 0 -or $rel.Count -eq 0) { throw "git ls-files failed in $RepoRoot" }
-    $rel | Sort-Object -Unique | ForEach-Object { Join-Path $RepoRoot ($_ -replace '/', '\') } |
+    $rel | Sort-Object -Unique |
+        Where-Object {
+            ($_ -ne 'shared') -and
+            (-not ($_ -like 'shared/*')) -and
+            (-not ($_ -like 'shared\*')) -and
+            (-not ($_ -like 'dist/*')) -and
+            (-not ($_ -like 'dist\*'))
+        } |
+        ForEach-Object { Join-Path $RepoRoot ($_ -replace '/', '\') } |
         Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and ([System.IO.Path]::GetExtension($_).ToLowerInvariant() -notin $binaryExtensions) }
 }
 
@@ -127,7 +140,8 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs 
     $files = @(Get-RepoTextFiles)
     $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
         'sidecars\broker\broker_helper.ps1', 'sidecars\broker\helper\Program.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
-        'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
+        'eslint.config.mjs', 'docs\IPC.md', 'docs\ipc-requests.v1.schema.json',
+        'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
     foreach ($r in $required) {
         if ($files -notcontains (Join-Path $RepoRoot $r)) { throw "Scan did not include required file: $r" }
     }
@@ -147,7 +161,7 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs 
         }
     }
     if ($jsFiles.Count -gt 0) {
-        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8'));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');if(p.toLowerCase().endsWith('.mjs'))new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
+        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8'));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');const low=p.toLowerCase();const isEsm=low.endsWith('.mjs')||/[\\/]sidecars[\\/]broker[\\/]/.test(low);if(isEsm)new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
         $filesJson = ConvertTo-Json -InputObject @($jsFiles.ToArray()) -Compress
         $nr = Invoke-NodeCommand -Arguments @('--experimental-vm-modules', '--no-warnings', '-e', $vmCheckJs) -StdIn $filesJson -TimeoutMs 30000
         if ($nr.ExitCode -ne 0) {
@@ -181,6 +195,9 @@ Invoke-TestCase -Id 'A1-REPO-02' -Name 'Repo plugin.json, sidecar.json, and pack
     }
     if ($pkg.version -cne $plugin.version) {
         throw "package.json version ($($pkg.version)) does not match plugin.json version ($($plugin.version))"
+    }
+    if (-not $plugin.PSObject.Properties['repository'] -or [string]$plugin.repository -notmatch '^https://github\.com/Adam5Wu/Antigravity-ElevatedExecution') {
+        throw "plugin.json missing valid repository URL: $($plugin.repository)"
     }
     'Verified plugin.json, sidecar.json, and package.json schemas'
 }

@@ -11,87 +11,79 @@ description: >-
 
 # Elevated Execution (`elevated-exec`)
 
-Canonical agent CLI manual for running rare Administrator-only commands on Windows via the `elevated-exec` Antigravity sidecar plugin (`WinSta0\Default`) and two-click UAC flow.
-
-For overview, internals, and security details, see [README.md](../../README.md), [ARCHITECTURE.md](../../docs/ARCHITECTURE.md), and [SECURITY.md](../../docs/SECURITY.md).
+Canonical agent instructions for running rare Administrator-only commands on Windows via the `elevated-exec` Antigravity sidecar plugin (`WinSta0\Default`) and two-click UAC flow. For architecture, packaging, testing, and full IPC schema details, see [README.md](../../README.md), [ARCHITECTURE.md](../../docs/ARCHITECTURE.md), [SECURITY.md](../../docs/SECURITY.md), and [IPC.md](../../docs/IPC.md).
 
 ---
 
-## 1. Scope & Hard Rules
+## 1. Scope and Hard Rules
 
-- **Non-elevated by default**: Routine user-space development (package managers, Git/GitHub, language toolchains, builds) must stay strictly non-elevated.
-- **Rare OS-level exceptions only**: Drivers, Windows services, `HKLM`, Windows Firewall, `C:\Program Files\`, and `C:\ProgramData\`.
-- **Never run raw `Start-Process -Verb RunAs` in `run_command`**: `run_command` executes on hidden `WinSta0\exebox-*` desktops where UAC renders invisibly and hangs.
-- **Never auto-retry on denial (`1223`)**: Stop immediately on `DENIED_CLICK1` or `DENIED_UAC`, report what was denied, and ask the user how to proceed.
+- **Non-elevated by default**: Keep routine development (Scoop, Git/GitHub, language toolchains, builds) strictly non-elevated.
+- **Rare OS-level exceptions only**: Drivers, Windows services, HKLM registry hives, Windows Firewall, Program Files, and ProgramData.
+- **Never invoke `Start-Process -Verb RunAs` in `run_command`**: Agent commands execute on hidden `WinSta0\exebox-*` desktops where UAC renders invisibly and hangs.
+- **Never auto-retry on denial (exit 1223)**: Stop immediately on `DENIED_CLICK1` or `DENIED_UAC`, report what was denied, and ask the user how to proceed.
 
 ---
 
-## 2. Open the Side Panel
+## 2. Opening the Side Panel and Data Directory Rule
 
-To surface a clickable pill in chat that opens or toggles the **Elevated Execution** Auxiliary Side Pane *(only emit when the plugin is enabled and running)*:
+Surface a clickable chat link to open the **Elevated Execution** Auxiliary Side Pane *(only emit when the plugin is enabled and running)*:
 
 ```markdown
 [Elevated Execution](sidecar://elevated-exec/broker/)
 ```
 
+**Broker `runtime.json` resolution**: Always resolve the broker data root from `ANTIGRAVITY_APP_DATA_DIR` first, falling back to `ANTIGRAVITY_EXECUTABLE_DATA_DIR`, and then `$HOME\.gemini\antigravity`:
+
+`<dataRoot>\sidecar_data\elevated-exec\broker\data\runtime.json`
+
+`Invoke-Elevated.ps1` applies this precedence automatically; peer plugins calling `POST /ipc/requests` must use the shared resolver in `shared/js/elevatedClient.mjs` / `shared/js/dataDir.mjs` rather than hardcoding `$HOME\.gemini\antigravity`.
+
 ---
 
-## 3. How to Invoke
+## 3. Invoking `Invoke-Elevated.ps1`
 
-Invoke the bundled validating CLI directly inside the registered plugin directory (no shim):
-
-```powershell
-& "$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1" ...
-```
-
-All 4 parameter sets require **`-Reason`** (shown in Click 1, Side Panel, and audit history) and accept optional `-WorkDir <path>`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`; only needed for non-UTF-8 output — `auto` handles UTF-8, the active Windows system OEM code page such as CP936 on zh-CN, and UTF-16LE), and `-NormalWindow`. Use **`-ArgumentList`** (not `-Args`); there is no `-NoWait`.
-
-| Mode | Required Flag | Notes |
-| :--- | :--- | :--- |
-| `ScriptBlock` *(default)* | `-ScriptBlock { ... }` | Sends literal source text — **no** outer variable or `$using:` capture. |
-| `ScriptText` | `-ScriptText "..."` | Explicit inline script string. |
-| `ScriptFile` | `-ScriptFile <path.ps1>` | Must be **self-contained** (no relative `$PSScriptRoot` dot-sourcing). Accepts `-ArgumentList`. UTF-8 BOM or BOM-less UTF-8 (`-Encoding oem` for the active Windows system OEM code page, e.g., CP936 on zh-CN). |
-| `FilePath` | `-FilePath <target>` | Convenience wrapper for `.exe`, `.com`, `.msc`, `.cpl`, `.msi` only (`.ps1` → use `-ScriptFile`; `.bat`/`.cmd`/`.lnk`/UNC/device/URI rejected `1206`). Accepts `-ArgumentList`. Unqualified names resolve strictly from `System32` / `HKLM PATH` with allowlisted extensions only. |
+Run the validating CLI directly inside the registered plugin folder:
 
 ```powershell
-# Inline commands (always propagate native exit code)
 & "$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1" `
     -ScriptBlock { sc.exe query Appinfo; exit $LASTEXITCODE } `
     -Reason "Inspect Appinfo service status"
-
-# Direct executable (or self-contained -ScriptFile) with arguments
-& "$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1" `
-    -FilePath "whoami.exe" -ArgumentList @("/groups") `
-    -Reason "Verify High-IL token groups"
 ```
 
----
+All parameter sets require `-Reason`, accept optional `-WorkDir`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`), `-ArgumentList`, and `-NormalWindow` (there is no `-NoWait`). Supported modes:
 
-## 4. `run_command` & PowerShell 5.1 Rules
+- **ScriptBlock (default)**: Sends literal source text — no outer variable capture or `$using:`.
+- **ScriptText**: Explicit inline PowerShell script string.
+- **ScriptFile**: Self-contained `.ps1` file (no relative dot-sourcing; broker verifies Authenticode on-disk).
+- **FilePath**: Convenience wrapper strictly for `.exe`, `.com`, `.msc`, `.cpl`, and `.msi` (unqualified names resolve only from System32 and HKLM PATH; UNC/device/URI and script files like `.bat`/`.ps1` are rejected with 1206).
 
-- **Reactive wakeup (`WaitMsBeforeAsync = 5000`)**: Briefly pre-announce the request in chat, then run `Invoke-Elevated.ps1` with `WaitMsBeforeAsync = 5000` (never `IsDaemon = true`).
-  - Pre-flight (~0.8–0.9 s with the precompiled `AgentElevation.Helper.<sha16>.exe` fast path, or ~6 s warm PowerShell fallback; `8 s` hard limit, `1203` on timeout) fails synchronously on `1202`, `1203`, `1204`, or `1206`.
-  - Valid requests print `ELEVATION_PENDING: <requestId>` and background at `5 s`. Tell the user Click 1 + UAC awaits on their desktop or in [Elevated Execution](sidecar://elevated-exec/broker/) and **end your turn without polling** — Antigravity wakes you reactively on completion, denial, or timeout.
-- **Exit codes**: Always end elevated scripts calling native EXEs with `exit $LASTEXITCODE`.
-- **`CONOUT$` prompts**: `Read-Host`, `Read-Host -AsSecureString`, and `-Confirm` bypass stdout/stderr; instruct the user to restore the minimized taskbar PowerShell window to reply.
-- **Native UTF-8 output**: Never capture UTF-8 native EXE output into a PS 5.1 variable (`$x = netsh.exe ...` decodes as the active Windows system OEM code page, e.g., CP936 on zh-CN); let it stream directly to stdout.
-- **Disconnect behavior**: Cancelling while `QUEUED` / `AWAITING_CLICK1` / `AWAITING_UAC` aborts pre-execution (`1201`). Cancelling while `RUNNING` detaches safely so OS changes finish cleanly; use Side Panel **`Kill Process Tree`** to terminate (`1207`).
+See [README.md](../../README.md) for additional CLI invocation examples and parameter details.
 
 ---
 
-## 5. Exit Codes & Quick Troubleshooting
+## 4. `run_command` and PowerShell 5.1 Rules
 
-Every run ends with `[elevated-exec] OUTCOME=<OUTCOME> EXIT=<int32>`:
+- **Reactive wakeup (`WaitMsBeforeAsync = 5000`)**: Briefly explain the request to the user, then launch `Invoke-Elevated.ps1` with `WaitMsBeforeAsync = 5000` (never `IsDaemon = true`).
+  - Pre-flight fails synchronously on exits 1202, 1203, 1204, or 1206.
+  - Valid requests print `ELEVATION_PENDING: <requestId>` and background at 5 s. Tell the user confirmation awaits on their desktop or in the Side Pane and **end your turn without polling** — Antigravity wakes you reactively on completion, denial, or timeout.
+- **Propagate native exit codes**: Always terminate elevated scripts calling native tools with `exit $LASTEXITCODE`.
+- **Interactive `CONOUT$` prompts**: `Read-Host` and `-Confirm` bypass stdout/stderr; remind the user to restore the minimized PowerShell taskbar window if prompted.
+- **UTF-8 native output**: Never capture UTF-8 native EXE stdout into a PowerShell 5.1 variable (which decodes via the OEM code page); let output stream directly.
+- **Disconnect behavior**: Disconnecting while queued or awaiting confirmation aborts execution (1201). Disconnecting while running detaches cleanly; use **Kill Process Tree** in the Side Pane to abort a running job tree (1207).
 
-| Exit | Outcome | Meaning / Action |
-| :--- | :--- | :--- |
-| `0` *(or child)* | `COMPLETED` | Finished; `EXIT` is the child's exact `Int32` exit code. |
-| `1201` | `CANCELLED` | Cancelled before execution. |
-| `1202` | `SESSION_NOT_INTERACTIVE` | Desktop locked (`Win+L`), disconnected, or Secure Desktop active — ask user to unlock `WinSta0\Default`. |
-| `1203` | `SIDECAR_UNAVAILABLE` | Sidecar stopped, `runtime.json` stale, or pre-flight timed out (`8 s`) — confirm plugin is enabled or run `Register-Plugin.ps1` (non-elevated). |
-| `1204` | `RUNNER_INVALID` / `RUNNER_PRECONNECT_EXIT` | Runner outdated/incomplete, ACL/protocol check failed, or pre-connect exit — re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`. |
-| `1205` | `SHA256_MISMATCH` | Frozen manifest SHA-256 verification failed in runner. |
-| `1206` | `INVALID_ARGS` | Bad parameter, disallowed `-FilePath` type/UNC/device/URI path, or invalid UTF-8 script. |
-| `1207` | `KILLED` | Terminated via Side Panel **`Kill Process Tree`**. |
-| `1223` | `DENIED_CLICK1` / `DENIED_UAC` | User denied Click 1 or UAC — **do not retry automatically**. |
-| `1460` | `TIMEOUT_CLICK1` | Click-1 countdown expired before approval. |
+---
+
+## 5. Exit Codes Quick Reference
+
+Every run concludes with `[elevated-exec] OUTCOME=<OUTCOME> EXIT=<int32>`:
+
+- **0 / child Int32 (`COMPLETED`)**: Command finished with exact child exit code.
+- **1201 (`CANCELLED`)**: Cancelled before High-IL execution.
+- **1202 (`SESSION_NOT_INTERACTIVE`)**: Session locked, disconnected, or Secure Desktop active — ask the user to unlock `WinSta0\Default`.
+- **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
+- **1204 (`RUNNER_INVALID`)**: Runner incomplete, ACL/reparse error, or pre-connect failure — re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
+- **1205 (`SHA256_MISMATCH`)**: Manifest checksum mismatch inside runner.
+- **1206 (`INVALID_ARGS`)**: Bad parameter, disallowed target path/extension, or invalid UTF-8 input.
+- **1207 (`KILLED`)**: Terminated via Side Pane **Kill Process Tree**.
+- **1223 (`DENIED_CLICK1` / `DENIED_UAC`)**: Denied by user — **never auto-retry**.
+- **1460 (`TIMEOUT_CLICK1`)**: Click-1 countdown expired before approval.

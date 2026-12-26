@@ -15,6 +15,8 @@ namespace AgentElevation
     public sealed class BrokerRequestData
     {
         public string RequestId = string.Empty;
+        public string Mode = string.Empty;
+        public string CallerPlugin = string.Empty;
         public string RunnerPath = PreflightNative.DefaultRunnerPath;
         public string ManifestFile = string.Empty;
         public string ManifestSha256 = string.Empty;
@@ -716,6 +718,8 @@ namespace AgentElevation
         {
             BrokerRequestData r = new BrokerRequestData();
             r.RequestId = GetDictString(msg, "requestId");
+            r.Mode = GetDictString(msg, "mode");
+            r.CallerPlugin = GetDictString(msg, "callerPlugin");
             string rp = GetDictString(msg, "runnerPath");
             if (!string.IsNullOrEmpty(rp)) r.RunnerPath = rp;
             r.ManifestFile = GetDictString(msg, "manifestFile");
@@ -761,6 +765,7 @@ namespace AgentElevation
                 r.ConversationId = GetDictString(attr, "conversationId");
                 r.StepIndex = GetDictString(attr, "stepIndex");
                 r.ToolCallId = GetDictString(attr, "toolCallId");
+                if (string.IsNullOrEmpty(r.CallerPlugin)) r.CallerPlugin = GetDictString(attr, "callerPlugin");
             }
             return r;
         }

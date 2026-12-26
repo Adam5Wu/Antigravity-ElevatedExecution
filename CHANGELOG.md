@@ -1,29 +1,42 @@
 # Changelog (`Antigravity-ElevatedExecution`)
 
-## v1.2.0
-
-### Highlights
-- **Modular Helper & Program Files `.exe` Fast Path**: Split the monolithic C# broker helper into 9 cohesive files under `sidecars/broker/helper/*.cs`, compiled into a single assembly via `CSharpCodeProvider.CompileAssemblyFromSource` using deterministic ordinal-lowercase multi-file `<sha16>` hashing. Added `Install-HelperExecutable` in `Install-ElevationRunner.ps1` to deploy `C:\Program Files\AgentElevation\AgentElevation.Helper.<sha16>.exe` (with running-EXE lock safety, raw-SID ACL checks, `-WhatIf`, and stale `.exe` pruning).
-- **Zero-Trust Helper Transport (`helperProc.mjs`)**: Added `createHelperTransport()` with per-dispatch `%ProgramFiles%` / `%ProgramW6432%` boundary and `lstatSync` / `realpathSync` non-reparse verification for `AgentElevation.Helper.<sha16>.exe` (~0.8–0.9 s warm pre-flight on non-NGEN hosts), automatic fallback to `broker_helper.ps1` on `ENOENT`/`ENOTDIR`, fail-closed `1204` on reparse/`EACCES`, and `-BuildCache` skip when the `.exe` is active.
-- **Zero-Dependency `PreflightNative` (`--preflight-only`)**: Removed `System.Web.Extensions` and `Regex` dependencies from `PreflightNative.cs`, added a pure char-by-char `runner.json` scanner (rejecting duplicate keys, invalid UTF-8, trailing data, and non-integer `protocol` tokens), and ensured `--preflight-only` exits `0` on valid JSON verdicts.
-- **Helper Cache Safety & PS 5.1 Performance**: Fixed silent cache poisoning in `Build-BrokerHelperCache` (`Assembly.Load` type check + `Move-Item -Force` race handling), avoided UTF-8 source decode on cache hits, removed the top-level `param(...)` block in `broker_helper.ps1` so dot-sourcing preserves caller variables, and removed PowerShell 5.1 `[Parameter(Mandatory=$true)][byte[]]` unrolling penalties.
-- **Dynamic System OEM Code Page (`-Encoding oem`)**: Harmonized `-Encoding oem` across `tools/Invoke-Elevated.ps1` (`HKLM\...\CodePage\OEMCP`) and `runner/RunnerNative.cs` (`GetOEMCP()` with single-byte short-circuit, exact CP936 scan, and `IsDBCSLeadByteEx` DBCS tail holdback), plus a `LineDecoder(..., oemCodePage)` overload.
-- **Broker & UI Polish**: Cached the `whoami.exe` SID lookup in `main.mjs`, completed `helperTransport` dependency injection across `main.mjs`/`jobs.mjs`/`reminder.mjs`/`ipc.mjs`, removed legacy Click-1 approval and audit-clearing UI action aliases (`400 Unknown action`), and unified audit-archival DOM/JS/CSS identifiers under `archive-audit` (`btn-archive-audit`).
-- **~10x Faster Programmatic Verification Suite**: Parallelized `tests/Run-ProgrammaticChecks.ps1` with upfront `AE_TEST_CACHE_DIR` warmup and a post-parallel SLA phase, added bounded concurrency pooling and in-process `helperTransport` mocking to `tests/Test-BrokerIpc.mjs`, batched `tests/Test-CliAndSubsystem.ps1` in-process, fixed `A6-REPO-02` by splitting `Click1Form`/`ReminderForm` into parallel `windowsHide: true` spawns, batched `.mjs`/`.js` syntax checks into a single `--experimental-vm-modules` Node invocation, and fixed the `Test-Decoder.ps1` 20 s dead-sleep/leaked-thread bug.
-
-### Documentation & Packaging
-- Resolved doc-vs-code drifts across `README.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `skills/elevated-execution/SKILL.md`, and script headers; added `CHANGELOG.md`; bumped `plugin.json` and `sidecars/broker/package.json` to `1.2.0` (`runner.json` remains `protocol: 2`).
+## [Unreleased]
 
 ---
 
-## v1.1.0
+## [2.0.0]
 
-- **Modularized Broker & Runner**: Split the monolithic broker into 12 focused `.mjs` modules (`sidecars/broker/*.mjs`), extracted C# helper logic and `runner/RunnerNative.cs`, added precompiled `AgentElevation.Runner.<sha16>.dll` caching and `runner.json` (`protocol: 2`), and added `docs/ARCHITECTURE.md` and `docs/SECURITY.md`.
-- **Gzip Audit Archives & Long-Poll Streaming**: Replaced PKZIP `.zip` archives with in-process `node:zlib` `.jsonl.gz` archives (`DATA_DIR\archives\audit-*.jsonl.gz`), replaced UI SSE with incremental `POST /api/stream` long-polling (`outputCursor`, `haveScriptFor`, `auditSeq`), and required 2-click `1.5 s` confirmation for **`Kill Process Tree`**.
-- **Direct CLI Invocation**: Removed the redundant `$HOME\Documents\AgentTooling\Invoke-Elevated.ps1` forwarding shim; callers invoke `$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1` directly.
+### Added
+- **Public `/ipc/requests` v1 Contract**: Published [docs/IPC.md](docs/IPC.md) and [docs/ipc-requests.v1.schema.json](docs/ipc-requests.v1.schema.json) defining `protocolVersion: 1`, `callerPlugin` (`^[a-z0-9-]+$`), request modes, bearer authentication via `runtime.json`, stability guarantees, and the canonical exit-code contract (`0`, `1201`-`1207`, `1223`, `1460`).
+- **Shared Tooling & CI Workflows (`shared/`)**: Mounted `Antigravity-PluginCommon` as a git submodule at `shared/`, added `eslint.config.mjs`, and added GitHub Actions CI (`windows-latest` static checks, `PSScriptAnalyzer`, ESLint, and `-CiOnly` programmatic verification) and release packaging workflows.
+- **Focused Test Sub-Suites & Contract Tests**: Split `Test-BrokerIpc.mjs` and `Test-ManifestAndSecurity.ps1` into targeted sub-suites (`Test-BrokerIpcCore.mjs`, `Test-BrokerAuditAndCache.mjs`, `Test-BrokerUi.mjs`, `Test-RunnerAndPackaging.ps1`, `Test-PreflightAndSecurity.ps1`, `Test-BrokerModals.ps1`) under `tests/Run-ProgrammaticChecks.ps1`, plus IPC v1 schema validation tests, fail-closed ACL tests, zero JSON `GET` route regression tests, neutral Click-1 `ScriptText` tests, and standalone release-zip unpacking verification (`A2-REPO-02`).
+
+### Changed
+- **Broker-Side Attribution (`Q6` / `Q7`)**: `sidecars/broker/ipc.mjs`, `attribution.mjs`, `BrokerEngine.cs`, and `Click1Dialog.cs` now verify Authenticode publisher signatures independently on-disk in the broker for `ScriptFile` and `FilePath` modes (ignoring client-supplied `targetMeta.publisher`), and render `ScriptText` and `ScriptBlock` requests as `"Unsigned script text, requested by <callerPlugin>"` using neutral foreground styling instead of signed-publisher colors.
+- **Fail-Closed Startup ACL Hardening**: `hardenDataDirAcls()` in `sidecars/broker/main.mjs` now throws on `whoami.exe` or `icacls.exe` errors before binding the IPC server or writing `runtime.json`. Adopted `shared/js/sidecarBootstrap.mjs` and `shared/js/dataDir.mjs` with structured `[broker]` diagnostics.
+- **Modular Side Pane Web UI**: Split `sidecars/broker/app.js` into modular ES files under `sidecars/broker/ui/` (`dom.js`, `theme.js`, `api.js`, `twoClick.js`, `output.js`, `audit.js`, `activeJob.js`), adopting `shared/ui/twoClickArm.js` (`TwoClickArmController`).
+- **Packaging & Installer Alignment**: Updated `Register-Plugin.ps1` (`-PluginRoot` / `-PluginDir`, `-Force`, `shared/ps/Mirror-PluginFiles.ps1`) to copy `LICENSE`, `docs/`, `sidecars/broker/ui/*.js`, and required `shared/` runtime helpers while excluding PNG screenshots, allowing standalone release zips to register cleanly without git or submodules. Updated `tools/Invoke-Elevated.ps1` to emit `protocolVersion: 1` and `callerPlugin: 'elevated-exec'`.
+- **Tightened Pre-Flight Tests & Real-Path SLA**: Tightened `A6-T2-09` and `A6-REPO-09` so `--preflight-only` on a missing runner requires `exitCode` in `@(1202, 1204)` (rejecting `0`), and added `A6-REPO-10` for real-path Program Files SLA checking (skipped when absent or under `-CiOnly`).
+- **Documentation & Manifests**: Aligned `README.md`, `CHANGELOG.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `skills/elevated-execution/SKILL.md` with `Antigravity-PluginCommon/DOCS_STYLE.md`; bumped `plugin.json` (adding `repository`) and `sidecars/broker/package.json` to `2.0.0`.
 
 ---
 
-## v1.0.0
+## [1.2.0]
+
+- **Modular Helper & Program Files `.exe` Fast Path**: Split the C# broker helper into 9 files under `sidecars/broker/helper/*.cs`, added `Install-HelperExecutable` (`C:\Program Files\AgentElevation\AgentElevation.Helper.<sha16>.exe`), and added non-reparse verification in `helperProc.mjs` with clean PowerShell fallback.
+- **Zero-Dependency `PreflightNative` (`--preflight-only`)**: Replaced `System.Web.Extensions` and regex parsing in `PreflightNative.cs` with a strict char-by-char `runner.json` scanner.
+- **Dynamic OEM Code Page (`-Encoding oem`)**: Harmonized system `OEMCP` detection across `tools/Invoke-Elevated.ps1` and `runner/RunnerNative.cs` (`LineDecoder`) with CP936 and DBCS lead-byte holdback.
+- **Broker, UI & Suite Optimization**: Parallelized `tests/Run-ProgrammaticChecks.ps1` with upfront cache warmup, consolidated STA WinForms probes, gzip audit archive unification (`archive-audit`), and cached `whoami.exe` SID lookups.
+
+---
+
+## [1.1.0]
+
+- **Modularized Broker & Runner**: Split broker modules, extracted `runner/RunnerNative.cs` with `AgentElevation.Runner.<sha16>.dll` caching and `runner.json` protocol 2, and added `docs/ARCHITECTURE.md` and `docs/SECURITY.md`.
+- **Gzip Audit Archives & Long-Poll Streaming**: Replaced archive creation with `node:zlib` `.jsonl.gz` files, switched Side Pane updates to `POST /api/stream` long-polling, and removed the redundant forwarding shim in `AgentTooling`.
+
+---
+
+## [1.0.0]
 
 - Initial release of `Antigravity-ElevatedExecution`: High-IL PowerShell 5.1 runner (`C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1`), Medium-IL Antigravity Sidecar Broker on `WinSta0\Default`, themed Click-1 and Queue Reminder WinForms modals, Auxiliary Side Pane UI, validating `Invoke-Elevated.ps1` CLI client, `elevated-execution` skill, and non-elevated programmatic verification suite.

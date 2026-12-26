@@ -1,12 +1,13 @@
 {
   "name": "elevated-exec",
   "displayName": "Elevated Execution",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Desktop- and RDP-accessible two-click UAC elevation broker, Auxiliary Side Pane inspector, and High-IL PowerShell 5.1 runner for Google Antigravity on Windows.",
   "author": {
     "name": "Zhenyu Wu",
     "url": "https://github.com/Adam5Wu"
   },
+  "repository": "https://github.com/Adam5Wu/Antigravity-ElevatedExecution",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Elevated Execution side panel",

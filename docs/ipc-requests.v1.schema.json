@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Adam5Wu/Antigravity-ElevatedExecution/docs/ipc-requests.v1.schema.json",
+  "title": "Elevated Execution IPC /ipc/requests v1 Envelope",
+  "type": "object",
+  "required": ["mode", "reason", "script", "workDir"],
+  "additionalProperties": false,
+  "properties": {
+    "protocolVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "IPC envelope protocol version (must be 1 when supplied)."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["ScriptBlock", "ScriptText", "ScriptFile", "FilePath"]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "script": {
+      "type": "string"
+    },
+    "args": {
+      "type": ["array", "null"],
+      "items": { "type": "string" },
+      "default": []
+    },
+    "workDir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "encoding": {
+      "type": ["string", "null"],
+      "enum": ["auto", "utf8", "oem", "utf16", "", null],
+      "default": "auto"
+    },
+    "normalWindow": {
+      "type": "boolean",
+      "default": false
+    },
+    "callerPlugin": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "targetMeta": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "originalPath": { "type": "string" },
+        "canonicalPath": { "type": "string" },
+        "extension": { "type": "string" },
+        "subsystem": { "type": "string" },
+        "publisher": {
+          "type": "string",
+          "description": "Ignored by the broker; computed independently on-disk for ScriptFile and FilePath."
+        }
+      }
+    },
+    "sourceMeta": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "conversationId": { "type": "string" },
+        "stepIndex": { "type": ["integer", "number", "string"] },
+        "toolCallId": { "type": "string" }
+      }
+    }
+  }
+}

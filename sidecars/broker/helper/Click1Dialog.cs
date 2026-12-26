@@ -112,6 +112,15 @@ namespace AgentElevation
             return reasonBanner;
         }
 
+        private static bool IsSignedPublisher(string publisher)
+        {
+            if (string.IsNullOrWhiteSpace(publisher)) return false;
+            if (string.Equals(publisher, "Unsigned", StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.Equals(publisher, "Unsigned / Unknown", StringComparison.OrdinalIgnoreCase)) return false;
+            if (publisher.StartsWith("Untrusted", StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
         private static TableLayoutPanel BuildClick1MetaPanel(
             BrokerRequestData req,
             DialogTheme t,
@@ -135,12 +144,19 @@ namespace AgentElevation
 
             addMeta("WorkDir:", string.IsNullOrEmpty(req.WorkDir) ? "(default)" : req.WorkDir, null, null);
             addMeta("Args:", (req.Args != null && req.Args.Length > 0) ? string.Join(" ", req.Args) : "(none)", null, null);
-            if (req.HasTargetMeta)
+            bool isScriptText = string.Equals(req.Mode, "ScriptText", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(req.Mode, "ScriptBlock", StringComparison.OrdinalIgnoreCase);
+            if (isScriptText)
+            {
+                string caller = string.IsNullOrEmpty(req.CallerPlugin) ? "unknown" : req.CallerPlugin;
+                addMeta("Target:", string.Format("Unsigned script text, requested by {0}", caller), null, null);
+            }
+            else if (req.HasTargetMeta)
             {
                 string pub = string.IsNullOrEmpty(req.TargetPublisher) ? "Unsigned / Unknown" : req.TargetPublisher;
                 string sub = string.IsNullOrEmpty(req.TargetSubsystem) ? "" : " [" + req.TargetSubsystem + "]";
                 addMeta("Target:", string.Format("{0}{1} — Publisher: {2}", req.TargetPath, sub, pub), WinFormsThemeChrome.Fonts.Bold95,
-                    string.IsNullOrEmpty(req.TargetPublisher) ? t.TargetUnsignedForeColor : t.TargetSignedForeColor);
+                    IsSignedPublisher(req.TargetPublisher) ? t.TargetSignedForeColor : t.TargetUnsignedForeColor);
             }
             addMeta("ManifestSha256:", FormatSha256Grouped(req.ManifestSha256), WinFormsThemeChrome.Fonts.Mono9, null);
 

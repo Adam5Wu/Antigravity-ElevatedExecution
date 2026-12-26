@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp } from 'sidecar_sdk';
+import { isEntrypoint, registerShutdownHandlers } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
 import { createHelperTransport, PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
@@ -12,7 +13,7 @@ import { createReminder } from './reminder.mjs';
 import { createJobs } from './jobs.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
-import { pathEq, writeAtomic } from './util.mjs';
+import { writeAtomic } from './util.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,33 +40,53 @@ function ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath) {
   }
 }
 
-let cachedUserSidPromise = null;
+let cachedUserSid = null;
 
-function getCurrentUserSid() {
-  if (!cachedUserSidPromise) {
-    cachedUserSidPromise = new Promise((resolve) => {
-      execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1000, windowsHide: true }, (err, stdout) => {
-        const match = !err && String(stdout || '').match(/"(S-1-[0-9-]+)"/);
-        resolve(match ? match[1] : null);
-      });
+function resolveUserSidOnce(execFileImpl) {
+  return new Promise((resolve, reject) => {
+    execFileImpl('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 2000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
+        return;
+      }
+      const match = String(stdout || '').match(/"(S-1-[0-9-]+)"/);
+      if (!match) {
+        reject(new Error('whoami.exe did not return a valid Windows user SID.'));
+        return;
+      }
+      resolve(match[1]);
     });
-  }
-  return cachedUserSidPromise;
+  });
 }
 
-// Best-effort ACL hardening; resolves (never rejects) once icacls has finished so the bearer
-// token in runtime.json is only written after the data directory is locked down.
-function hardenDataDirAcls(dataDir) {
-  return getCurrentUserSid().then((sid) => {
-    if (!sid) return;
-    return new Promise((resolve) => {
-      execFile(
-        'icacls.exe',
-        [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${sid}:(OI)(CI)F`],
-        { timeout: 1500, windowsHide: true },
-        () => resolve()
-      );
-    });
+async function getCurrentUserSid(execFileImpl = execFile) {
+  if (execFileImpl === execFile && cachedUserSid) {
+    return cachedUserSid;
+  }
+  const sid = await resolveUserSidOnce(execFileImpl);
+  if (execFileImpl === execFile) {
+    cachedUserSid = sid;
+  }
+  return sid;
+}
+
+// Fail-closed ACL hardening: throws if whoami.exe or icacls.exe fails or exits non-zero.
+// Must complete BEFORE binding the IPC server or writing runtime.json.
+export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {}) {
+  const sid = await getCurrentUserSid(execFileImpl);
+  await new Promise((resolve, reject) => {
+    execFileImpl(
+      'icacls.exe',
+      [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${sid}:(OI)(CI)F`],
+      { timeout: 3000, windowsHide: true },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(`icacls.exe ACL hardening failed for '${dataDir}': ${String(stderr || err.message || err).trim()}`));
+          return;
+        }
+        resolve();
+      }
+    );
   });
 }
 
@@ -97,6 +118,7 @@ function createSidecarApp(options) {
 }
 
 export async function startBroker(options = {}) {
+  const logger = options.logger || console;
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDataDir();
   const stagedDir = path.join(dataDir, 'staged');
   const archiveDir = path.join(dataDir, 'archives');
@@ -130,7 +152,8 @@ export async function startBroker(options = {}) {
   const registerSignalHandlers = options.registerSignalHandlers ?? true;
 
   ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath);
-  const aclHardening = hardenDataDirAcls(dataDir);
+  await hardenDataDirAcls(dataDir, { execFileImpl: options.execFile || execFile });
+  logger?.info?.(`[broker] Data directory ACLs hardened: ${dataDir}`);
 
   const config = loadConfig(configPath);
   const audit = createAudit({
@@ -167,7 +190,7 @@ export async function startBroker(options = {}) {
     click1BackupSlackShownMs: options.click1BackupSlackShownMs,
   });
 
-  let ipcBearerToken = '';
+  const ipcBearerToken = crypto.randomBytes(32).toString('hex');
   const ipcServer = createIpcServer({
     jobs,
     getToken: () => ipcBearerToken,
@@ -178,6 +201,8 @@ export async function startBroker(options = {}) {
     cacheDir,
     getClick1TimeoutSeconds: () => Number(config.click1TimeoutSeconds) || 0,
     preflightTimeoutMs,
+    verifyAuthenticode: options.verifyAuthenticode,
+    logger,
   });
   await new Promise((resolve, reject) => {
     ipcServer.once('error', reject);
@@ -187,9 +212,7 @@ export async function startBroker(options = {}) {
     });
   });
   const ipcPort = ipcServer.address().port;
-  ipcBearerToken = crypto.randomBytes(32).toString('hex');
 
-  await aclHardening;
   let cacheWarmup = null;
   if (options.buildCache !== false) {
     cacheWarmup = helperTransport.spawnBuildCache();
@@ -198,6 +221,7 @@ export async function startBroker(options = {}) {
     runtimePath,
     JSON.stringify({ port: ipcPort, token: ipcBearerToken, pid: process.pid, startedAt: new Date().toISOString() })
   );
+  logger?.info?.(`[broker] IPC listening on 127.0.0.1:${ipcPort} (helper mode=${helperTransport.mode})`);
 
   const app = createSidecarApp(options);
   registerUiApi(app, {
@@ -223,18 +247,18 @@ export async function startBroker(options = {}) {
   };
 
   let shuttingDown = false;
-  let onSigInt = null;
-  let onSigTerm = null;
+  let detachSignals = () => {};
   let onExit = null;
 
-  async function shutdown({ exitProcess = true } = {}) {
+  async function shutdown({ exitProcess = true, reason = 'shutdown' } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
+    logger?.info?.(`[broker] Shutting down (${reason})`);
 
-    if (registerSignalHandlers) {
-      process.off('SIGINT', onSigInt);
-      process.off('SIGTERM', onSigTerm);
+    detachSignals();
+    if (onExit) {
       process.off('exit', onExit);
+      onExit = null;
     }
 
     try {
@@ -260,15 +284,17 @@ export async function startBroker(options = {}) {
   }
 
   if (registerSignalHandlers) {
-    onSigInt = () => shutdown({ exitProcess: true });
-    onSigTerm = () => shutdown({ exitProcess: true });
+    detachSignals = registerShutdownHandlers(
+      (sig) => shutdown({ exitProcess: sig !== 'beforeExit', reason: sig }),
+      { signals: ['SIGINT', 'SIGTERM', 'SIGHUP'], includeBeforeExit: false, logger }
+    );
     onExit = removeRuntimeIfOwned;
-    process.on('SIGINT', onSigInt);
-    process.on('SIGTERM', onSigTerm);
     process.on('exit', onExit);
   }
 
   const webServer = await app.run();
+  const webPort = webServer.address()?.port ?? 0;
+  logger?.info?.(`[broker] Sidecar UI listening on 127.0.0.1:${webPort}`);
 
   return {
     app,
@@ -276,28 +302,17 @@ export async function startBroker(options = {}) {
     ipcPort,
     ipcBearerToken,
     webServer,
-    webPort: webServer.address()?.port ?? 0,
+    webPort,
     dataDir,
     archiveDir,
     cacheDir,
-    close: () => shutdown({ exitProcess: false }),
+    close: () => shutdown({ exitProcess: false, reason: 'close' }),
   };
 }
 
-function isEntrypoint() {
-  if (!process.argv[1]) return false;
-  let argPath;
-  let selfPath;
-  try {
-    argPath = fs.realpathSync(process.argv[1]);
-    selfPath = fs.realpathSync(__filename);
-  } catch {
-    argPath = path.resolve(process.argv[1]);
-    selfPath = path.resolve(__filename);
-  }
-  return pathEq(argPath, selfPath);
-}
-
-if (isEntrypoint()) {
-  await startBroker();
+if (isEntrypoint(import.meta.url, process.argv[1])) {
+  startBroker().catch((err) => {
+    console.error('[broker] Fatal startup failure:', err?.message || err);
+    process.exit(1);
+  });
 }
