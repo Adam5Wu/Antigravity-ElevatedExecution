@@ -1,3 +1,4 @@
+/* global getComputedStyle */
 function parseColorRgb(raw) {
   const s = String(raw || '').trim();
   const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);

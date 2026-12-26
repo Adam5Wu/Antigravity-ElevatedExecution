@@ -2,6 +2,7 @@
  * Elevated Execution Auxiliary Side Pane Frontend.
  * Uses window.sidecar.fetch + preload.js theme tokens + cursor long-polling on POST /api/stream.
  */
+/* global TextEncoder, ResizeObserver */
 import { $, collectElements } from './ui/dom.js';
 import { initThemeSync } from './ui/theme.js';
 import { apiPostJson, createToastController } from './ui/api.js';
