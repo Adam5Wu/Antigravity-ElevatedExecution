@@ -233,6 +233,7 @@ function Initialize-BrokerHelperTypes {
 }
 
 function Build-BrokerHelperCache {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Legacy helper name preserved for callers and tests')]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$CacheDir,
@@ -301,6 +302,7 @@ function Build-BrokerHelperCache {
 
 # Thin PowerShell wrappers over the C# pre-flight so tests can inject trusted SIDs / paths.
 function Evaluate-PreflightState {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Legacy helper name preserved for callers and tests')]
     [CmdletBinding()]
     param(
         [int]$SessionId,

@@ -15,6 +15,7 @@ $script:SkipMarker = '__TESTKIT_SKIP__:'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
 $Utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+$null = $Utf8Strict.WebName
 
 function Get-TestIdParts {
     param([Parameter(Mandatory = $true)][string]$Id)

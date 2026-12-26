@@ -65,6 +65,7 @@ function Exit-WithOutcome {
 function Escape-PsSingleQuoted {
     # Doubles every quote character the PowerShell tokenizer treats as a single quote
     # (ASCII ' plus U+2018..U+201B), so values can never terminate a '...' literal.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Helper name preserved for backward-compatible tests')]
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
     return [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value)
 }

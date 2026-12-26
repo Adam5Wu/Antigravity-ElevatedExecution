@@ -174,6 +174,7 @@ function Set-HardenedInheritedFileAcl {
 }
 
 function Deploy-RunnerArtifact {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Legacy installer function name preserved')]
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory = $true)]
