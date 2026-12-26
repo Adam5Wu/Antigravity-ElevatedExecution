@@ -101,8 +101,8 @@ Settings (`click1TimeoutSeconds` default 300 s, `reminderIntervalSeconds` defaul
 
 Runtime environment variables:
 
-- `ANTIGRAVITY_APP_DATA_DIR`: Overrides Antigravity's root data directory (`$HOME\.gemini\antigravity` by default). Broker state (`runtime.json`, `audit.jsonl`, `archives/`, `staged/`, `bin/`) lives under `<dataRoot>\sidecar_data\elevated-exec\broker\data\`.
-- `ANTIGRAVITY_EXECUTABLE_DATA_DIR`: Fallback Antigravity data root checked when `ANTIGRAVITY_APP_DATA_DIR` is unset.
+- `ANTIGRAVITY_EXECUTABLE_DATA_DIR`: Checked first when set; points directly to the broker's `data` directory (`<ANTIGRAVITY_EXECUTABLE_DATA_DIR>\runtime.json`).
+- `ANTIGRAVITY_APP_DATA_DIR`: Fallback Antigravity root data directory (`$HOME\.gemini\antigravity` when unset). Broker state (`runtime.json`, `audit.jsonl`, `archives/`, `staged/`, `bin/`) lives under `<appDataDir>\sidecar_data\elevated-exec\broker\data\`.
 - `ELEVATED_EXEC_SYNCED_AT`: Timestamp stamped by `Register-Plugin.ps1` in `sidecar.json`.
 
 ## 5. Testing

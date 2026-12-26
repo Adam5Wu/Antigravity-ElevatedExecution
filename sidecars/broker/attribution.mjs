@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 
 const AGENTAPI_TIMEOUT_MS = 1500;
 const AGENTAPI_MAX_BUFFER = 16 * 1024 * 1024;
-const AUTHENTICODE_TIMEOUT_MS = 10000;
+const AUTHENTICODE_TIMEOUT_MS = 25000;
 
 const pickStr = (v) => (typeof v === 'string' ? v.trim() : '');
 

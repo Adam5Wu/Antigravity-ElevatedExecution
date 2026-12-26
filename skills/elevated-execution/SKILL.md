@@ -32,11 +32,9 @@ Surface a clickable chat link to open the **Elevated Execution** Auxiliary Side 
 [Elevated Execution](sidecar://elevated-exec/broker/)
 ```
 
-**Broker `runtime.json` resolution**: Always resolve the broker data root from `ANTIGRAVITY_APP_DATA_DIR` first, falling back to `ANTIGRAVITY_EXECUTABLE_DATA_DIR`, and then `$HOME\.gemini\antigravity`:
+**Broker `runtime.json` resolution**: Check `ANTIGRAVITY_EXECUTABLE_DATA_DIR` first as the direct sidecar data directory (`$execDataDir\runtime.json`). Otherwise use `ANTIGRAVITY_APP_DATA_DIR` (defaulting to `$HOME\.gemini\antigravity`) and append `sidecar_data\elevated-exec\broker\data\runtime.json`.
 
-`<dataRoot>\sidecar_data\elevated-exec\broker\data\runtime.json`
-
-`Invoke-Elevated.ps1` applies this precedence automatically; peer plugins calling `POST /ipc/requests` must use the shared resolver in `shared/js/elevatedClient.mjs` / `shared/js/dataDir.mjs` rather than hardcoding `$HOME\.gemini\antigravity`.
+Invoke-Elevated.ps1 applies this precedence automatically; peer plugins calling `POST /ipc/requests` should use the shared resolver in `shared/js/elevatedClient.mjs` and `shared/js/dataDir.mjs` instead of hardcoding home paths.
 
 ---
 

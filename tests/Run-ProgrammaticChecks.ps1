@@ -207,16 +207,17 @@ $nodeLaunch = Resolve-NodeLaunchSpec -NodePath $AgyNodePath
 
 $canonicalModules = @(
     'Test-InstallerAndPackaging.ps1',
-    'Test-BrokerIpcCore.mjs',
     'Test-EncodingAndSyntax.ps1',
-    'Test-PreflightAndSecurity.ps1',
-    'Test-BrokerAuditAndCache.mjs',
-    'Test-RunnerManifest.ps1',
+    'Test-CliAndSubsystem.ps1',
     'Test-Packaging.ps1',
+    'Test-PreflightAndSecurity.ps1',
+    'Test-RunnerManifest.ps1',
     'Test-BrokerModals.ps1',
     'Test-Decoder.ps1',
+    'Test-BrokerAuditAndCache.mjs',
     'Test-BrokerUi.mjs',
-    'Test-CliAndSubsystem.ps1'
+    'Test-BrokerIpcCore.mjs',
+    'Test-PreflightSla.ps1'
 )
 
 $selectedModules = $canonicalModules
@@ -238,7 +239,8 @@ if ($Only -and $Only.Count -gt 0) {
     }
 }
 
-$runSlaPhase = ($selectedModules -contains 'Test-PreflightAndSecurity.ps1') -and (-not $NoIsolateSla) -and (-not $Sequential)
+$runSlaPhase = ($selectedModules -contains 'Test-PreflightSla.ps1') -and (-not $NoIsolateSla) -and (-not $Sequential)
+$parallelModules = if ($runSlaPhase) { @($selectedModules | Where-Object { $_ -ne 'Test-PreflightSla.ps1' }) } else { $selectedModules }
 $modeLabel = if ($Sequential) { 'Sequential' } elseif ($NoIsolateSla) { 'Parallel (NoIsolateSla)' } else { 'Parallel + Isolated Post-SLA' }
 $ciLabel = if ($CiOnly) { 'Yes' } else { 'No' }
 
@@ -379,15 +381,11 @@ function New-ModuleJobSpec {
         if ($ModuleName -ne 'Test-Decoder.ps1') {
             $psArgs += @('-AgyNodePath', $AgyNodePath)
         }
-        if ($ModuleName -in @('Test-RunnerManifest.ps1', 'Test-InstallerAndPackaging.ps1', 'Test-PreflightAndSecurity.ps1', 'Test-BrokerModals.ps1', 'Test-Decoder.ps1')) {
+        if ($ModuleName -in @('Test-RunnerManifest.ps1', 'Test-InstallerAndPackaging.ps1', 'Test-Packaging.ps1', 'Test-PreflightAndSecurity.ps1', 'Test-PreflightSla.ps1', 'Test-BrokerModals.ps1', 'Test-Decoder.ps1')) {
             $psArgs += @('-CacheDir', $testCacheDir)
         }
-        if ($ModuleName -in @('Test-PreflightAndSecurity.ps1', 'Test-BrokerModals.ps1') -and $CiOnly) {
+        if ($ModuleName -in @('Test-PreflightAndSecurity.ps1', 'Test-PreflightSla.ps1', 'Test-BrokerModals.ps1') -and $CiOnly) {
             $psArgs += '-CiOnly'
-        }
-        if ($ModuleName -eq 'Test-PreflightAndSecurity.ps1') {
-            if ($SkipSla) { $psArgs += '-SkipSla' }
-            if ($OnlySla) { $psArgs += '-OnlySla' }
         }
         $fileName = 'powershell.exe'
         $argLine = Join-ProcessArgLine $psArgs
@@ -565,24 +563,24 @@ function Add-ModuleReport {
 try {
     Invoke-WarmTestCache -CacheDir $testCacheDir -Root $RepoRoot
 
-    $jobSpecs = @(foreach ($mod in $selectedModules) {
+    $jobSpecs = @(foreach ($mod in $parallelModules) {
         $repFile = Join-Path $tempReportDir ($mod + '.json')
-        $isPreflight = ($mod -eq 'Test-PreflightAndSecurity.ps1')
-        $useSkipSla = $isPreflight -and (-not $NoIsolateSla) -and (-not $Sequential)
-        $useParallelSla = $isPreflight -and $NoIsolateSla -and (-not $Sequential)
-        New-ModuleJobSpec -ModuleName $mod -ReportFile $repFile -SkipSla:$useSkipSla -ParallelSla:$useParallelSla
+        $useParallelSla = ($mod -eq 'Test-PreflightSla.ps1') -and $NoIsolateSla -and (-not $Sequential)
+        New-ModuleJobSpec -ModuleName $mod -ReportFile $repFile -ParallelSla:$useParallelSla
     })
 
-    $completedJobs = Invoke-ProcessJobs -Jobs $jobSpecs -RunSequential:$Sequential
-    foreach ($cj in $completedJobs) {
-        Add-ModuleReport -RunOutput $cj
+    if ($jobSpecs.Count -gt 0) {
+        $completedJobs = Invoke-ProcessJobs -Jobs $jobSpecs -RunSequential:$Sequential
+        foreach ($cj in $completedJobs) {
+            Add-ModuleReport -RunOutput $cj
+        }
     }
 
     if ($runSlaPhase) {
-        $slaRepFile = Join-Path $tempReportDir 'Test-PreflightAndSecurity.OnlySla.ps1.json'
-        $slaJob = New-ModuleJobSpec -ModuleName 'Test-PreflightAndSecurity.ps1' -ReportFile $slaRepFile -OnlySla
+        $slaRepFile = Join-Path $tempReportDir 'Test-PreflightSla.ps1.json'
+        $slaJob = New-ModuleJobSpec -ModuleName 'Test-PreflightSla.ps1' -ReportFile $slaRepFile
         $slaDone = Invoke-ProcessJobs -Jobs @($slaJob) -RunSequential
-        Add-ModuleReport -RunOutput $slaDone[0] -DisplayLabel 'Test-PreflightAndSecurity.ps1 (-OnlySla)'
+        Add-ModuleReport -RunOutput $slaDone[0]
     }
 }
 finally {

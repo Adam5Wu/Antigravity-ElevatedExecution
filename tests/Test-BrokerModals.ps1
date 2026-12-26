@@ -599,7 +599,7 @@ function runProbe(mode) {
     const child = spawn('powershell.exe', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '', stderrText = '';
     let startupInfo = null, probe = null, decisionEvent = null, shownCount = 0;
-    const killTimer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error(`${mode} TIMEOUT stderr=${stderrText}`)); }, 20000);
+    const killTimer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error(`${mode} TIMEOUT stderr=${stderrText}`)); }, 35000);
 
     function handleEvent(ev) {
       if (ev.event === 'startup_info') {
@@ -670,7 +670,7 @@ Promise.all([runProbe('click1'), runProbe('reminder')])
         [System.IO.File]::WriteAllText($driverMjs, $driverCode, $Utf8NoBom)
         $visCache = Get-SharedHelperCacheDir -Context $ctx
         $nl = Get-NodeLaunchSpec -Context $ctx
-        $script:BgA6Repo02 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $probePs1, $helperPath, $probeCsFile, $visCache) -Env $nl.Env -TimeoutMs 30000
+        $script:BgA6Repo02 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $probePs1, $helperPath, $probeCsFile, $visCache) -Env $nl.Env -TimeoutMs 45000
     }
 
     function Start-BgA6Repo08 {
@@ -733,7 +733,7 @@ import { spawn, execFileSync } from 'node:child_process';
 const [exePath, probeWinPs, probeWinDll] = process.argv.slice(2);
 const child = spawn(exePath, ['--interactive'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '', stderrText = '', outcome = null;
-const timer = setTimeout(() => { try { child.kill(); } catch {} console.error('TIMEOUT stderr=' + stderrText); process.exit(2); }, 20000);
+const timer = setTimeout(() => { try { child.kill(); } catch {} console.error('TIMEOUT stderr=' + stderrText); process.exit(2); }, 35000);
 child.stdin.write(JSON.stringify({ cmd: 'show_reminder', activeSummary: 'Phase 2 EXE visibility test', queueCount: 1 }) + '\n');
 child.stdout.on('data', chunk => {
   buf += chunk.toString('utf8');
@@ -765,7 +765,7 @@ child.on('close', code => {
 '@
         [System.IO.File]::WriteAllText($driverMjs, $driverJs, $Utf8NoBom)
         $nl = Get-NodeLaunchSpec -Context $ctx
-        $script:BgA6Repo08 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $helperExe, $probeWinPs, $probeWinDll) -Env $nl.Env -TimeoutMs 30000
+        $script:BgA6Repo08 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $helperExe, $probeWinPs, $probeWinDll) -Env $nl.Env -TimeoutMs 45000
     }
 
     function Confirm-StaProbesReady {

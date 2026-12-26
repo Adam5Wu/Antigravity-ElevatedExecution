@@ -7,7 +7,8 @@ Area 2 (part 3): Register-Plugin Mirror-PluginFiles bundling, -Force guard,
 param(
     [string]$RepoRoot,
     [string]$AgyNodePath = (Join-Path $env:APPDATA 'Antigravity\bin\agy-node.cmd'),
-    [string]$JsonReport
+    [string]$JsonReport,
+    [string]$CacheDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -18,8 +19,14 @@ Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 . (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
-$ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -TempPrefix 'ae-pack-'
+$ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-pack-'
 $tempRoot = $ctx.TempRoot
+$helperPath = $ctx.HelperPath
+$helperCsDir = $ctx.HelperCsDir
+$installerPath = $ctx.InstallerPath
+
+. $helperPath
+Initialize-BrokerHelperTypes -CacheDir $(if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir)) { $ctx.EffectiveCacheDir } else { '' })
 
 try {
     Invoke-TestCase -Id 'A2-T1-08' -Name 'Register-Plugin uses Mirror-PluginFiles, bundles ui/*.js + shared/, drops stale files, merges sidecar.json, and -LinkSource clears broker copies' -Body {
@@ -129,6 +136,46 @@ try {
             'shared\ui\twoClickArm.js'
         ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png') -ThrowOnFailure
         "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, and isolated Register-Plugin -PluginDir passed"
+    }
+
+    Invoke-TestCase -Id 'A2-T1-09' -Name 'Multi-file helper/*.cs <sha16> hash parity across Node (helperProc.mjs), PS (broker_helper.ps1), and Installer (Install-ElevationRunner.ps1)' -Body {
+        if (-not $ctx.AgyNodePath -or -not (Test-Path -LiteralPath $ctx.AgyNodePath -PathType Leaf)) { throw "Node/agy-node missing: $($ctx.AgyNodePath)" }
+        . $installerPath
+        $helperProcUrl = ([System.Uri]::new((Join-Path $RepoRoot 'sidecars\broker\helperProc.mjs'))).AbsoluteUri
+        $nodeProbe = @"
+import { computeHelperSourceSha16 } from '$helperProcUrl';
+process.stdout.write(computeHelperSourceSha16($(($helperCsDir | ConvertTo-Json))));
+"@
+        $nodeProbeFile = Join-Path $tempRoot 'hash_parity.mjs'
+        [System.IO.File]::WriteAllText($nodeProbeFile, $nodeProbe, $Utf8NoBom)
+        $nr = Invoke-NodeScript -Context $ctx -ArgumentList @($nodeProbeFile) -TimeoutMs 15000
+        $nodeSha16 = $nr.Stdout.Trim()
+        if ($nr.ExitCode -ne 0 -or $nodeSha16 -notmatch '^[0-9a-f]{16}$') {
+            throw "Node computeHelperSourceSha16 failed: exit=$($nr.ExitCode) out=$nodeSha16 err=$($nr.Stderr)"
+        }
+
+        $sharedDllDir = Get-SharedHelperCacheDir -Context $ctx
+        $psCache = Join-Path $tempRoot 'parity_ps_cache'
+        New-Item -ItemType Directory -Path $psCache -Force | Out-Null
+        Get-ChildItem -LiteralPath $sharedDllDir -Filter 'AgentElevation.Helper.*.dll' -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $psCache -Force
+        }
+        $psBuild = Build-BrokerHelperCache -CacheDir $psCache -HelperDir $helperCsDir
+        if (-not $psBuild.ok -or $psBuild.sha16 -cne $nodeSha16) {
+            throw "PS/Node helper sha16 mismatch: PS=$($psBuild.sha16) Node=$nodeSha16"
+        }
+
+        $sharedExe = Get-SharedHelperExe -Context $ctx
+        $instDir = Join-Path $tempRoot 'parity_inst_dest'
+        $sidMe = New-Object System.Security.Principal.SecurityIdentifier($ctx.CurrentUserSid)
+        Install-HardenedDirectory -Path $instDir -IncludeUsersReadExecute $true -OwnerSid $sidMe -ExtraWriteSids @($sidMe)
+        Copy-Item -LiteralPath $sharedExe -Destination $instDir -Force
+        $instRes = Install-HelperExecutable -HelperDir $helperCsDir -DestDir $instDir -OwnerSid $sidMe -AllowedOwnerSids @($ctx.CurrentUserSid) -ExtraTrustedWriteSids @($ctx.CurrentUserSid)
+        $exeName = Split-Path -Leaf $instRes.ExePath
+        if ($exeName -cne "AgentElevation.Helper.$nodeSha16.exe") {
+            throw "Installer EXE name mismatch: expected AgentElevation.Helper.$nodeSha16.exe, got $exeName"
+        }
+        "Exact 3-way multi-file <sha16> parity across Node, PS, and Installer: $nodeSha16"
     }
 }
 finally {
