@@ -34,143 +34,9 @@ if ([string]::IsNullOrWhiteSpace($AgyNodePath) -or -not (Test-Path -LiteralPath 
 }
 
 $tempSdkDir = $null
-$loaderUrl = Resolve-SidecarSdkLoaderUri -Optional
-if ([string]::IsNullOrWhiteSpace($loaderUrl)) {
-    $tempSdkDir = Join-Path $env:TEMP ('ae-mock-sdk-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tempSdkDir -Force | Out-Null
-
-    $mockSdkIndex = @'
-import { createServer } from 'node:http';
-const BIND_HOST = '127.0.0.1';
-export class Response {
-  constructor(body, { contentType = 'text/plain', status = 200, headers } = {}) {
-    this.body = body;
-    this.contentType = contentType;
-    this.status = status;
-    this.headers = headers;
-  }
-}
-export class SidecarApp {
-  #token; #port; #server;
-  #pages = new Map();
-  #apis = new Map();
-  constructor() {
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    const portStr = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
-    if (!lsAddr || !csrf || !portStr) {
-      throw new Error('Missing required environment variables (ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, or ANTIGRAVITY_SIDECAR_WEB_PORT).');
-    }
-    this.#token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
-    this.#port = parseInt(portStr, 10);
-  }
-  get config() {
-    return { projectId: process.env.ANTIGRAVITY_PROJECT_ID, conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID };
-  }
-  page(path, handler) { this.#pages.set(path, handler); }
-  api(path, handler, method = 'POST') {
-    if (!this.#apis.has(path)) this.#apis.set(path, new Map());
-    this.#apis.get(path).set(method.toUpperCase(), handler);
-  }
-  run() {
-    this.#pages.set('/preload.js', () => 'window.__mockPreload = true;');
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url, `http://localhost:${this.#port}`);
-      if (req.method !== 'GET' && !this.#validateToken(req, url)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
-      }
-      if (req.method === 'GET' && this.#pages.has(url.pathname)) {
-        const content = await this.#pages.get(url.pathname)();
-        if (content instanceof Response) {
-          res.writeHead(content.status || 200, { 'Content-Type': content.contentType, ...content.headers });
-          res.end(content.body);
-          return;
-        }
-        const isJS = url.pathname.endsWith('.js');
-        res.writeHead(200, { 'Content-Type': isJS ? 'application/javascript' : 'text/html' });
-        res.end(content);
-        return;
-      }
-      if (this.#apis.has(url.pathname)) {
-        const methodMap = this.#apis.get(url.pathname);
-        if (methodMap.has(req.method)) {
-          const handler = methodMap.get(req.method);
-          let body = '';
-          req.on('data', (chunk) => { body += chunk; });
-          req.on('end', async () => {
-            try {
-              const data = {};
-              if (req.method === 'GET' || url.searchParams.size > 0) {
-                for (const [k, v] of url.searchParams.entries()) {
-                  if (k.toLowerCase() !== 'token') data[k] = v;
-                }
-              }
-              if (body) Object.assign(data, JSON.parse(body));
-              const result = await handler(data);
-              if (result instanceof Response || (result && typeof result === 'object' && result.contentType && result.body !== undefined)) {
-                const status = result.status || 200;
-                const respBody = typeof result.body === 'string' ? result.body : Buffer.from(result.body);
-                res.writeHead(status, { 'Content-Type': result.contentType, ...result.headers });
-                res.end(respBody);
-                return;
-              }
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify(result));
-            } catch (err) {
-              res.writeHead(500, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: err.message }));
-            }
-          });
-          return;
-        }
-        res.writeHead(405, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-        return;
-      }
-      res.writeHead(404);
-      res.end('Not found');
-    });
-    return new Promise((resolve) => {
-      this.#server = server.listen(this.#port, BIND_HOST, () => {
-        console.log(`[sidecar] listening on ${BIND_HOST}:${server.address().port}`);
-        resolve(server);
-      });
-    });
-  }
-  close() {
-    return new Promise((resolve) => (this.#server ? this.#server.close(() => resolve()) : resolve()));
-  }
-  #validateToken(req, url) {
-    if (url.pathname === '/preload.js') return true;
-    if (!this.#token) return true;
-    const provided = req.headers['x-sidecar-token'] || url.searchParams.get('token');
-    return provided === this.#token;
-  }
-}
-'@
-    $mockIndexPath = Join-Path $tempSdkDir 'index.mjs'
-    $mockIndexUrl = ([System.Uri]::new($mockIndexPath)).AbsoluteUri
-    $mockResolverJs = @"
-export async function resolve(specifier, context, nextResolve) {
-  if (specifier === 'sidecar_sdk') {
-    return { shortCircuit: true, url: '$mockIndexUrl' };
-  }
-  return nextResolve(specifier, context);
-}
-"@
-    $mockRegJs = @"
-import { register } from 'node:module';
-register('./esm_resolver.js', import.meta.url);
-"@
-    $utf8NoBomTemp = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($mockIndexPath, $mockSdkIndex, $utf8NoBomTemp)
-    [System.IO.File]::WriteAllText((Join-Path $tempSdkDir 'esm_resolver.js'), $mockResolverJs, $utf8NoBomTemp)
-    $regLoaderPath = Join-Path $tempSdkDir 'register_loader.js'
-    [System.IO.File]::WriteAllText($regLoaderPath, $mockRegJs, $utf8NoBomTemp)
-    $loaderUrl = ([System.Uri]::new($regLoaderPath)).AbsoluteUri
-}
+$loaderUrl = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $RepoRoot -ForceMock:$CiOnly
+$usingMockSdk = ($loaderUrl -match 'mockSidecarLoader\.mjs$')
+$browserExe = Resolve-ChromiumCommand -Optional
 
 function Join-ProcessArgLine {
     param([string[]]$ArgList = @())
@@ -216,6 +82,7 @@ $canonicalModules = @(
     'Test-Decoder.ps1',
     'Test-BrokerAuditAndCache.mjs',
     'Test-BrokerUi.mjs',
+    'Test-BrowserUi.mjs',
     'Test-BrokerIpcCore.mjs',
     'Test-PreflightSla.ps1'
 )
@@ -240,7 +107,11 @@ if ($Only -and $Only.Count -gt 0) {
 }
 
 $runSlaPhase = ($selectedModules -contains 'Test-PreflightSla.ps1') -and (-not $NoIsolateSla) -and (-not $Sequential)
-$parallelModules = if ($runSlaPhase) { @($selectedModules | Where-Object { $_ -ne 'Test-PreflightSla.ps1' }) } else { $selectedModules }
+$runBrowserPhase = ($selectedModules -contains 'Test-BrowserUi.mjs') -and (-not $Sequential)
+$parallelModules = @($selectedModules | Where-Object {
+    (-not $runSlaPhase -or $_ -ne 'Test-PreflightSla.ps1') -and
+    (-not $runBrowserPhase -or $_ -ne 'Test-BrowserUi.mjs')
+})
 $modeLabel = if ($Sequential) { 'Sequential' } elseif ($NoIsolateSla) { 'Parallel (NoIsolateSla)' } else { 'Parallel + Isolated Post-SLA' }
 $ciLabel = if ($CiOnly) { 'Yes' } else { 'No' }
 
@@ -251,7 +122,7 @@ if (-not $QuietPass) {
     Write-Host "PSVersion : $($PSVersionTable.PSVersion)"
     Write-Host "NodeCmd   : $AgyNodePath"
     Write-Host "NodeExec  : $($nodeLaunch.FilePath)$(if ($nodeLaunch.UseCmd) { ' (cmd fallback)' } else { '' })"
-    Write-Host "SdkMock   : $(if ($tempSdkDir) { 'Temp CI Mock' } else { 'Antigravity Host SDK' })"
+    Write-Host "SdkMock   : $(if ($usingMockSdk) { 'Shared PluginCommon Mock' } else { 'Antigravity Host SDK' })"
     Write-Host "Mode      : $modeLabel | CiOnly: $ciLabel"
     Write-Host "SuiteRoot : $PSScriptRoot"
     Write-Host '========================================================================'
@@ -363,6 +234,17 @@ function New-ModuleJobSpec {
         $nodeArgs = @("--import=$loaderUrl")
         if ($ModuleName -eq 'Test-BrokerUi.mjs') {
             $nodeArgs += @('--experimental-vm-modules', '--no-warnings')
+        }
+        if ($ModuleName -eq 'Test-BrowserUi.mjs') {
+            if (-not [string]::IsNullOrWhiteSpace($browserExe)) {
+                $envMap['ANTIGRAVITY_TEST_BROWSER'] = $browserExe
+            }
+            if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+                $envMap['AGY_BROWSER_REQUIRED'] = '1'
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:AGY_BROWSER_ARTIFACT_DIR)) {
+                $envMap['AGY_BROWSER_ARTIFACT_DIR'] = $env:AGY_BROWSER_ARTIFACT_DIR
+            }
         }
         $nodeArgs += @($mjsPath, '--repo-root', $RepoRoot, '--json-report', $ReportFile)
         foreach ($k in $nodeLaunch.Env.Keys) {
@@ -581,6 +463,13 @@ try {
         $slaJob = New-ModuleJobSpec -ModuleName 'Test-PreflightSla.ps1' -ReportFile $slaRepFile
         $slaDone = Invoke-ProcessJobs -Jobs @($slaJob) -RunSequential
         Add-ModuleReport -RunOutput $slaDone[0]
+    }
+
+    if ($runBrowserPhase) {
+        $browserRepFile = Join-Path $tempReportDir 'Test-BrowserUi.mjs.json'
+        $browserJob = New-ModuleJobSpec -ModuleName 'Test-BrowserUi.mjs' -ReportFile $browserRepFile
+        $browserDone = Invoke-ProcessJobs -Jobs @($browserJob) -RunSequential
+        Add-ModuleReport -RunOutput $browserDone[0]
     }
 }
 finally {
