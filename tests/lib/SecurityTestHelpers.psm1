@@ -25,8 +25,9 @@ function New-SecurityTestContext {
         }
     }
 
-    $tempRoot = Join-Path $env:TEMP ($TempPrefix + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+    $tempRootRaw = Join-Path $env:TEMP ($TempPrefix + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempRootRaw -Force | Out-Null
+    $tempRoot = (Resolve-Path -LiteralPath $tempRootRaw).Path
 
     $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $adminSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')

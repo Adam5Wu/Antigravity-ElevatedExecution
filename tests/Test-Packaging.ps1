@@ -78,7 +78,8 @@ try {
         $leftDirs = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -Directory)
         if ($leftDirs.Count -ne 0) { throw "Link mode left empty subdirectories behind: $(($leftDirs | ForEach-Object { $_.FullName }) -join ',')" }
         $sc2 = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
-        if ($sc2.args[0] -ne (($fakeSrc -replace '\\', '/') + '/sidecars/broker/main.mjs')) { throw "link args mismatch: $($sc2.args -join ',')" }
+        $resolvedFakeSrc = (Resolve-Path -LiteralPath $fakeSrc).Path
+        if ($sc2.args[0] -ne (($resolvedFakeSrc -replace '\\', '/') + '/sidecars/broker/main.mjs')) { throw "link args mismatch: $($sc2.args -join ',')" }
         if (-not (Test-Path -LiteralPath (Join-Path $fakeSrc 'sidecars\broker\extra_module.mjs'))) { throw 'source was modified' }
         'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, and -LinkSource cleanup'
     }

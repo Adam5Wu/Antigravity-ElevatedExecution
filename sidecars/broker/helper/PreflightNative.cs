@@ -389,7 +389,7 @@ namespace AgentElevation
             List<string> programFiles = new List<string>();
             foreach (string pf in programFilesDirs)
             {
-                if (!string.IsNullOrWhiteSpace(pf)) programFiles.Add(pf.TrimEnd('\\'));
+                if (!string.IsNullOrWhiteSpace(pf)) programFiles.Add(Path.GetFullPath(pf).TrimEnd('\\'));
             }
 
             for (int i = 0; i < segments.Count; i++)

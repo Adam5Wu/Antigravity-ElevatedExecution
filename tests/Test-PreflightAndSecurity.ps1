@@ -304,7 +304,8 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
         }
 
         Invoke-TestCase -Id 'A6-T2-04' -Name 'Real Test-RunnerPathSecurity rejects untrusted owner SID (non-admin vs SYSTEM/Admins/TrustedInstaller)' -Body {
-            if ($adminSids -contains $currentUserSid) { Skip-TestCase 'Running as SYSTEM/Admin' }
+            $isAdminRole = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if ($adminSids -contains $currentUserSid -or $isAdminRole) { Skip-TestCase 'Running elevated as SYSTEM/Administrator' }
             $dir = Join-Path $tempRoot 'untrusted_owner'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             $leaf = Join-Path $dir 'r.ps1'
