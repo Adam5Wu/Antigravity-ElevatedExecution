@@ -78,10 +78,10 @@ try {
         $leftDirs = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -Directory)
         if ($leftDirs.Count -ne 0) { throw "Link mode left empty subdirectories behind: $(($leftDirs | ForEach-Object { $_.FullName }) -join ',')" }
         $sc2 = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
-        $longFakeSrc = (& cmd.exe /d /c "for %I in (`"$fakeSrc`") do @echo %~fI" | Select-Object -First 1).Trim()
-        if ([string]::IsNullOrWhiteSpace($longFakeSrc)) { $longFakeSrc = (Resolve-Path -LiteralPath $fakeSrc).Path }
-        $expectedLinkMain = ($longFakeSrc -replace '\\', '/') + '/sidecars/broker/main.mjs'
-        if ($sc2.args[0] -ne $expectedLinkMain) { throw "link args mismatch: got=$($sc2.args -join ',') expected=$expectedLinkMain" }
+        $expectedSuffix = (Split-Path -Leaf $tempRoot) + '/reg_src/sidecars/broker/main.mjs'
+        if (@($sc2.args).Count -ne 1 -or $sc2.args[0] -match '\\' -or (-not $sc2.args[0].EndsWith($expectedSuffix)) -or (-not (Test-Path -LiteralPath $sc2.args[0] -PathType Leaf))) {
+            throw "link args mismatch: got=$($sc2.args -join ',') expectedSuffix=$expectedSuffix"
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $fakeSrc 'sidecars\broker\extra_module.mjs'))) { throw 'source was modified' }
         'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, and -LinkSource cleanup'
     }
