@@ -323,9 +323,6 @@ try {
         }) | Out-Null
     }
 
-    $isCiEnv = ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true')
-    $maxWorkers = if ($isCiEnv) { 2 } else { 3 }
-
     $matrix = Invoke-AgyTestSuiteMatrix `
         -Suites @($suites.ToArray()) `
         -ProjectName 'Antigravity-ElevatedExecution' `
@@ -340,7 +337,7 @@ try {
         -NoRamTemp:$NoRamTemp `
         -QuietPass:$QuietPass `
         -CiOnly:$CiOnly `
-        -MaxWorkers $maxWorkers `
+        -MaxWorkers 0 `
         -OrderSalt 'ee-outer-suites' `
         -SuiteBudgetSeconds 30.0 `
         -TotalBudgetSeconds 180.0 `
