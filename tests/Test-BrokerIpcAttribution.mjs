@@ -6,7 +6,6 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   parseSuiteArgs,
