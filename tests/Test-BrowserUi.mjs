@@ -44,6 +44,7 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
       stub: {
         sendClick1Deadline: true,
         click1DelayMs: 25,
+        slowStartDelayMs: 600,
         delayExitMs: 12000,
       },
       brokerOpts: {
@@ -118,6 +119,90 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
           await page.waitForSelector('#settings-drawer', { visible: true });
           assert.equal(await page.getValue('#input-click1-timeout'), '60');
           assert.equal(await page.getValue('#input-reminder-interval'), '300');
+
+          // High 1: Pre-click1Shown disabled state + 0 (No timeout) countdown mode
+          await page.click('.preset-btn[data-target="input-click1-timeout"][data-val="0"]');
+          await page.click('#btn-save-config');
+          await page.waitFor(
+            () => (document.getElementById('settings-status')?.textContent || '').includes('Saved'),
+            { message: 'zero timeout saved' },
+          );
+          await page.click('#btn-settings');
+
+          const sseSlow = await ctx.openSse({
+            protocolVersion: 1,
+            mode: 'ScriptText',
+            callerPlugin: 'slow-start-test',
+            reason: 'SLOW_START pre-click1 check',
+            script: 'Write-Output "slow-start"\n',
+            args: [],
+            workDir: ctx.tempRoot,
+            encoding: 'auto',
+          });
+          await page.waitFor(
+            () => document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_CLICK1',
+            { message: 'SLOW_START AWAITING_CLICK1 rendered' },
+          );
+          assert.equal(await page.evaluate(() => document.getElementById('btn-approve')?.disabled), true);
+          assert.equal(await page.evaluate(() => document.getElementById('btn-deny')?.disabled), true);
+          assert.match(await page.getText('#uac-hint'), /Initializing Click-1 dialog/);
+
+          await page.waitFor(
+            () => !(document.getElementById('btn-deny')?.disabled),
+            { message: 'SLOW_START Click-1 buttons enabled after dialog shown' },
+          );
+          assert.match(await page.getText('#countdown-text'), /No timeout \(manual decision required\)/);
+          await page.click('#btn-deny');
+          await page.waitFor(
+            () => Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 1,
+            { message: 'SLOW_START denied into audit' },
+          );
+          await sseSlow.textPromise;
+
+          // High 2: AWAITING_UAC state & Cancel flow
+          const sseUac = await ctx.openSse({
+            protocolVersion: 1,
+            mode: 'ScriptText',
+            callerPlugin: 'uac-cancel-test',
+            reason: 'AWAIT_UAC_HANG cancel check',
+            script: 'Write-Output "uac-hang"\n',
+            args: [],
+            workDir: ctx.tempRoot,
+            encoding: 'auto',
+          });
+          await page.waitFor(
+            () => document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_CLICK1',
+            { message: 'AWAIT_UAC_HANG AWAITING_CLICK1' },
+          );
+          await page.waitFor(
+            () => !(document.getElementById('btn-approve')?.disabled),
+            { message: 'AWAIT_UAC_HANG approve enabled' },
+          );
+          await page.click('#btn-approve');
+          await page.waitFor(
+            () => document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_UAC',
+            { message: 'entered AWAITING_UAC state' },
+          );
+          assert.match(await page.getText('#uac-hint'), /Waiting for Windows UAC prompt/);
+          assert.equal(await page.isVisible('#btn-approve'), false);
+          assert.equal(await page.isVisible('#btn-deny'), false);
+          assert.equal(await page.isVisible('#btn-cancel'), true);
+          await page.click('#btn-cancel');
+          await page.waitFor(
+            () => document.getElementById('active-card')?.classList.contains('hidden'),
+            { message: 'AWAITING_UAC cancelled cleanly' },
+          );
+          await sseUac.textPromise;
+
+          // Restore click1TimeoutSeconds = 60
+          await page.click('#btn-settings');
+          await page.waitForSelector('#settings-drawer', { visible: true });
+          await page.click('.preset-btn[data-target="input-click1-timeout"][data-val="60"]');
+          await page.click('#btn-save-config');
+          await page.waitFor(
+            () => (document.getElementById('settings-status')?.textContent || '').includes('Saved'),
+            { message: '60s timeout restored' },
+          );
           await page.click('#btn-settings'); // Close drawer
 
           // 3. AWAITING_CLICK1 (ScriptText): neutral attribution, countdown, collapse, Deny -> Audit
@@ -155,8 +240,10 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
           // Deny transitions to Live Audit History
           await page.click('#btn-deny');
           await page.waitFor(
-            () => Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 1,
-            { message: 'audit count incremented after deny' },
+            () =>
+              Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 3 &&
+              document.getElementById('active-card')?.classList.contains('hidden'),
+            { message: 'audit count incremented after deny and active card cleared' },
           );
           assert.equal(await page.isVisible('#empty-state'), true);
           await sse1.textPromise;
@@ -244,7 +331,18 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
           );
           await sse3.textPromise;
 
-          // Two-Click Arm Kill active RUNNING job
+          // Two-Click Arm Kill: Escape disarms first, then arm + confirm kills active RUNNING job
+          await page.click('#btn-kill');
+          await page.waitFor(
+            () => document.getElementById('btn-kill')?.classList.contains('armed'),
+            { message: 'kill button armed (pre-Escape)' },
+          );
+          await page.press('Escape');
+          await page.waitFor(
+            () => !document.getElementById('btn-kill')?.classList.contains('armed'),
+            { message: 'kill button disarmed on Escape' },
+          );
+
           await page.click('#btn-kill');
           await page.waitFor(
             () => document.getElementById('btn-kill')?.classList.contains('armed'),
@@ -259,11 +357,36 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
           );
           await sse2.textPromise;
 
-          // 6. Audit History: Two-Click Arm Archive -> Archived tab -> selector -> Open Folder spy
+          // 6. Live audit <details> expand/collapse + overflow check
           await page.waitFor(
-            () => Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 3,
-            { message: 'audit count >= 3' },
+            () => Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 5,
+            { message: 'audit count >= 5' },
           );
+          await page.click('#audit-list .audit-item:first-child summary');
+          await page.waitFor(
+            () => Boolean(document.querySelector('#audit-list .audit-item:first-child')?.open),
+            { message: 'live audit details expanded' },
+          );
+          assert.equal(await page.isVisible('#audit-list .audit-item:first-child .audit-detail'), true);
+          await page.assertNoHorizontalOverflow();
+          await page.click('#audit-list .audit-item:first-child summary');
+          await page.waitFor(
+            () => !document.querySelector('#audit-list .audit-item:first-child')?.open,
+            { message: 'live audit details collapsed' },
+          );
+
+          // Two-Click Arm Archive: Escape disarms first, then create Archive #1
+          await page.click('#btn-archive-audit');
+          await page.waitFor(
+            () => document.getElementById('btn-archive-audit')?.classList.contains('armed'),
+            { message: 'archive button armed (pre-Escape)' },
+          );
+          await page.press('Escape');
+          await page.waitFor(
+            () => !document.getElementById('btn-archive-audit')?.classList.contains('armed'),
+            { message: 'archive button disarmed on Escape' },
+          );
+
           await page.click('#btn-archive-audit');
           await page.waitFor(
             () => document.getElementById('btn-archive-audit')?.classList.contains('armed'),
@@ -274,7 +397,43 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
           await page.click('#btn-archive-audit');
           await page.waitFor(
             () => Number(document.getElementById('archive-count-badge')?.textContent || '0') >= 1,
-            { message: 'archive created' },
+            { message: 'archive #1 created' },
+          );
+
+          // Create one more request & Archive #2 so #archive-select has >= 2 valid archives
+          const sseExtra = await ctx.openSse({
+            protocolVersion: 1,
+            mode: 'ScriptText',
+            callerPlugin: 'archive-2-test',
+            reason: 'Second archive entry',
+            script: 'Write-Output "arch-2"\n',
+            args: [],
+            workDir: ctx.tempRoot,
+            encoding: 'auto',
+          });
+          await page.waitFor(
+            () =>
+              document.getElementById('active-reason')?.textContent?.trim() === 'Second archive entry' &&
+              document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_CLICK1' &&
+              !document.getElementById('btn-deny')?.disabled,
+            { message: 'extra deny button enabled for Second archive entry' },
+          );
+          await page.click('#btn-deny');
+          await page.waitFor(
+            () => Number(document.getElementById('audit-count-badge')?.textContent || '0') >= 1,
+            { message: 'extra audit entry added' },
+          );
+          await sseExtra.textPromise;
+          await page.click('#btn-archive-audit');
+          await page.waitFor(
+            () => document.getElementById('btn-archive-audit')?.classList.contains('armed'),
+            { message: 'archive #2 armed' },
+          );
+          await sleep(300);
+          await page.click('#btn-archive-audit');
+          await page.waitFor(
+            () => Number(document.getElementById('archive-count-badge')?.textContent || '0') >= 2,
+            { message: 'archive #2 created' },
           );
 
           await page.click('#tab-audit-archived');
@@ -283,21 +442,55 @@ runCase('A5-BROWSER-01', 'Full Elevated Execution side-pane workflows in Headles
             () => !document.getElementById('archive-select')?.disabled,
             { message: 'archive selector enabled' },
           );
+          const archValues = await page.evaluate(() =>
+            Array.from(document.getElementById('archive-select')?.options || []).map((o) => o.value),
+          );
+          assert.ok(archValues.length >= 2, `Expected >= 2 archives, got ${archValues.length}`);
+          await page.selectOption('#archive-select', archValues[1]);
           await page.waitFor(
             () => document.querySelectorAll('#archive-list .audit-item').length >= 1,
-            { message: 'archived audit entries rendered' },
+            { message: 'archive #1 entries rendered after switching selector' },
+          );
+          await page.selectOption('#archive-select', archValues[0]);
+          await page.waitFor(
+            () => document.querySelectorAll('#archive-list .audit-item').length >= 1,
+            { message: 'archive #2 entries rendered after switching back' },
           );
 
           await page.click('#btn-open-archives');
-          await page.waitFor(
-            () => true,
-            { timeoutMs: 200 },
-          );
           await sleep(80);
           assert.equal(openArchiveCalls.length, 1, 'Expected openArchiveDir spy to be invoked once');
 
+          // Corrupt archive error banner
+          await page.assertClean();
+          const corruptName = 'audit-corrupt-test.jsonl.gz';
+          const archiveDir = path.join(ctx.dataDir, 'archives');
+          fs.mkdirSync(archiveDir, { recursive: true });
+          fs.writeFileSync(path.join(archiveDir, corruptName), Buffer.from('NOT-VALID-GZIP'));
+          await page.click('#btn-refresh');
+          await page.waitFor(
+            () => Array.from(document.getElementById('archive-select')?.options || []).some((o) => o.value === 'audit-corrupt-test.jsonl.gz'),
+            { message: 'corrupt archive listed in selector' },
+          );
+          await page.selectOption('#archive-select', corruptName);
+          await page.waitForSelector('#archive-status.error', { visible: true });
+          assert.match(await page.getText('#archive-status'), /Failed to load archive/i);
+          page.resetDiagnostics();
+
           await page.click('#tab-audit-live');
           await page.waitForSelector('#audit-panel-live', { visible: true });
+
+          // Invalid settings validation feedback (-5 rejected client-side via toast banner).
+          // Run last so the 3.5s auto-hiding #toast-banner cannot shift .main-scroll mid-click on buttons below it.
+          await page.click('#btn-settings');
+          await page.waitForSelector('#settings-drawer', { visible: true });
+          await page.fill('#input-click1-timeout', '-5');
+          await page.click('#btn-save-config');
+          await page.waitForSelector('#toast-banner', { visible: true });
+          assert.match(await page.getText('#toast-banner'), /whole integers between 0 and 86400/i);
+          await page.fill('#input-click1-timeout', '60');
+          await page.click('#btn-settings');
+
           await page.assertNoHorizontalOverflow();
           await page.assertClean();
         });
