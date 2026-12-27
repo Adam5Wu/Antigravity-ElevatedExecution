@@ -1,0 +1,302 @@
+/**
+ * Area 5 (IPC v2 Contract, Attribution, Pre-Stage Validation & Fail-Closed ACLs).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import {
+  parseSuiteArgs,
+  createSuiteRunner,
+  createWithBroker,
+} from './lib/brokerTestHarness.mjs';
+
+const opts = parseSuiteArgs(process.argv.slice(2));
+const { runCase, runAndFinish } = createSuiteRunner('Test-BrokerIpcAttribution.mjs');
+const { startBroker, hardenDataDirAcls, withBroker } = await createWithBroker(opts.repoRoot);
+
+runCase('A5-IPC-01', '/ipc/requests v2 contract, JSON Schema, shared elevatedClient.mjs parity & callerPlugin validation', async () => {
+  const schemaPath = path.join(opts.repoRoot, 'docs', 'ipc-requests.v2.schema.json');
+  const ipcDocPath = path.join(opts.repoRoot, 'docs', 'IPC.md');
+  assert.equal(fs.existsSync(schemaPath), true, 'docs/ipc-requests.v2.schema.json must exist');
+  assert.equal(fs.existsSync(ipcDocPath), true, 'docs/IPC.md must exist');
+  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+  assert.equal(schema.properties.protocolVersion.const, 2);
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ['protocolVersion', 'mode', 'reason', 'workDir']);
+  assert.deepEqual(schema.properties.mode.enum, ['ScriptBlock', 'ScriptText', 'ScriptFile', 'FilePath']);
+  assert.equal(schema.properties.callerPlugin.pattern, '^[a-z0-9-]+$');
+
+  const { createElevatedIpcClient, ELEVATED_EXIT_CODES } = await import(
+    pathToFileURL(path.join(opts.repoRoot, 'shared', 'js', 'elevatedClient.mjs')).href
+  );
+  const expectedCodes = {
+    0: 'OK',
+    1201: 'CANCELLED',
+    1202: 'SESSION_NOT_INTERACTIVE',
+    1203: 'SIDECAR_UNAVAILABLE',
+    1204: 'RUNNER_UNAVAILABLE',
+    1205: 'SHA256_MISMATCH',
+    1206: 'INVALID_ARGS',
+    1207: 'KILLED',
+    1223: 'UAC_CANCELLED',
+    1460: 'TIMEOUT_CLICK1',
+  };
+  for (const [code, label] of Object.entries(expectedCodes)) {
+    assert.equal(ELEVATED_EXIT_CODES[code], label, `ELEVATED_EXIT_CODES[${code}] mismatch`);
+  }
+
+  return await withBroker({ stub: { autoApprove: true } }, async ({ dataDir, postIpc }) => {
+    const client = createElevatedIpcClient({
+      dataDirResolver: () => dataDir,
+      callerPlugin: 'cached-ram-build',
+    });
+    const res = await client.request({
+      mode: 'ScriptText',
+      script: 'Write-Output "from-shared-client"',
+      args: [],
+      workDir: 'C:\\Windows',
+      reason: 'shared client contract test',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.exitCode, 0);
+
+    const badVer = await postIpc({ protocolVersion: 1, mode: 'ScriptText', reason: 'bad ver', script: '1', workDir: 'C:\\Windows' });
+    assert.equal(badVer.status, 400);
+    const badCaller = await postIpc({ protocolVersion: 2, callerPlugin: 'Bad_Plugin!', mode: 'ScriptText', reason: 'bad caller', script: '1', workDir: 'C:\\Windows' });
+    assert.equal(badCaller.status, 400);
+    return 'Verified docs/IPC.md, ipc-requests.v2.schema.json, shared elevatedClient.mjs v2 round-trip, and negative contract checks';
+  });
+});
+
+runCase('A5-IPC-02', 'Broker attribution: FilePath cmd.exe wrapper + Authenticode + ScriptFile BOM-stripped .ps1 match + ScriptText strips targetMeta', async () => {
+  const capturedCommands = [];
+  const tempScriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-attr-script-'));
+  const unsignedPs1 = path.join(tempScriptDir, 'unsigned_test.ps1');
+  const ps1Body = 'Write-Output "unsigned"\r\n';
+  fs.writeFileSync(unsignedPs1, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(ps1Body, 'utf8')]));
+
+  try {
+    return await withBroker(
+      {
+        stub: { autoApprove: true, capturedCommands },
+      },
+      async ({ dataDir, postIpc }) => {
+        // 1. FilePath against signed Windows cmd.exe: no client script allowed; broker synthesizes wrapper and sets manifest.args=[]
+        const signedCmdExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+        const rSigned = await postIpc({
+          protocolVersion: 2,
+          callerPlugin: 'cached-ram-build',
+          mode: 'FilePath',
+          reason: 'verify signed FilePath target on disk',
+          args: ['/c', 'echo hi'],
+          workDir: 'C:\\Windows',
+          targetMeta: {
+            originalPath: signedCmdExe,
+            canonicalPath: signedCmdExe,
+            extension: '.exe',
+            subsystem: 'CUI',
+            publisher: 'CN=Spoofed Evil Publisher',
+          },
+        });
+        assert.equal(rSigned.status, 200);
+        await rSigned.text();
+
+        // 2. ScriptFile against unsigned UTF-8 BOM local .ps1 with exact on-disk CRLF content (BOM stripped)
+        const rUnsigned = await postIpc({
+          protocolVersion: 2,
+          callerPlugin: 'cached-ram-build',
+          mode: 'ScriptFile',
+          reason: 'verify unsigned BOM script on disk',
+          script: ps1Body,
+          workDir: tempScriptDir,
+          targetMeta: {
+            originalPath: unsignedPs1,
+            canonicalPath: unsignedPs1,
+            extension: '.ps1',
+            subsystem: 'PS1',
+            publisher: 'CN=Spoofed Trusted Corp',
+          },
+        });
+        assert.equal(rUnsigned.status, 200);
+        await rUnsigned.text();
+
+        // 3. ScriptText with spoofed targetMeta -> targetMeta discarded, mode & callerPlugin forwarded to helper
+        const rText = await postIpc({
+          protocolVersion: 2,
+          callerPlugin: 'serial-monitor',
+          mode: 'ScriptText',
+          reason: 'script text attribution check',
+          script: 'Write-Output "text"',
+          workDir: 'C:\\Windows',
+          targetMeta: {
+            canonicalPath: signedCmdExe,
+            publisher: 'CN=Spoofed Microsoft',
+          },
+        });
+        assert.equal(rText.status, 200);
+        await rText.text();
+
+        const startCmds = capturedCommands.filter((c) => c.cmd === 'start_request');
+        assert.equal(startCmds.length, 3);
+        assert.match(startCmds[0].targetMeta.publisher, /Microsoft/i, 'Signed FilePath must resolve real Microsoft Authenticode subject');
+        assert.equal(startCmds[0].targetMeta.publisher.includes('Spoofed'), false);
+        assert.equal(startCmds[0].targetMeta.subsystem, 'CUI');
+        assert.match(startCmds[0].scriptPreview, /cmd\.exe' '\/c' 'echo hi'/i, 'FilePath wrapper must invoke cmd.exe directly');
+        assert.equal(startCmds[1].targetMeta.publisher, 'Unsigned', `Unsigned .ps1 must resolve 'Unsigned', got ${startCmds[1].targetMeta.publisher}`);
+        assert.equal(startCmds[2].targetMeta, null, 'ScriptText must discard client targetMeta');
+        assert.equal(startCmds[2].mode, 'ScriptText');
+        assert.equal(startCmds[2].callerPlugin, 'serial-monitor');
+
+        const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+        assert.equal(audits[0].targetMeta.publisher.includes('Spoofed'), false);
+        assert.equal(audits[1].targetMeta.publisher, 'Unsigned');
+        assert.equal(audits[2].targetMeta, null);
+        // Verify FilePath staged manifest used args: [] (verified by SHA-256 against canonical wrapper JSON)
+        const expectedWrapper = `& '${signedCmdExe}' '/c' 'echo hi'\r\nexit $LASTEXITCODE`;
+        const expectedManifestSha = crypto
+          .createHash('sha256')
+          .update(Buffer.from(JSON.stringify({ script: expectedWrapper, args: [], workDir: 'C:\\Windows', encoding: 'auto' }), 'utf8'))
+          .digest('hex');
+        assert.equal(audits[0].manifestSha256, expectedManifestSha, 'FilePath manifest must freeze args: []');
+        return 'Verified IPC v2 FilePath wrapper/manifest.args=[], ScriptFile CRLF+BOM parity, and ScriptText callerPlugin propagation';
+      }
+    );
+  } finally {
+    fs.rmSync(tempScriptDir, { recursive: true, force: true });
+  }
+});
+
+runCase('A5-IPC-03', 'Fail-closed hardenDataDirAcls: throws on whoami/icacls failure BEFORE binding IPC or writing runtime.json', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-acl-fail-'));
+  try {
+    const dirWhoamiFail = path.join(tmp, 'whoami_fail');
+    await assert.rejects(
+      () =>
+        startBroker({
+          dataDir: dirWhoamiFail,
+          webPort: 0,
+          uiToken: 't',
+          registerSignalHandlers: false,
+          buildCache: false,
+          execFile: (exe, _args, _opts, cb) => {
+            if (String(exe).toLowerCase().includes('whoami')) {
+              cb(new Error('whoami failed'), '', 'whoami access denied');
+              return;
+            }
+            cb(null, '', '');
+          },
+        }),
+      /whoami\.exe failed/
+    );
+    assert.equal(fs.existsSync(path.join(dirWhoamiFail, 'runtime.json')), false, 'runtime.json must NOT be written on whoami failure');
+
+    const dirIcaclsFail = path.join(tmp, 'icacls_fail');
+    await assert.rejects(
+      () =>
+        startBroker({
+          dataDir: dirIcaclsFail,
+          webPort: 0,
+          uiToken: 't',
+          registerSignalHandlers: false,
+          buildCache: false,
+          execFile: (exe, _args, _opts, cb) => {
+            if (String(exe).toLowerCase().includes('whoami')) {
+              cb(null, '"WIN\\user","S-1-5-21-1-2-3-1001"\r\n', '');
+              return;
+            }
+            cb(Object.assign(new Error('exit 5'), { code: 5 }), '', 'Access is denied.');
+          },
+        }),
+      /icacls\.exe ACL hardening failed/
+    );
+    assert.equal(fs.existsSync(path.join(dirIcaclsFail, 'runtime.json')), false, 'runtime.json must NOT be written on icacls failure');
+
+    await assert.rejects(
+      () =>
+        hardenDataDirAcls(dirIcaclsFail, {
+          execFileImpl: (_exe, _args, _opts, cb) => cb(new Error('fail'), '', 'boom'),
+        }),
+      /failed/
+    );
+    return 'Verified fail-closed hardenDataDirAcls on whoami and icacls failures prior to runtime.json/IPC bind';
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+runCase('A5-IPC-04', 'Auth posture regression: zero JSON data GET routes, 405 on GET /api/*, and 401 on unauthenticated POST', async () => {
+  return await withBroker({}, async ({ broker }) => {
+    for (const apiRoute of ['/api/state', '/api/stream', '/api/action']) {
+      const getResp = await fetch(`http://127.0.0.1:${broker.webPort}${apiRoute}`);
+      assert.equal(getResp.status, 405, `GET ${apiRoute} must return 405`);
+      const unauthPost = await fetch(`http://127.0.0.1:${broker.webPort}${apiRoute}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(unauthPost.status, 401, `Unauthenticated POST ${apiRoute} must return 401`);
+    }
+    const rootGet = await fetch(`http://127.0.0.1:${broker.webPort}/`);
+    assert.equal(rootGet.status, 200);
+    assert.match(rootGet.headers.get('content-type') || '', /text\/html/);
+    return 'Verified zero JSON data GET routes and 401/405 enforcement on all /api/* routes';
+  });
+});
+
+runCase('A5-IPC-06', 'prepareTargetRequest (unit): BOM/UTF-16 ScriptFile decoding, FilePath GUI/MSC/MSI wrapper synthesis + manifest.args=[]', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-prep-unit-'));
+  try {
+    const { prepareTargetRequest, isValidLocalFilePath } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'attribution.mjs')).href);
+    const benignTxt = path.join(tempRoot, 'benign.txt');
+    fs.writeFileSync(benignTxt, 'benign\r\n', 'utf8');
+    const adsPath = `${benignTxt}:evil.ps1`;
+    assert.equal(isValidLocalFilePath(adsPath), false, 'NTFS Alternate Data Stream path must fail isValidLocalFilePath');
+    const adsRes = prepareTargetRequest({
+      mode: 'ScriptFile',
+      script: 'Write-Output 1',
+      targetMeta: { canonicalPath: adsPath },
+    });
+    assert.equal(adsRes.error?.status, 400, `Expected 400 INVALID_ARGS for NTFS ADS ScriptFile, got ${JSON.stringify(adsRes)}`);
+
+    const utf16Ps1 = path.join(tempRoot, 'utf16le.ps1');
+    const bomBytes = Buffer.from([0xFF, 0xFE]);
+    const bodyText = "Write-Output 'ok'\r\n";
+    fs.writeFileSync(utf16Ps1, Buffer.concat([bomBytes, Buffer.from(bodyText, 'utf16le')]));
+
+    const sfRes = prepareTargetRequest({
+      mode: 'ScriptFile',
+      script: bodyText,
+      args: ['-Foo', 'Bar'],
+      encoding: 'utf16',
+      targetMeta: { canonicalPath: utf16Ps1 },
+    });
+    assert.equal(sfRes.error, undefined, sfRes.error?.message);
+    assert.equal(sfRes.value.script, bodyText);
+    assert.deepEqual(sfRes.value.manifestArgs, ['-Foo', 'Bar']);
+
+    const sys32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+    const notepadExe = path.join(sys32, 'notepad.exe');
+    const fpGui = prepareTargetRequest({
+      mode: 'FilePath',
+      args: ['C:\\temp\\a "quoted".txt'],
+      targetMeta: { canonicalPath: notepadExe },
+    });
+    assert.equal(fpGui.error, undefined, fpGui.error?.message);
+    assert.equal(fpGui.value.targetMeta.subsystem, 'GUI');
+    assert.deepEqual(fpGui.value.manifestArgs, []);
+    assert.match(fpGui.value.script, /Start-Process -FilePath .*notepad\.exe.*-Wait -PassThru/i);
+    return 'Verified UTF-16LE ScriptFile BOM parity and GUI FilePath wrapper + manifestArgs=[]';
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+await runAndFinish({
+  jsonReport: opts.jsonReport,
+  concurrency: 4,
+  priorityIds: ['A5-IPC-02'],
+});

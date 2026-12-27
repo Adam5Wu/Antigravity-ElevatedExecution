@@ -88,11 +88,11 @@ function Invoke-RegisteredTestCases {
     }
     if (-not (Get-Command 'Get-OrderedTestItems' -ErrorAction SilentlyContinue) -or
         -not (Get-Command 'Resolve-TestOrderConfig' -ErrorAction SilentlyContinue)) {
-        $resolversPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\ps\TestEnvResolvers.ps1'
-        if (-not [System.IO.File]::Exists($resolversPath)) {
-            throw "Required shared TestEnvResolvers helper not found: $resolversPath"
+        $orderPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\test\TestOrder.ps1'
+        if (-not [System.IO.File]::Exists($orderPath)) {
+            throw "Required shared TestOrder helper not found: $orderPath"
         }
-        . $resolversPath
+        . $orderPath
     }
 
     $isStandalone = [string]::IsNullOrWhiteSpace($env:AGY_TEST_SEED)

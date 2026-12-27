@@ -1176,12 +1176,30 @@ namespace AgentElevation
                     if (outDone) { try { outStream.Dispose(); } catch { } }
                     if (errDone) { try { errStream.Dispose(); } catch { } }
 
-                    tryWrite(3, BitConverter.GetBytes(exitCode));
+                    lock (pipeLock)
+                    {
+                        if (!state.PipeBroken)
+                        {
+                            try
+                            {
+                                RunnerNative.WriteFrame(pipe, 3, BitConverter.GetBytes(exitCode));
+                            }
+                            catch (IOException) { }
+                            catch (ObjectDisposedException) { }
+                        }
+                        state.PipeBroken = true;
+                        Interlocked.Exchange(ref state.JobTerminated, 1);
+                    }
                 }
                 else
                 {
                     try { stopEvent.Set(); } catch (ObjectDisposedException) { }
                     timerStopped = timerThread.Join(500);
+                    lock (pipeLock)
+                    {
+                        state.PipeBroken = true;
+                        Interlocked.Exchange(ref state.JobTerminated, 1);
+                    }
                 }
 
                 if (timerStopped)

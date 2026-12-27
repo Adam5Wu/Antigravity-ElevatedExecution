@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-pack-'
@@ -33,7 +33,7 @@ try {
         $fakeSrc = Join-Path $tempRoot 'reg_src'
         $files = [ordered]@{
             'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
-            'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v1.schema.json' = '{}'
+            'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v2.schema.json' = '{}'
             'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
             'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
             'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\helper\Program.cs' = 'c'; 'sidecars\broker\helper\BrokerEngine.cs' = 'e'
@@ -45,8 +45,10 @@ try {
             New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null
             [System.IO.File]::WriteAllText($p, $files[$rel], $Utf8NoBom)
         }
-        foreach ($shDir in @('ps', 'js', 'ui')) {
-            Copy-Item -LiteralPath (Join-Path $RepoRoot "shared\$shDir") -Destination (Join-Path $fakeSrc "shared\$shDir") -Recurse -Force
+        foreach ($shDir in @('ps', 'js', 'ui', 'test')) {
+            if (Test-Path -LiteralPath (Join-Path $RepoRoot "shared\$shDir")) {
+                Copy-Item -LiteralPath (Join-Path $RepoRoot "shared\$shDir") -Destination (Join-Path $fakeSrc "shared\$shDir") -Recurse -Force
+            }
         }
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'shared\LICENSE') -Destination (Join-Path $fakeSrc 'shared\LICENSE') -Force
         $fakeReg = Join-Path $fakeSrc 'Register-Plugin.ps1'
@@ -65,10 +67,10 @@ try {
         }
 
         $null = & $fakeReg -PluginDir $dest -Force 6>$null
-        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v1.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\dataDir.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\twoClickArm.js')) {
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\dataDir.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\twoClickArm.js')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
         }
-        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js')) {
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'shared\test')) {
             if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
         }
         $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
@@ -113,6 +115,8 @@ try {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $unpackedDir)
         if (Test-Path -LiteralPath (Join-Path $unpackedDir '.git')) { throw 'Release zip must not contain .git' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'tests')) { throw 'Release zip must not contain tests/' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'TODO.md')) { throw 'Release zip must not contain TODO.md' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\test')) { throw 'Release zip must not contain shared\test' }
         if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\ps\Mirror-PluginFiles.ps1') -PathType Leaf)) {
             throw 'Release zip missing flattened shared\ps\Mirror-PluginFiles.ps1'
         }
@@ -127,14 +131,16 @@ try {
             'LICENSE',
             'README.md',
             'docs\IPC.md',
-            'docs\ipc-requests.v1.schema.json',
+            'docs\ipc-requests.v2.schema.json',
             'tools\Invoke-Elevated.ps1',
             'sidecars\broker\main.mjs',
             'sidecars\broker\ui\twoClick.js',
             'shared\js\dataDir.mjs',
             'shared\js\sidecarBootstrap.mjs',
+            'shared\ui\sidecarClient.js',
+            'shared\ui\themeSync.js',
             'shared\ui\twoClickArm.js'
-        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png') -ThrowOnFailure
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'TODO.md', 'shared\test') -ThrowOnFailure
         "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, and isolated Register-Plugin -PluginDir passed"
     }
 

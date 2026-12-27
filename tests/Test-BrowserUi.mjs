@@ -79,7 +79,7 @@ async function withBrokerPage(artifactName, brokerOverrides, fn) {
 
 async function openAndDenyRequest(page, ctx, reason, callerPlugin = 'test-plugin') {
   const sse = await ctx.openSse({
-    protocolVersion: 1,
+    protocolVersion: 2,
     mode: 'ScriptText',
     callerPlugin,
     reason,
@@ -149,7 +149,7 @@ runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout &
     await page.click('#btn-settings');
 
     const sseSlow = await ctx.openSse({
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: 'ScriptText',
       callerPlugin: 'slow-start-test',
       reason: 'SLOW_START pre-click1 check',
@@ -172,7 +172,7 @@ runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout &
     await sseSlow.textPromise;
 
     const sseUac = await ctx.openSse({
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: 'ScriptText',
       callerPlugin: 'uac-cancel-test',
       reason: 'AWAIT_UAC_HANG cancel check',
@@ -219,7 +219,7 @@ runCase('A5-BROWSER-03', 'Click-1 Deny, verified ScriptFile RUNNING, queue, remi
 
     // ScriptText AWAITING_CLICK1: attribution, countdown, script collapse, Deny -> Audit
     const sse1 = await ctx.openSse({
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: 'ScriptText',
       callerPlugin: 'cached-ram-build',
       reason: 'Browser UI ScriptText deny test',
@@ -252,7 +252,7 @@ runCase('A5-BROWSER-03', 'Click-1 Deny, verified ScriptFile RUNNING, queue, remi
     const scriptFilePath = path.join(ctx.tempRoot, 'trusted.ps1');
     fs.writeFileSync(scriptFilePath, 'Write-Output "running-script-file"\n', 'utf8');
     const sse2 = await ctx.openSse({
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: 'ScriptFile',
       callerPlugin: 'test-plugin',
       reason: 'CHATTY broker-verified ScriptFile test',
@@ -294,7 +294,7 @@ runCase('A5-BROWSER-03', 'Click-1 Deny, verified ScriptFile RUNNING, queue, remi
     assert.equal(await page.hasClass('#btn-follow-output', 'active'), true);
 
     const sse3 = await ctx.openSse({
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: 'ScriptText',
       callerPlugin: 'queue-test',
       reason: 'Queued secondary request',

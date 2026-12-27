@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-sla-'

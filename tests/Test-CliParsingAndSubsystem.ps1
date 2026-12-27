@@ -1,8 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 3: real CLI (tools\Invoke-Elevated.ps1) PE subsystem parsing, -FilePath allowlist,
-System32/HKLM PATH isolation, wrapper generation (Unicode-quote & Win32 argv quoting), and
-opaque-box CLI IPC / negative path verification.
+Area 3 (part 1): CLI target validation, PE subsystem parsing, -FilePath allowlist,
+System32/HKLM PATH isolation, wrapper quoting, and Read-ScriptFileStrict encoding checks.
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +14,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
     if (-not [string]::IsNullOrWhiteSpace($resolvedNode)) { $AgyNodePath = $resolvedNode }
@@ -115,265 +114,30 @@ function Invoke-CliInProcess {
     }
 }
 
-function Resolve-NodeLaunchSpec {
-    param([Parameter(Mandatory = $true)][string]$NodePath)
-    $ext = [System.IO.Path]::GetExtension($NodePath).ToLowerInvariant()
-    if ($ext -in @('.cmd', '.bat') -and [System.IO.File]::Exists($NodePath)) {
-        $cmdText = [System.IO.File]::ReadAllText($NodePath)
-        $envVars = @{}
-        foreach ($m in [regex]::Matches($cmdText, '(?im)^\s*set\s+([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*)')) {
-            $envVars[$m.Groups[1].Value] = $m.Groups[2].Value.Trim()
-        }
-        $exeMatch = [regex]::Match($cmdText, '(?im)^\s*(?:"([^"]+\.exe)"|([^\s"]+\.exe))\s+%\*')
-        if ($exeMatch.Success) {
-            $candidate = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
-            if ([System.IO.File]::Exists($candidate)) {
-                return [pscustomobject]@{
-                    FilePath = $candidate
-                    UseCmd   = $false
-                    CmdPath  = $NodePath
-                    Env      = $envVars
-                }
-            }
-        }
-        return [pscustomobject]@{
-            FilePath = 'cmd.exe'
-            UseCmd   = $true
-            CmdPath  = $NodePath
-            Env      = @{}
-        }
-    }
-    return [pscustomobject]@{
-        FilePath = $NodePath
-        UseCmd   = $false
-        CmdPath  = $NodePath
-        Env      = @{}
-    }
-}
-
-function Start-BgChild {
-    param(
-        [string]$FilePath,
-        [string[]]$ArgumentList = @(),
-        [string]$RawArguments,
-        [string]$PsFile,
-        [string[]]$PsArgs = @(),
-        [hashtable]$Env,
-        [System.Collections.Generic.List[object]]$TrackList
-    )
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    if ($PsFile) {
-        $psi.FileName = 'powershell.exe'
-        $psi.Arguments = Join-ArgLine (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $PsFile) + @($PsArgs))
-    }
-    else {
-        $psi.FileName = $FilePath
-        $psi.Arguments = if ($PSBoundParameters.ContainsKey('RawArguments')) { $RawArguments } else { Join-ArgLine $ArgumentList }
-    }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            if ($null -eq $Env[$k]) { $psi.EnvironmentVariables.Remove($k) }
-            else { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
-        }
-    }
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $handle = [pscustomobject]@{
-        Process   = $p
-        OutTask   = $p.StandardOutput.ReadToEndAsync()
-        ErrTask   = $p.StandardError.ReadToEndAsync()
-        Psi       = $psi
-        Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Collected = $false
-    }
-    if ($null -ne $TrackList) {
-        $TrackList.Add($handle) | Out-Null
-    }
-    return $handle
-}
-
-function Wait-BgChild {
-    param(
-        [Parameter(Mandatory = $true)]$Handle,
-        [int]$TimeoutMs = 30000
-    )
-    $p = $Handle.Process
-    $remainingMs = [Math]::Max(5000, $TimeoutMs - [int]$Handle.Stopwatch.ElapsedMilliseconds)
-    if (-not $p.WaitForExit($remainingMs)) {
-        try { $null = & taskkill.exe /F /T /PID $p.Id 2>&1 } catch {}
-        try { $p.Kill() } catch {}
-        try { $null = $p.WaitForExit(5000) } catch {}
-        $partial = if ($Handle.OutTask.Wait(2000)) { $Handle.OutTask.Result } else { '' }
-        throw ("Background child timed out after {0} ms: {1} {2}`nstdout: {3}" -f $TimeoutMs, $Handle.Psi.FileName, $Handle.Psi.Arguments, $partial)
-    }
-    $p.WaitForExit()
-    $Handle.Stopwatch.Stop()
-    $exitCode = $p.ExitCode
-    $stdout = $Handle.OutTask.Result
-    $stderr = $Handle.ErrTask.Result
-    $Handle.Collected = $true
-    $p.Dispose()
-    return [pscustomobject]@{
-        ExitCode  = $exitCode
-        Stdout    = $stdout
-        Stderr    = $stderr
-        ElapsedMs = $Handle.Stopwatch.ElapsedMilliseconds
-    }
-}
-
-$tempRoot = Join-Path $env:TEMP ('ae-area3-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = Join-Path $env:TEMP ('ae-area3-parse-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $origLocation = Get-Location
-$bgHandles = New-Object 'System.Collections.Generic.List[object]'
 
 try {
     $sys32 = [System.Environment]::SystemDirectory
     $winRoot = $env:SystemRoot
 
-    # Pre-start independent child processes early so their startup overlaps with in-process Tier 1/2 checks.
     $echoScript = Join-Path $tempRoot 'echo_win32_args.ps1'
     [System.IO.File]::WriteAllText($echoScript, "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)`r`nforeach (`$a in `$args) { [Console]::Out.WriteLine('ARG=' + `$a) }`r`n", $Utf8Bom)
     $rtArgs = @('plain', '', 'space arg', 'say "hi"', 'C:\space dir\', 'a\"b\', "unicode’quote; echo x")
     $rawArgLine = "-NoProfile -ExecutionPolicy Bypass -File `"$echoScript`" " + (ConvertTo-Win32CommandLine -ArgList $rtArgs)
-    $bgEcho = Start-BgChild -FilePath 'powershell.exe' -RawArguments $rawArgLine -TrackList $bgHandles
-
-    $emptyAppData = Join-Path $tempRoot 'empty_appdata'
-    New-Item -ItemType Directory -Path $emptyAppData -Force | Out-Null
-    $noSidecarEnv = @{ ANTIGRAVITY_APP_DATA_DIR = $emptyAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
-    $bgNoSidecar = Start-BgChild -PsFile $cliPath -PsArgs @('-ScriptText', 'Write-Output 1', '-Reason', 'test no sidecar') -Env $noSidecarEnv -TrackList $bgHandles
-
-    $mockAppData = Join-Path $tempRoot 'mock_appdata'
-    $brokerData = Join-Path $mockAppData 'sidecar_data\elevated-exec\broker\data'
-    $capturedPath = Join-Path $tempRoot 'captured_requests.json'
-    $errAppData = Join-Path $tempRoot 'err_appdata'
-    $errData = Join-Path $errAppData 'sidecar_data\elevated-exec\broker\data'
-    $bgMockBrokerHandle = $null
-    $bgMockErrHandle = $null
-
-    if (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) {
-        New-Item -ItemType Directory -Path $brokerData, $errData -Force | Out-Null
-        $mockServerJs = @'
-import http from 'node:http';
-import fs from 'node:fs';
-import crypto from 'node:crypto';
-const dataDir = process.env.MOCK_DATA_DIR;
-const capturedFile = process.env.CAPTURED_FILE;
-const token = crypto.randomBytes(32).toString('hex');
-const captured = [];
-const server = http.createServer((req, res) => {
-  if (req.method === 'POST' && req.url === '/ipc/requests') {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      if ((req.headers.authorization || '') !== `Bearer ${token}`) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
-      }
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      captured.push(body);
-      fs.writeFileSync(capturedFile, JSON.stringify(captured, null, 2), 'utf8');
-      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
-      res.flushHeaders();
-      if (String(body.reason || '').includes('SSE_RICH')) {
-        const esc = (o) => JSON.stringify(o).replace(/[\u0080-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-        res.write(`: keepalive\n\n`);
-        res.write(`event: pending\ndata: ${JSON.stringify({ requestId: 'req-rich' })}\n\n`);
-        res.write(`event: state\ndata: ${JSON.stringify({ state: 'RUNNING' })}\n\n`);
-        res.write(`event: stdout\ndata: not-json{\n\n`);
-        res.write(`event: stdout\ndata: ${esc({ text: 'esc-\u72b6\u6001-\ud83d\ude00\n' })}\n\n`);
-        res.write(`event: stdout\ndata: ${JSON.stringify({ text: 'raw-状态-😀\n' })}\n\n`);
-        res.write(`event: stderr\ndata: ${JSON.stringify({ text: 'err-状态\n' })}\n\n`);
-        setTimeout(() => {
-          res.write('event: stdout\nda');
-          setTimeout(() => {
-            res.write(`ta: ${JSON.stringify({ text: 'split-ok\n' })}\n\n`);
-            res.end(`event: outcome\ndata: ${JSON.stringify({ outcome: 'FAILED', exitCode: 5, message: 'boom-状态' })}\n`);
-          }, 80);
-        }, 80);
-        return;
-      }
-      res.write(`event: pending\ndata: ${JSON.stringify({ requestId: 'req-' + captured.length, state: 'AWAITING_CLICK1' })}\n\n`);
-      res.write(`event: stdout\ndata: ${JSON.stringify({ text: 'MOCK_OK:' + body.mode + '\n' })}\n\n`);
-      res.write(`event: outcome\ndata: ${JSON.stringify({ outcome: 'COMPLETED', exitCode: 0, message: 'done' })}\n\n`);
-      res.end();
-    });
-    return;
-  }
-  res.writeHead(404);
-  res.end();
-});
-server.listen(0, '127.0.0.1', () => {
-  const port = server.address().port;
-  fs.writeFileSync(`${dataDir}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
-  console.log(`READY:${port}`);
-});
-'@
-        $mockServerFile = Join-Path $tempRoot 'mock_broker.mjs'
-        [System.IO.File]::WriteAllText($mockServerFile, $mockServerJs, $Utf8NoBom)
-
-        $mockErrJs = @'
-import http from 'node:http';
-import fs from 'node:fs';
-import crypto from 'node:crypto';
-const token = crypto.randomBytes(32).toString('hex');
-const send = (res, code, body, type) => { res.writeHead(code, { 'Content-Type': type || 'application/json' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
-const server = http.createServer((req, res) => {
-  const chunks = [];
-  req.on('data', c => chunks.push(c));
-  req.on('end', () => {
-    if ((req.headers.authorization || '') !== `Bearer ${token}`) return send(res, 401, { error: 'unauthorized' });
-    const reason = String(JSON.parse(Buffer.concat(chunks).toString('utf8')).reason || '');
-    if (reason === 'E409J') return send(res, 409, { outcome: 'SESSION_NOT_INTERACTIVE', exitCode: 1202, message: 'no interactive desktop' });
-    if (reason === 'E409P') return send(res, 409, 'busy-plain', 'text/plain');
-    if (reason === 'E400J') return send(res, 400, { outcome: 'INVALID_ARGS', exitCode: 1206, message: 'bad-request-msg' });
-    if (reason === 'E413M') return send(res, 413, { message: 'too-large-msg' });
-    if (reason === 'E404') return send(res, 404, 'nope', 'text/plain');
-    if (reason === 'E500') return send(res, 500, 'kaput', 'text/plain');
-    if (reason === 'E401') return send(res, 401, { error: 'x' });
-    send(res, 418, 'teapot', 'text/plain');
-  });
-});
-server.listen(0, '127.0.0.1', () => {
-  const port = server.address().port;
-  fs.writeFileSync(`${process.env.MOCK_DATA_DIR}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
-  console.log(`READY:${port}`);
-});
-'@
-        $mockErrFile = Join-Path $tempRoot 'mock_err_broker.mjs'
-        [System.IO.File]::WriteAllText($mockErrFile, $mockErrJs, $Utf8NoBom)
-
-        $nodeLaunch = Resolve-NodeLaunchSpec -NodePath $AgyNodePath
-        $psiNode1 = New-Object System.Diagnostics.ProcessStartInfo
-        $psiNode1.FileName = $nodeLaunch.FilePath
-        $psiNode1.Arguments = if ($nodeLaunch.UseCmd) { '/d /c "' + (Join-ArgLine @($nodeLaunch.CmdPath, $mockServerFile)) + '"' } else { Join-ArgLine @($mockServerFile) }
-        $psiNode1.UseShellExecute = $false
-        $psiNode1.CreateNoWindow = $true
-        $psiNode1.RedirectStandardOutput = $true
-        $psiNode1.RedirectStandardError = $true
-        foreach ($k in $nodeLaunch.Env.Keys) { $psiNode1.EnvironmentVariables[$k] = $nodeLaunch.Env[$k] }
-        $psiNode1.EnvironmentVariables['MOCK_DATA_DIR'] = $brokerData
-        $psiNode1.EnvironmentVariables['CAPTURED_FILE'] = $capturedPath
-        $bgMockBrokerHandle = [pscustomobject]@{ Process = [System.Diagnostics.Process]::Start($psiNode1); Collected = $false }
-        $bgHandles.Add($bgMockBrokerHandle) | Out-Null
-
-        $psiNode2 = New-Object System.Diagnostics.ProcessStartInfo
-        $psiNode2.FileName = $nodeLaunch.FilePath
-        $psiNode2.Arguments = if ($nodeLaunch.UseCmd) { '/d /c "' + (Join-ArgLine @($nodeLaunch.CmdPath, $mockErrFile)) + '"' } else { Join-ArgLine @($mockErrFile) }
-        $psiNode2.UseShellExecute = $false
-        $psiNode2.CreateNoWindow = $true
-        $psiNode2.RedirectStandardOutput = $true
-        $psiNode2.RedirectStandardError = $true
-        foreach ($k in $nodeLaunch.Env.Keys) { $psiNode2.EnvironmentVariables[$k] = $nodeLaunch.Env[$k] }
-        $psiNode2.EnvironmentVariables['MOCK_DATA_DIR'] = $errData
-        $bgMockErrHandle = [pscustomobject]@{ Process = [System.Diagnostics.Process]::Start($psiNode2); Collected = $false }
-        $bgHandles.Add($bgMockErrHandle) | Out-Null
-    }
+    $psiEcho = New-Object System.Diagnostics.ProcessStartInfo
+    $psiEcho.FileName = 'powershell.exe'
+    $psiEcho.Arguments = $rawArgLine
+    $psiEcho.UseShellExecute = $false
+    $psiEcho.CreateNoWindow = $true
+    $psiEcho.RedirectStandardOutput = $true
+    $psiEcho.RedirectStandardError = $true
+    $psiEcho.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psiEcho.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $bgEchoProc = [System.Diagnostics.Process]::Start($psiEcho)
+    $bgEchoOutTask = $bgEchoProc.StandardOutput.ReadToEndAsync()
+    $bgEchoErrTask = $bgEchoProc.StandardError.ReadToEndAsync()
 
     # --- TIER 1 ---
     Invoke-TestCase -Id 'A3-T1-01' -Name 'Real Get-PeSubsystemInfo on Windows System32, Windows, and SysWOW64 binaries' -Body {
@@ -426,7 +190,6 @@ server.listen(0, '127.0.0.1', () => {
             throw "Unexpected regedit resolution: $($t2 | ConvertTo-Json -Compress)"
         }
 
-        # Synthetic or unverified non-Valid binary must never report a signer
         $unsignedExe = Join-Path $tempRoot 'unsigned.exe'
         New-SyntheticPeFile -Path $unsignedExe -Magic 0x020B -Subsystem 3
         $t3 = Resolve-AllowedElevatedTarget -TargetPath $unsignedExe
@@ -434,7 +197,7 @@ server.listen(0, '127.0.0.1', () => {
 
         $copiedWhoami = Join-Path $tempRoot 'copied_whoami.exe'
         Copy-Item -LiteralPath "$sys32\whoami.exe" -Destination $copiedWhoami -Force
-        [System.IO.File]::AppendAllText($copiedWhoami, '0', $Utf8NoBom) # tamper 1 byte to invalidate catalog hash
+        [System.IO.File]::AppendAllText($copiedWhoami, '0', $Utf8NoBom)
         $t4 = Resolve-AllowedElevatedTarget -TargetPath $copiedWhoami
         if ($t4.publisher -notmatch '^(Unsigned|Untrusted signature)' -or $t4.publisher -match 'Microsoft') {
             throw "Tampered copy must never report Microsoft signer: $($t4.publisher)"
@@ -560,7 +323,6 @@ server.listen(0, '127.0.0.1', () => {
     }
 
     Invoke-TestCase -Id 'A3-T2-06' -Name 'Unicode-quote wrapper safety (PS AST single command + literal args) and ConvertTo-Win32CommandLine quoting' -Body {
-        # 1. Unicode single-quote variants U+2018..U+201B and ASCII ' in paths and args must NEVER break out of '...'
         $uQuotes = @([char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
         $evilDir = Join-Path $tempRoot ("O'Reilly $($uQuotes[0])Dir$($uQuotes[1])")
         New-Item -ItemType Directory -Path $evilDir -Force | Out-Null
@@ -580,7 +342,6 @@ server.listen(0, '127.0.0.1', () => {
             ''
         )
 
-        # CUI AST assertion: exact 2 statements (PipelineAst with 1 CommandAst + ExitStatementAst) and literal SingleQuoted elements
         $cuiMeta = Resolve-AllowedElevatedTarget -TargetPath $cuiExe
         $cuiWrap = New-ElevatedWrapperScript -TargetMeta $cuiMeta -ArgList $evilArgs
         $toks = $null; $errs = $null
@@ -608,7 +369,6 @@ server.listen(0, '127.0.0.1', () => {
             }
         }
 
-        # GUI and MSI AST assertions: single Start-Process assignment + literal single-quoted -ArgumentList string
         foreach ($pair in @(
             @{ Label = 'GUI'; Meta = (Resolve-AllowedElevatedTarget -TargetPath $guiExe); ExpectedExe = $guiExe; ExpectedArgv = $evilArgs },
             @{ Label = 'MSI'; Meta = (Resolve-AllowedElevatedTarget -TargetPath $msiPkg); ExpectedExe = (Join-Path $sys32 'msiexec.exe'); ExpectedArgv = (@('/i', $msiPkg) + $evilArgs) }
@@ -641,7 +401,6 @@ server.listen(0, '127.0.0.1', () => {
             }
         }
 
-        # 2. ConvertTo-Win32CommandLine exact unit checks + child Win32 round-trip (empty, quotes, trailing backslashes)
         $exactMap = @(
             @{ In = @(''); Expect = '""' },
             @{ In = @('plain', 'a b'); Expect = 'plain "a b"' },
@@ -654,10 +413,16 @@ server.listen(0, '127.0.0.1', () => {
             if ($got -cne $m.Expect) { throw "ConvertTo-Win32CommandLine mismatch: expected [$($m.Expect)] got [$got]" }
         }
 
-        $childRes = Wait-BgChild -Handle $bgEcho -TimeoutMs 30000
-        if ($childRes.ExitCode -ne 0) { throw "Win32 argv echo child failed ($($childRes.ExitCode)): $($childRes.Stderr)" }
-        $gotLines = @($childRes.Stdout -split "`r?`n" | Where-Object { $_ -like 'ARG=*' })
-        if ($gotLines.Count -ne $rtArgs.Count) { throw "Expected $($rtArgs.Count) echoed args, got $($gotLines.Count): $($childRes.Stdout)" }
+        if (-not $bgEchoProc.WaitForExit(30000)) {
+            try { $null = & taskkill.exe /F /T /PID $bgEchoProc.Id 2>&1 } catch {}
+            throw 'Win32 argv echo child timed out'
+        }
+        $bgEchoProc.WaitForExit()
+        $echoOut = $bgEchoOutTask.Result
+        $echoErr = $bgEchoErrTask.Result
+        if ($bgEchoProc.ExitCode -ne 0) { throw "Win32 argv echo child failed ($($bgEchoProc.ExitCode)): $echoErr" }
+        $gotLines = @($echoOut -split "`r?`n" | Where-Object { $_ -like 'ARG=*' })
+        if ($gotLines.Count -ne $rtArgs.Count) { throw "Expected $($rtArgs.Count) echoed args, got $($gotLines.Count): $echoOut" }
         for ($i = 0; $i -lt $rtArgs.Count; $i++) {
             $actual = $gotLines[$i].Substring(4)
             if ($actual -cne $rtArgs[$i]) { throw "Win32 argv round-trip mismatch at [$i]: expected [$($rtArgs[$i])] got [$actual]" }
@@ -694,7 +459,7 @@ server.listen(0, '127.0.0.1', () => {
         'Extensionless names resolve only to allowlisted types; disallowed extensions and invalid names fail with INVALID_ARGS'
     }
 
-    Invoke-TestCase -Id 'A3-T2-09' -Name 'Read-ScriptFileStrict reports active system OEM code page on invalid UTF-8 and decodes -Encoding oem cleanly' -Body {
+    Invoke-TestCase -Id 'A3-T2-09' -Name 'Reject -ScriptFile -Encoding oem (1206) and non-.ps1 -ScriptFile while preserving CP<OEMCP> reporting and oem child decoding' -Body {
         $regVal = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -Name 'OEMCP').OEMCP
         $activeOemCp = 0
         if (-not [int]::TryParse([string]$regVal, [ref]$activeOemCp) -or $activeOemCp -le 0) {
@@ -702,181 +467,43 @@ server.listen(0, '127.0.0.1', () => {
         }
 
         $badUtf8File = Join-Path $tempRoot 'invalid_utf8_oem.ps1'
-        # 0xD6 0xD0 (CP936 '中': 0xD6 is 2-byte UTF-8 lead, 0xD0 is not 10xxxxxx) + CRLF is strictly invalid UTF-8.
         $rawBytes = [byte[]](0xD6, 0xD0, 0x0D, 0x0A)
         [System.IO.File]::WriteAllBytes($badUtf8File, $rawBytes)
 
         $msg = Assert-Throws { Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'auto' } -Pattern ("INVALID_ARGS \(1206\): .*invalid UTF-8 bytes.*for CP$activeOemCp\b") -Because 'invalid UTF-8 in auto mode'
-        $oemDecoded = Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'oem'
-        $expectedText = [System.Text.Encoding]::GetEncoding($activeOemCp).GetString($rawBytes)
-        if ($oemDecoded -cne $expectedText) {
-            throw "OEM decode mismatch for CP${activeOemCp}: expected '$expectedText', got '$oemDecoded'"
+
+        $emptyAppData = Join-Path $tempRoot 'empty_appdata_oem'
+        New-Item -ItemType Directory -Path $emptyAppData -Force | Out-Null
+        $noSidecarEnv = @{ ANTIGRAVITY_APP_DATA_DIR = $emptyAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
+
+        $validPs1 = Join-Path $tempRoot 'valid_utf8.ps1'
+        [System.IO.File]::WriteAllText($validPs1, "Write-Output 'ok'`r`n", $Utf8NoBom)
+        $rOemReject = Invoke-CliInProcess -Params @{ ScriptFile = $validPs1; Encoding = 'oem'; Reason = 'reject scriptfile oem' } -Env $noSidecarEnv
+        if ($rOemReject.ExitCode -ne 1206 -or ($rOemReject.Stdout + $rOemReject.Stderr) -notmatch 'INVALID_ARGS') {
+            throw "Expected INVALID_ARGS (1206) on -ScriptFile -Encoding oem, got exit=$($rOemReject.ExitCode) out=$($rOemReject.Stdout) err=$($rOemReject.Stderr)"
         }
-        "Verified Read-ScriptFileStrict invalid UTF-8 error cites CP$activeOemCp and -Encoding oem decodes with CP$activeOemCp ($msg)"
-    }
 
-    # --- REPO INTEGRATION (live tools\Invoke-Elevated.ps1 child invocations) ---
-    Invoke-TestCase -Id 'A3-REPO-01' -Name 'Repo tools\Invoke-Elevated.ps1 negative rejections (.bat/.cmd/.lnk/dir/URI/.ps1/missing sidecar)' -Body {
-        $envMap = $noSidecarEnv
+        $badExt = Join-Path $tempRoot 'not_ps1.txt'
+        [System.IO.File]::WriteAllText($badExt, "Write-Output 'ok'`r`n", $Utf8NoBom)
+        $rExtReject = Invoke-CliInProcess -Params @{ ScriptFile = $badExt; Reason = 'reject non-ps1 scriptfile' } -Env $noSidecarEnv
+        if ($rExtReject.ExitCode -ne 1206 -or ($rExtReject.Stdout + $rExtReject.Stderr) -notmatch 'INVALID_ARGS') {
+            throw "Expected INVALID_ARGS (1206) on non-.ps1 -ScriptFile, got exit=$($rExtReject.ExitCode) out=$($rExtReject.Stdout) err=$($rExtReject.Stderr)"
+        }
 
-        $batFile = Join-Path $tempRoot 'repo_test.bat'
-        $cmdFile = Join-Path $tempRoot 'repo_test.cmd'
-        $lnkFile = Join-Path $tempRoot 'repo_test.lnk'
-        $psFile = Join-Path $tempRoot 'repo_test.ps1'
-        $dirTarget = Join-Path $tempRoot 'repo_dir_target'
-        [System.IO.File]::WriteAllText($batFile, "@echo off`r`n", $Utf8NoBom)
-        [System.IO.File]::WriteAllText($cmdFile, "@echo off`r`n", $Utf8NoBom)
-        [System.IO.File]::WriteAllText($lnkFile, "dummy-lnk`r`n", $Utf8NoBom)
-        [System.IO.File]::WriteAllText($psFile, "Write-Output 'ok'`r`n", $Utf8NoBom)
-        New-Item -ItemType Directory -Path $dirTarget -Force | Out-Null
-
-        $probes = @(
-            @{ Label = '.bat'; Params = @{ FilePath = $batFile; Reason = 'test .bat' } },
-            @{ Label = '.cmd'; Params = @{ FilePath = $cmdFile; Reason = 'test .cmd' } },
-            @{ Label = '.lnk'; Params = @{ FilePath = $lnkFile; Reason = 'test .lnk' } },
-            @{ Label = 'directory'; Params = @{ FilePath = $dirTarget; Reason = 'test directory' } },
-            @{ Label = 'URI'; Params = @{ FilePath = 'https://example.com/setup.exe'; Reason = 'test URI' } },
-            @{ Label = '.ps1'; Params = @{ FilePath = $psFile; Reason = 'test ps1' } }
-        )
-
-        foreach ($p in $probes) {
-            $r = Invoke-CliInProcess -Params $p.Params -Env $envMap
-            $combined = $r.Stdout + "`n" + $r.Stderr
-            if ($r.ExitCode -ne 1206 -or $combined -notmatch 'INVALID_ARGS') {
-                throw "Expected 1206 INVALID_ARGS for $($p.Label), got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
-            }
-            if ($p.Label -eq '.ps1' -and $combined -notmatch 'ScriptFile') {
-                throw "Expected ScriptFile hint for .ps1, got out=$($r.Stdout) err=$($r.Stderr)"
+        # Non-ScriptFile modes (ScriptBlock/ScriptText/FilePath) still accept -Encoding oem for child stream decoding
+        # (reaches SIDECAR_UNAVAILABLE 1203 rather than INVALID_ARGS 1206 when sidecar is absent).
+        foreach ($modeParams in @(
+            @{ ScriptBlock = { Write-Output 1 }; Encoding = 'oem'; Reason = 'scriptblock oem ok' },
+            @{ ScriptText = 'Write-Output 1'; Encoding = 'oem'; Reason = 'scripttext oem ok' },
+            @{ FilePath = "$sys32\whoami.exe"; Encoding = 'oem'; Reason = 'filepath oem ok' }
+        )) {
+            $rMode = Invoke-CliInProcess -Params $modeParams -Env $noSidecarEnv
+            if ($rMode.ExitCode -ne 1203) {
+                throw "Non-ScriptFile mode with -Encoding oem should pass validation and fail at missing sidecar (1203), got $($rMode.ExitCode): $($rMode.Stderr)"
             }
         }
 
-        # Keep 1 negative rejection as a real child powershell.exe spawn to verify OS exit code propagation.
-        $noSidecar = Wait-BgChild -Handle $bgNoSidecar -TimeoutMs 30000
-        if ($noSidecar.ExitCode -ne 1203 -or $noSidecar.Stdout -notmatch 'OUTCOME=SIDECAR_UNAVAILABLE EXIT=1203') {
-            throw "Expected 1203 SIDECAR_UNAVAILABLE, got exit=$($noSidecar.ExitCode) out=$($noSidecar.Stdout) err=$($noSidecar.Stderr)"
-        }
-        'Verified ExitCode=1206 INVALID_ARGS on .bat/.cmd/.lnk/dir/URI/.ps1 (-ScriptFile hint), and SIDECAR_UNAVAILABLE (1203)'
-    }
-
-    Invoke-TestCase -Id 'A3-REPO-02' -Name 'Repo tools\Invoke-Elevated.ps1 opaque-box IPC payloads (CUI, GUI+args, MSC, CPL, spaced MSI, rogue workDir, BOM-less zh-CN)' -Body {
-        if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) -or $null -eq $bgMockBrokerHandle) { throw "agy-node.cmd missing: $AgyNodePath" }
-        $mockProc = $bgMockBrokerHandle.Process
-
-        try {
-            $readyLine = $mockProc.StandardOutput.ReadLine()
-            if ($readyLine -notlike 'READY:*') {
-                throw "Mock broker failed to start: out=$readyLine err=$($mockProc.StandardError.ReadToEnd())"
-            }
-
-            $rtPath = Join-Path $brokerData 'runtime.json'
-            $rt = (Get-Content -LiteralPath $rtPath -Raw) | ConvertFrom-Json
-            if (-not (Get-Process -Id $rt.pid -ErrorAction SilentlyContinue)) {
-                $rt.pid = $mockProc.Id
-                [System.IO.File]::WriteAllText($rtPath, ($rt | ConvertTo-Json -Compress), $Utf8NoBom)
-            }
-
-            $rogueDir = Join-Path $tempRoot 'rogue_cli_dir'
-            New-Item -ItemType Directory -Path $rogueDir -Force | Out-Null
-            New-SyntheticPeFile -Path (Join-Path $rogueDir 'whoami.exe') -Magic 0x020B -Subsystem 2
-
-            $msiDir = Join-Path $tempRoot 'space folder'
-            New-Item -ItemType Directory -Path $msiDir -Force | Out-Null
-            $dummyMsi = Join-Path $msiDir 'my pkg.msi'
-            [System.IO.File]::WriteAllBytes($dummyMsi, [byte[]](0xD0, 0xCF, 0x11, 0xE0))
-
-            $zhScriptFile = Join-Path $tempRoot 'zh_nobom.ps1'
-            [System.IO.File]::WriteAllText($zhScriptFile, "Write-Output '状态/系统/目录/未知/小'`r`n", $Utf8NoBom)
-
-            $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $mockAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
-            $invocations = @(
-                @{ FilePath = 'whoami.exe'; ArgumentList = @('/groups'); WorkDir = $rogueDir; Reason = 'CUI test' },
-                @{ FilePath = "$sys32\notepad.exe"; ArgumentList = @('C:\my docs\note 1.txt'); Reason = 'GUI spaced arg test' },
-                @{ FilePath = "$sys32\certmgr.msc"; Reason = 'MSC test' },
-                @{ FilePath = "$sys32\appwiz.cpl"; Reason = 'CPL test' },
-                @{ FilePath = $dummyMsi; ArgumentList = @('/qn'); Reason = 'Spaced MSI test' },
-                @{ ScriptFile = $zhScriptFile; Reason = 'UTF8 no-BOM zh-CN test' }
-            )
-
-            foreach ($cliParams in $invocations) {
-                $r = Invoke-CliInProcess -Params $cliParams -Env $envMap
-                if ($r.ExitCode -ne 0 -or $r.Stdout -notmatch 'ELEVATION_PENDING:' -or $r.Stdout -notmatch '\[elevated-exec\] OUTCOME=COMPLETED EXIT=0') {
-                    throw "CLI failed for [$($cliParams.Reason)]: exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
-                }
-            }
-
-            $reqs = (Get-Content -LiteralPath $capturedPath -Raw -Encoding UTF8) | ConvertFrom-Json
-            if ($reqs.Count -ne 6) { throw "Expected 6 captured requests, got $($reqs.Count)" }
-            if ($reqs[0].targetMeta.canonicalPath -ine "$sys32\whoami.exe" -or $reqs[0].targetMeta.subsystem -ne 'CUI') {
-                throw "Req 0 rogue isolation/CUI failed: $($reqs[0].targetMeta | ConvertTo-Json -Compress)"
-            }
-            if ($reqs[1].targetMeta.subsystem -ne 'GUI' -or $reqs[1].script -notmatch '-ArgumentList ''\"C:\\my docs\\note 1\.txt\"''') {
-                throw "Req 1 GUI spaced-arg wrapper mismatch: $($reqs[1].script)"
-            }
-            if ($reqs[2].targetMeta.subsystem -ne 'MSC' -or $reqs[3].targetMeta.subsystem -ne 'CPL' -or $reqs[4].targetMeta.subsystem -ne 'MSI') {
-                throw 'Subsystem metadata mismatch on MSC/CPL/MSI'
-            }
-            if ($reqs[4].script -notmatch 'msiexec\.exe'' -ArgumentList ''/i \".*space folder\\my pkg\.msi\" /qn''') {
-                throw "Req 4 spaced MSI wrapper mismatch: $($reqs[4].script)"
-            }
-            if ($reqs[5].script -notmatch '状态/系统/目录/未知/小') {
-                throw "Req 5 zh-CN BOM-less ScriptFile corrupted: $($reqs[5].script)"
-            }
-            # SSE parsing contract: comments/unknown events/bad JSON ignored, \uXXXX + raw UTF-8, split writes, EOF-flushed outcome.
-            $rich = Invoke-Child -PsFile $cliPath -PsArgs @('-ScriptFile', $zhScriptFile, '-Reason', 'SSE_RICH test') -Env $envMap -TimeoutMs 30000
-            $emoji = [System.Char]::ConvertFromUtf32(0x1F600)
-            if ($rich.ExitCode -ne 5) { throw "SSE_RICH expected exit 5, got $($rich.ExitCode) out=$($rich.Stdout) err=$($rich.Stderr)" }
-            foreach ($want in @('ELEVATION_PENDING: req-rich', "esc-状态-$emoji", "raw-状态-$emoji", 'split-ok', '[elevated-exec] OUTCOME=FAILED EXIT=5')) {
-                if (-not $rich.Stdout.Contains($want)) { throw "SSE_RICH stdout missing [$want]: $($rich.Stdout)" }
-            }
-            foreach ($bad in @('not-json', 'RUNNING', 'err-状态')) {
-                if ($rich.Stdout.Contains($bad)) { throw "SSE_RICH stdout must not contain [$bad]: $($rich.Stdout)" }
-            }
-            if (-not $rich.Stderr.Contains('err-状态') -or -not $rich.Stderr.Contains('boom-状态')) { throw "SSE_RICH stderr mismatch: $($rich.Stderr)" }
-            'Verified all 6 live opaque-box Invoke-Elevated.ps1 -> loopback SSE contracts (incl. spaced GUI/MSI wrappers) and rich SSE parsing'
-        }
-        finally {
-            $bgMockBrokerHandle.Collected = $true
-            try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}
-            $mockProc.Dispose()
-        }
-    }
-
-    Invoke-TestCase -Id 'A3-REPO-04' -Name 'Repo tools\Invoke-Elevated.ps1 maps broker HTTP errors (409/400/413 JSON, plain 409/404, 401, 500) to the OUTCOME/EXIT contract' -Body {
-        if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) -or $null -eq $bgMockErrHandle) { throw "agy-node.cmd missing: $AgyNodePath" }
-        $mockProc = $bgMockErrHandle.Process
-        try {
-            if ($mockProc.StandardOutput.ReadLine() -notlike 'READY:*') { throw "Mock error broker failed to start: $($mockProc.StandardError.ReadToEnd())" }
-            $rtPath = Join-Path $errData 'runtime.json'
-            $rt = (Get-Content -LiteralPath $rtPath -Raw) | ConvertFrom-Json
-            if (-not (Get-Process -Id $rt.pid -ErrorAction SilentlyContinue)) {
-                $rt.pid = $mockProc.Id
-                [System.IO.File]::WriteAllText($rtPath, ($rt | ConvertTo-Json -Compress), $Utf8NoBom)
-            }
-
-            $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $errAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
-            $cases = @(
-                @{ Reason = 'E409J'; Exit = 1202; Outcome = 'SESSION_NOT_INTERACTIVE'; Diag = 'no interactive desktop' },
-                @{ Reason = 'E409P'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'busy-plain' },
-                @{ Reason = 'E400J'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'bad-request-msg' },
-                @{ Reason = 'E413M'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'too-large-msg' },
-                @{ Reason = 'E404'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'nope' },
-                @{ Reason = 'E500'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 500' },
-                @{ Reason = 'E401'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 401' },
-                @{ Reason = 'OTHER'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'teapot' }
-            )
-            foreach ($c in $cases) {
-                $r = Invoke-CliInProcess -Params @{ ScriptText = 'Write-Output 1'; Reason = $c.Reason } -Env $envMap
-                if ($r.ExitCode -ne $c.Exit -or $r.Stdout -notmatch "OUTCOME=$($c.Outcome) EXIT=$($c.Exit)" -or -not $r.Stderr.Contains($c.Diag)) {
-                    throw "HTTP error mapping $($c.Reason): expected $($c.Outcome)/$($c.Exit) with [$($c.Diag)], got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
-                }
-            }
-            "Verified $($cases.Count) broker HTTP error mappings (JSON outcome passthrough, 401->1203, 4xx->1206, other->1203)"
-        }
-        finally {
-            $bgMockErrHandle.Collected = $true
-            try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}
-            $mockProc.Dispose()
-        }
+        "Rejected -ScriptFile -Encoding oem & non-.ps1 (1206); cited CP$activeOemCp ($msg); retained oem on non-ScriptFile modes"
     }
 
     Invoke-TestCase -Id 'A3-REPO-03' -Name 'Repo tools\Invoke-Elevated.ps1 rejects UNC/device paths across -FilePath, -ScriptFile, -WorkDir, and non-FileSystem CWD' -Body {
@@ -913,17 +540,61 @@ server.listen(0, '127.0.0.1', () => {
         "Verified all $($probes.Count) UNC/device/CWD negative CLI probes returned INVALID_ARGS (1206) synchronously"
     }
 
-    Invoke-RegisteredTestCases -Salt 'Test-CliAndSubsystem'
+    Invoke-TestCase -Id 'A3-REPO-01' -Name 'Repo tools\Invoke-Elevated.ps1 negative rejections (.bat/.cmd/.lnk/dir/URI/.ps1, non-.ps1 ScriptFile, ScriptFile oem, missing sidecar)' -Body {
+        $emptyAppData = Join-Path $tempRoot 'empty_appdata_repo01'
+        New-Item -ItemType Directory -Path $emptyAppData -Force | Out-Null
+        $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $emptyAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
+
+        $batFile = Join-Path $tempRoot 'repo_test.bat'
+        $cmdFile = Join-Path $tempRoot 'repo_test.cmd'
+        $lnkFile = Join-Path $tempRoot 'repo_test.lnk'
+        $psFile = Join-Path $tempRoot 'repo_test.ps1'
+        $txtFile = Join-Path $tempRoot 'repo_test.txt'
+        $dirTarget = Join-Path $tempRoot 'repo_dir_target'
+        [System.IO.File]::WriteAllText($batFile, "@echo off`r`n", $Utf8NoBom)
+        [System.IO.File]::WriteAllText($cmdFile, "@echo off`r`n", $Utf8NoBom)
+        [System.IO.File]::WriteAllText($lnkFile, "dummy-lnk`r`n", $Utf8NoBom)
+        [System.IO.File]::WriteAllText($psFile, "Write-Output 'ok'`r`n", $Utf8NoBom)
+        [System.IO.File]::WriteAllText($txtFile, "Write-Output 'ok'`r`n", $Utf8NoBom)
+        New-Item -ItemType Directory -Path $dirTarget -Force | Out-Null
+
+        $probes = @(
+            @{ Label = '.bat'; Params = @{ FilePath = $batFile; Reason = 'test .bat' } },
+            @{ Label = '.cmd'; Params = @{ FilePath = $cmdFile; Reason = 'test .cmd' } },
+            @{ Label = '.lnk'; Params = @{ FilePath = $lnkFile; Reason = 'test .lnk' } },
+            @{ Label = 'directory'; Params = @{ FilePath = $dirTarget; Reason = 'test directory' } },
+            @{ Label = 'URI'; Params = @{ FilePath = 'https://example.com/setup.exe'; Reason = 'test URI' } },
+            @{ Label = '.ps1'; Params = @{ FilePath = $psFile; Reason = 'test ps1' } },
+            @{ Label = 'ScriptFile .txt'; Params = @{ ScriptFile = $txtFile; Reason = 'test non-ps1 scriptfile' } },
+            @{ Label = 'ScriptFile oem'; Params = @{ ScriptFile = $psFile; Encoding = 'oem'; Reason = 'test scriptfile oem' } }
+        )
+
+        foreach ($p in $probes) {
+            $r = Invoke-CliInProcess -Params $p.Params -Env $envMap
+            $combined = $r.Stdout + "`n" + $r.Stderr
+            if ($r.ExitCode -ne 1206 -or $combined -notmatch 'INVALID_ARGS') {
+                throw "Expected 1206 INVALID_ARGS for $($p.Label), got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
+            }
+            if ($p.Label -eq '.ps1' -and $combined -notmatch 'ScriptFile') {
+                throw "Expected ScriptFile hint for .ps1, got out=$($r.Stdout) err=$($r.Stderr)"
+            }
+        }
+
+        $rNoSidecar = Invoke-CliInProcess -Params @{ ScriptText = 'Write-Output 1'; Reason = 'test no sidecar' } -Env $envMap
+        if ($rNoSidecar.ExitCode -ne 1203 -or $rNoSidecar.Stdout -notmatch 'OUTCOME=SIDECAR_UNAVAILABLE EXIT=1203') {
+            throw "Expected 1203 SIDECAR_UNAVAILABLE, got exit=$($rNoSidecar.ExitCode) out=$($rNoSidecar.Stdout) err=$($rNoSidecar.Stderr)"
+        }
+        'Verified ExitCode=1206 INVALID_ARGS on .bat/.cmd/.lnk/dir/URI/.ps1/ScriptFile-non-ps1/ScriptFile-oem, and SIDECAR_UNAVAILABLE (1203)'
+    }
+    Invoke-RegisteredTestCases -Salt 'Test-CliParsingAndSubsystem'
 }
 finally {
-    foreach ($h in $bgHandles) {
-        if (-not $h.Collected) {
-            try { if (-not $h.Process.HasExited) { $null = & taskkill.exe /F /T /PID $h.Process.Id 2>&1 } } catch {}
-            try { $h.Process.Dispose() } catch {}
-        }
+    if ($null -ne $bgEchoProc) {
+        try { if (-not $bgEchoProc.HasExited) { $null = & taskkill.exe /F /T /PID $bgEchoProc.Id 2>&1 } } catch {}
+        try { $bgEchoProc.Dispose() } catch {}
     }
     Set-Location -LiteralPath $origLocation
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-exit (Complete-TestModule -Module 'Test-CliAndSubsystem.ps1' -JsonReport $JsonReport)
+exit (Complete-TestModule -Module 'Test-CliParsingAndSubsystem.ps1' -JsonReport $JsonReport)

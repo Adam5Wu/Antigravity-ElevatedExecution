@@ -11,30 +11,30 @@ The Node.js ESM broker in `sidecars/broker/` is split into focused modules paire
 | Module | Responsibility |
 | :--- | :--- |
 | `main.mjs` | Entry point exporting `startBroker(options)`; caches the user SID lookup, enforces fail-closed `hardenDataDirAcls(dataDir)` before binding HTTP/IPC or writing `runtime.json`, initializes helper transport and pre-warm cache, and wires shutdown handlers via `shared/js/sidecarBootstrap.mjs`. |
-| `config.mjs` | Resolves `DATA_DIR` via `shared/js/dataDir.mjs` (`ANTIGRAVITY_APP_DATA_DIR` override or default Antigravity data path), loads and validates settings, and resolves rotation thresholds. |
+| `config.mjs` | Resolves `DATA_DIR` via `resolveOwnSidecarDataDir` in `shared/js/dataDir.mjs` (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` first, then `ANTIGRAVITY_APP_DATA_DIR` or default Antigravity data path), loads and validates settings, and resolves rotation thresholds. |
 | `util.mjs` | Defines HTTP errors, case-insensitive Windows path comparison, atomic temp-file writes, and UTF-8 head/tail truncation. |
 | `ring.mjs` | Stores bounded live UTF-8 stdout and stderr chunks per active job with monotonic chunk sequence cursors for incremental Side Pane reads. |
 | `stateBus.mjs` | Manages monotonic state sequence counters and coalesced long-poll wakeups for streaming output bursts, with immediate wakeups on state transitions. |
-| `attribution.mjs` | Sanitizes caller metadata, verifies on-disk Authenticode signatures independently for `ScriptFile` requests, and resolves calling agent metadata when available. |
+| `attribution.mjs` | Verifies local drive and non-reparse target/ancestor chains, inspects PE subsystems and FilePath extensions, verifies on-disk Authenticode signatures independently for both `ScriptFile` and `FilePath` requests, builds FilePath wrappers, reads and verifies `ScriptFile` content on disk, and resolves calling agent metadata when available. |
 | `audit.mjs` | Appends completed job records to `audit.jsonl`, tracks line and byte counters incrementally, rotates records automatically or on demand, and reads gzip archives. |
 | `helperProc.mjs` | Computes deterministic multi-file source hashes across the helper C# sources, verifies the Program Files helper executable via non-reparse path checks, and falls back cleanly to PowerShell when absent. |
-| `jobs.mjs` | Enforces the strict one-by-one FIFO execution queue and job lifecycle (`QUEUED`, `AWAITING_CLICK1`, `AWAITING_UAC`, `RUNNING`, terminal states), SSE keepalives, and client disconnect or kill semantics. |
+| `jobs.mjs` | Enforces the strict one-by-one FIFO execution queue and job lifecycle (QUEUED, AWAITING_CLICK1, AWAITING_UAC, RUNNING, terminal states), SSE keepalives, idle attribution decoupling, and client disconnect or kill semantics. |
 | `reminder.mjs` | Schedules non-stacking Queue Reminder dialogs while a job is running and requests remain queued, re-arming only after dismissal. |
-| `ipc.mjs` | Serves authenticated loopback `POST /ipc/requests` v1 streams using constant-time bearer comparison, schema validation against [ipc-requests.v1.schema.json](ipc-requests.v1.schema.json), and broker-side attribution enforcement. |
-| `uiApi.mjs` | Registers static Web UI routes (`index.html`, `styles.css`, `app.js`, `ui/*.js`, and `shared/ui/twoClickArm.js`), action endpoints, and incremental `POST /api/stream` long-polling with zero JSON data `GET` endpoints. |
+| `ipc.mjs` | Serves authenticated loopback `POST /ipc/requests` v2 streams using constant-time bearer comparison, strict validation against [ipc-requests.v2.schema.json](ipc-requests.v2.schema.json), pre-stage target verification, atomic manifest writes, and broker-side attribution enforcement. |
+| `uiApi.mjs` | Registers static Web UI routes (`index.html`, `styles.css`, `app.js`, `ui/*.js`, and shared UI modules under `shared/ui/`), action endpoints, and incremental `POST /api/stream` long-polling with zero JSON data GET endpoints. |
 
 ---
 
 ## Side Pane Web UI Modules
 
-The Auxiliary Side Pane frontend under `sidecars/broker/` separates concerns across browser ES modules:
+The Auxiliary Side Pane frontend under `sidecars/broker/` separates concerns across browser ES modules using depth-accurate relative imports to `shared/ui/`:
 
 | File | Responsibility |
 | :--- | :--- |
 | `app.js` | Application state store, `POST /api/stream` incremental long-poll loop, tab management, settings persistence, and action wiring. |
 | `ui/dom.js` | Cached DOM element references and safe `textContent`-based formatting helpers. |
-| `ui/theme.js` | Synchronizes Side Pane theme variables and status badges with host palette updates. |
-| `ui/api.js` | Token-authenticated `POST` request wrapper and `sidecar_sdk` preload token resolution. |
+| `ui/theme.js` | Delegates theme synchronization to `observeThemeScheme` / `initThemeSync` in `shared/ui/themeSync.js` (per-document `WeakMap` probe caching). |
+| `ui/api.js` | Re-exports `apiFetch` / `apiPostJson` from `shared/ui/sidecarClient.js` and provides toast notification helpers. |
 | `ui/twoClick.js` | Wraps `TwoClickArmController` from `shared/ui/twoClickArm.js` for guarded **Kill Process Tree** and **Archive** confirmations. |
 | `ui/activeJob.js` | Renders active and queued request details, attribution badges, SHA-256 checksums, script preview, and live UTC countdowns. |
 | `ui/output.js` | Appends stdout and stderr stream chunks, merges adjacent text nodes, trims to a bounded DOM budget, and manages auto-scroll follow state. |
@@ -47,13 +47,13 @@ The Auxiliary Side Pane frontend under `sidecars/broker/` separates concerns acr
 ### Client CLI to Broker (`POST /ipc/requests`)
 
 - The broker binds loopback IPv4 on an ephemeral port, generates a 256-bit hex bearer token, hardens data directory ACLs, and atomically writes `runtime.json`.
-- Calling plugins and `tools/Invoke-Elevated.ps1` post versioned JSON payloads (`protocolVersion: 1`) with bearer authentication and stream SSE events (`pending`, `state`, `stdout`, `stderr`, `outcome`) interspersed with periodic keepalive comments.
+- Calling plugins and `tools/Invoke-Elevated.ps1` post versioned JSON payloads (`protocolVersion: 2`) with bearer authentication and stream SSE events (pending, state, stdout, stderr, outcome) interspersed with periodic keepalive comments.
 - See [IPC.md](IPC.md) for the stability contract, request fields, and canonical exit-code mapping.
 
 ### Side Pane to Broker (`POST /api/stream`)
 
 - The Web UI receives live state updates through incremental `POST /api/stream` long-polling rather than SSE, passing `{ outputCursor, haveScriptFor, auditSeq }` so unchanged scripts, logs, and audit lists are omitted from subsequent replies.
-- All Web UI asset fetches use static `GET` handlers, while every state read and mutating action uses token-authenticated `POST` handlers.
+- All Web UI asset fetches use static GET handlers, while every state read and mutating action uses token-authenticated POST handlers.
 
 ---
 

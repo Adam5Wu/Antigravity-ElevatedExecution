@@ -517,7 +517,7 @@ export async function createWithBroker(repoRoot) {
         submitIpc: async (payloadOrReason, script = 'Write-Output 1') => {
           const body =
             typeof payloadOrReason === 'string'
-              ? { mode: 'ScriptText', reason: payloadOrReason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' }
+              ? { protocolVersion: 2, mode: 'ScriptText', reason: payloadOrReason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' }
               : payloadOrReason;
           const resp = await ctx.postIpc(body);
           const text = await resp.text();
@@ -526,7 +526,7 @@ export async function createWithBroker(repoRoot) {
         openSse: async (payloadOrReason) => {
           const body =
             typeof payloadOrReason === 'string'
-              ? { mode: 'ScriptText', reason: payloadOrReason, script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }
+              ? { protocolVersion: 2, mode: 'ScriptText', reason: payloadOrReason, script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }
               : payloadOrReason;
           const ac = new AbortController();
           const resp = await fetch(`http://127.0.0.1:${broker.ipcPort}/ipc/requests`, {
@@ -803,9 +803,6 @@ export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Time
   const vmCtx = vm.createContext(sandbox);
   const moduleCache = new Map();
   const resolveModPath = (specifier, referrerPath) => {
-    if (specifier === '/shared/ui/twoClickArm.js') {
-      return path.join(repoRoot, 'shared', 'ui', 'twoClickArm.js');
-    }
     if (specifier.startsWith('/')) {
       return path.join(repoRoot, 'sidecars', 'broker', specifier.slice(1));
     }

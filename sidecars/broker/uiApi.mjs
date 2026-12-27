@@ -41,11 +41,13 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
 // Registers the SidecarApp routes: static UI, /api/state, /api/stream (long poll), /api/action.
 export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath, assetVersion }) {
   // ---- static assets: read once at boot, served from memory ----
-  const sharedTwoClickPath = path.resolve(webRoot, '..', '..', 'shared', 'ui', 'twoClickArm.js');
+  const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
   const assets = [
     ['/styles.css', path.join(webRoot, 'styles.css'), 'text/css; charset=utf-8'],
     ['/app.js', path.join(webRoot, 'app.js'), 'application/javascript; charset=utf-8'],
-    ['/shared/ui/twoClickArm.js', sharedTwoClickPath, 'application/javascript; charset=utf-8'],
+    ['/shared/ui/twoClickArm.js', path.join(sharedUiDir, 'twoClickArm.js'), 'application/javascript; charset=utf-8'],
+    ['/shared/ui/sidecarClient.js', path.join(sharedUiDir, 'sidecarClient.js'), 'application/javascript; charset=utf-8'],
+    ['/shared/ui/themeSync.js', path.join(sharedUiDir, 'themeSync.js'), 'application/javascript; charset=utf-8'],
     ['/assets/logo.svg', logoPath, 'image/svg+xml; charset=utf-8'],
   ];
   const uiDir = path.join(webRoot, 'ui');

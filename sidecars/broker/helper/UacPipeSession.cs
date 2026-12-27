@@ -52,6 +52,7 @@ namespace AgentElevation
     public sealed partial class BrokerEngine
     {
         private const int MaxFramePayload = 16777216;
+        private const uint STILL_ACTIVE = 259;
 
         public void DisposeActivePipe()
         {
@@ -276,7 +277,6 @@ namespace AgentElevation
             int frameExitCode = 0;
             bool hasErrorFrame = false;
             string errorCode = string.Empty;
-            bool pipeBroken = false;
 
             byte[] hdr = new byte[5];
             try
@@ -330,11 +330,9 @@ namespace AgentElevation
             }
             catch (IOException)
             {
-                pipeBroken = true;
             }
             catch (ObjectDisposedException)
             {
-                pipeBroken = true;
             }
 
             if (Volatile.Read(ref _killed) != 0) return 1207;
@@ -346,7 +344,7 @@ namespace AgentElevation
             {
                 NativeMethods.WaitForSingleObject(hProcess, 10000);
                 uint rawProcExit;
-                if (NativeMethods.GetExitCodeProcess(hProcess, out rawProcExit))
+                if (NativeMethods.GetExitCodeProcess(hProcess, out rawProcExit) && rawProcExit != STILL_ACTIVE)
                 {
                     procExit = unchecked((int)rawProcExit);
                     hasProcExit = true;
@@ -356,8 +354,9 @@ namespace AgentElevation
             int finalExit;
             if (hasFrameExit) finalExit = frameExitCode;
             else if (hasErrorFrame && errorCode == "SHA256_MISMATCH") finalExit = 1205;
+            else if (hasErrorFrame) finalExit = 1204;
             else if (hasProcExit) finalExit = procExit;
-            else finalExit = (hasErrorFrame || pipeBroken) ? 1204 : 0;
+            else finalExit = 1204;
 
             if (TryClaimTerminal()) Emit("exit", requestId, "exitCode", finalExit);
             return finalExit;

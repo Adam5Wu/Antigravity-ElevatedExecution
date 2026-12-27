@@ -14,7 +14,7 @@
     directly at this checkout's `sidecars/broker/main.mjs` (stale broker copies in the
     plugin directory are removed).
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
     [Alias('PluginDir')]
@@ -76,6 +76,8 @@ if (-not $LinkSource) {
         'sidecars\broker\app.js',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',
+        'shared\ui\sidecarClient.js',
+        'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js'
     )) {
         [void]$bundle.Add($rel)
@@ -133,16 +135,11 @@ else {
 
 # sidecar.json = source manifest (all keys preserved) + args + sync stamp, replaced atomically because the
 # running sidecar may restart on change.
-$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-$sidecar = [System.IO.File]::ReadAllText((Join-Path $srcRoot $sidecarRel), $utf8Strict) | ConvertFrom-Json
-$sidecar | Add-Member -NotePropertyName args -NotePropertyValue $sidecarArgs -Force
-if (-not $sidecar.PSObject.Properties['env'] -or $null -eq $sidecar.env) {
-    $sidecar | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{}) -Force
-}
-$sidecar.env | Add-Member -NotePropertyName ELEVATED_EXEC_SYNCED_AT -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
-
-$regSidecarPath = Join-Path $regDir $sidecarRel
-Write-TextAtomicUtf8NoBom -Path $regSidecarPath -Content ($sidecar | ConvertTo-Json -Depth 8)
+$null = Write-RegisteredSidecarManifest `
+    -SourcePath (Join-Path $srcRoot $sidecarRel) `
+    -DestPath (Join-Path $regDir $sidecarRel) `
+    -CommandArgs $sidecarArgs `
+    -SyncTimestampEnvVar 'ELEVATED_EXEC_SYNCED_AT'
 
 $requiredVerify = @('plugin.json', 'LICENSE', 'assets\logo.svg', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', $sidecarRel)
 if (-not $LinkSource) {
@@ -152,13 +149,15 @@ if (-not $LinkSource) {
         'sidecars\broker\ui\twoClick.js',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',
+        'shared\ui\sidecarClient.js',
+        'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js'
     )
 }
 $null = Test-PluginRegisteredLayout `
     -PluginRoot $regDir `
     -RequiredRelPaths $requiredVerify `
-    -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png') `
+    -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png', 'shared\test') `
     -ThrowOnFailure
 
 Write-Host "Registered plugin 'elevated-exec' -> $targetDesc" -ForegroundColor Green

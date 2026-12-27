@@ -117,7 +117,7 @@ runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin (and .exe skip), id
         brokerOpts: brokerExtra,
       },
       async ({ dataDir, broker, postIpc, postUi }) => {
-        const r = await postIpc({ mode: 'ScriptText', reason: `idle-${expCode}`, script: 'Write-Output 1', workDir: 'C:\\Windows' });
+        const r = await postIpc({ protocolVersion: 2, mode: 'ScriptText', reason: `idle-${expCode}`, script: 'Write-Output 1', workDir: 'C:\\Windows' });
         assert.equal(r.status, 409);
         const j = await r.json();
         assert.equal(j.ok, false);
@@ -163,7 +163,7 @@ runCase('A5-T2-08', 'Step 3: boot -BuildCache <dataDir>\\bin (and .exe skip), id
       const st1 = await watchStream(0, (sr) => sr.state.activeJob?.click1Shown === true);
       const id1 = st1.state.activeJob.requestId;
 
-      const r2 = await postIpc({ mode: 'ScriptText', reason: 'queued-bad-runner', script: '1', workDir: 'C:\\Windows' });
+      const r2 = await postIpc({ protocolVersion: 2, mode: 'ScriptText', reason: 'queued-bad-runner', script: '1', workDir: 'C:\\Windows' });
       assert.equal(r2.status, 409);
       const j2 = await r2.json();
       assert.equal(j2.outcome, 'RUNNER_INVALID');
@@ -525,7 +525,7 @@ runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env & optio
         fetch(`http://127.0.0.1:${b.ipcPort}/ipc/requests`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${b.ipcBearerToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'ScriptText', reason, script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
+          body: JSON.stringify({ protocolVersion: 2, mode: 'ScriptText', reason, script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
         }).then((r) => r.text());
 
       await submit(b1, 'line-rot-1 状态');
@@ -633,7 +633,7 @@ runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, an
         const r = await fetch(`http://127.0.0.1:${b.ipcPort}/ipc/requests`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${b.ipcBearerToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'ScriptText', reason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
+          body: JSON.stringify({ protocolVersion: 2, mode: 'ScriptText', reason, script, args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
         });
         assert.equal(r.status, 200, `Expected 200 SSE for ${reason}, got ${r.status}`);
         return await r.text();
@@ -866,7 +866,7 @@ public static class StubHelperExe {
       const sseResp = await fetch(`http://127.0.0.1:${bExe.ipcPort}/ipc/requests`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${bExe.ipcBearerToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'ScriptText', reason: 'exe-fast-path-ipc', script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
+        body: JSON.stringify({ protocolVersion: 2, mode: 'ScriptText', reason: 'exe-fast-path-ipc', script: 'Write-Output 1', args: [], workDir: 'C:\\Windows', encoding: 'auto' }),
       });
       assert.equal(sseResp.status, 200);
       const sseBody = await sseResp.text();

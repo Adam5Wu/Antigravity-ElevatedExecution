@@ -442,7 +442,7 @@ export function createJobs({
     const failure = (code, exitCode, detail) => ({ ok: false, code, exitCode, detail });
     const killHelper = () => {
       try {
-        job.helper.kill();
+        job.helper?.kill();
       } catch {
         // Already gone
       }
@@ -474,10 +474,6 @@ export function createJobs({
       }
     };
 
-    timer = setTimeout(() => {
-      if (finish(preflightTimeoutResult(preflightTimeoutMs))) killHelper();
-    }, preflightTimeoutMs);
-
     launchHelper(job);
     idleHelper = job.helper;
 
@@ -488,8 +484,17 @@ export function createJobs({
       } else {
         job.attribution = resolved;
       }
-      if (!hold.done && !stopped) toHelper(job, buildStartRequestCmd(job));
-    }).catch(() => {});
+      if (!hold.done && !stopped) {
+        timer = setTimeout(() => {
+          if (finish(preflightTimeoutResult(preflightTimeoutMs))) killHelper();
+        }, preflightTimeoutMs);
+        toHelper(job, buildStartRequestCmd(job));
+      }
+    }).catch((err) => {
+      if (!hold.done && !stopped) {
+        if (finish(failure('E_RUNNER_INVALID', 1204, err?.message || 'Attribution failed'))) killHelper();
+      }
+    });
 
     return {
       result,

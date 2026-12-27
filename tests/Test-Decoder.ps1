@@ -437,6 +437,53 @@ Invoke-TestCase -Id 'A4-REPO-01' -Name 'Runner never calls SetConsoleOutputCP (c
     'No SetConsoleOutputCP in runner PS/CS code'
 }
 
+Invoke-TestCase -Id 'A4-T2-11' -Name 'JobProcessRunner closes hJob cleanly and emits zero frame 1/2 output after frame 3 when grandchild holds stdout' -Body {
+    $runnerCsText = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'runner\RunnerNative.cs') -StripCComments
+    if ($runnerCsText -notmatch 'JobTerminated' -or $runnerCsText -notmatch 'PipeBroken\s*=\s*true') {
+        throw 'RunnerNative.cs must synchronize PipeBroken and JobTerminated when closing hJob'
+    }
+
+    $rec = New-Object AeDecoderTest.FrameRecorder
+    $cmdExe = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+    $childCmd = Join-Path $env:TEMP ('ae-grandchild-' + [Guid]::NewGuid().ToString('N') + '.cmd')
+    $parentCmd = Join-Path $env:TEMP ('ae-parent-' + [Guid]::NewGuid().ToString('N') + '.cmd')
+    try {
+        [System.IO.File]::WriteAllText($childCmd, "@echo off`r`nping -n 2 127.0.0.1 >nul`r`necho POST_EXIT_LINE`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllText($parentCmd, "@echo off`r`nstart /b `"`" `"$cmdExe`" /c `"$childCmd`"`r`necho PARENT_LINE`r`nexit /b 7`r`n", [System.Text.Encoding]::ASCII)
+        $exit = [AgentElevation.JobProcessRunner]::Run($rec, $cmdExe, "/c `"$parentCmd`"", $env:TEMP, 'utf8', 500, 50, 150, $false)
+        if ($exit -ne 7) {
+            throw "Expected parent exit code 7, got $exit"
+        }
+        Start-Sleep -Milliseconds 1300
+        $frames = @($rec.Frames)
+        $exitIdx = -1
+        for ($i = 0; $i -lt $frames.Count; $i++) {
+            if ($frames[$i].Type -eq 3) {
+                $exitIdx = $i
+                break
+            }
+        }
+        if ($exitIdx -lt 0 -or $frames[$exitIdx].Text -ne '7') {
+            throw "Missing exit frame 3 (7) in recorded frames: $($frames | ConvertTo-Json -Compress)"
+        }
+        $afterExit = @()
+        for ($i = $exitIdx + 1; $i -lt $frames.Count; $i++) {
+            if ($frames[$i].Type -in @(1, 2, 3)) {
+                $afterExit += $frames[$i]
+            }
+        }
+        if ($afterExit.Count -gt 0) {
+            throw "Detected $($afterExit.Count) frame(s) emitted after frame 3: $($afterExit | ConvertTo-Json -Compress)"
+        }
+        "Verified exit=7 with zero post-frame-3 frames ($($frames.Count) total frames)"
+    }
+    finally {
+        foreach ($f in @($childCmd, $parentCmd)) {
+            if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
 Invoke-RegisteredTestCases -Salt 'Test-Decoder'
 }
 finally {

@@ -1,4 +1,4 @@
-import { TwoClickArmController } from '/shared/ui/twoClickArm.js';
+import { TwoClickArmController } from '../../../shared/ui/twoClickArm.js';
 
 export const TWO_CLICK_GUARD_MS = 250;
 export const TWO_CLICK_TIMEOUT_MS = 1500;

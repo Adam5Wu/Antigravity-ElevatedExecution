@@ -147,6 +147,10 @@ function Resolve-LocalFsPath {
     if ($Path -match '^\s*[\\/]{2}' -or $Path -match '^\s*\\\?\?\\') {
         throw "INVALID_ARGS (1206): UNC and device paths are not allowed in ${ParamName}: $Path"
     }
+    $trimmedPath = $Path.Trim()
+    if (($trimmedPath -match '^[A-Za-z]:' -and $trimmedPath.Substring(2).Contains(':')) -or ($trimmedPath -notmatch '^[A-Za-z]:' -and $trimmedPath.Contains(':'))) {
+        throw "INVALID_ARGS (1206): Alternate data stream or colon is not allowed in ${ParamName}: $Path"
+    }
     if ($Path -match '^\s*([A-Za-z]):' -and -not (Test-LocalDriveRoot ($Matches[1].ToUpperInvariant() + ':\'))) {
         throw "INVALID_ARGS (1206): Network or unknown drive paths are not allowed in ${ParamName}: $Path"
     }
@@ -168,7 +172,7 @@ function Resolve-LocalFsPath {
         throw "INVALID_ARGS (1206): Non-filesystem path is not allowed in ${ParamName}: $Path"
     }
     $resolved = $resolvedItem.ProviderPath
-    if ($resolved -notmatch '^[A-Za-z]:\\' -or -not (Test-LocalDriveRoot ([System.IO.Path]::GetPathRoot($resolved)))) {
+    if ($resolved -notmatch '^[A-Za-z]:\\' -or $resolved.Substring(2).Contains(':') -or -not (Test-LocalDriveRoot ([System.IO.Path]::GetPathRoot($resolved)))) {
         throw "INVALID_ARGS (1206): Resolved path must be on a local drive in ${ParamName}: $resolved"
     }
 
@@ -505,18 +509,25 @@ try {
         }
         'ScriptFile' {
             $resolvedScriptFile = Resolve-LocalFsPath -Path $ScriptFile -ParamName '-ScriptFile' -Kind Leaf
+            $scriptExt = [System.IO.Path]::GetExtension($resolvedScriptFile).ToLowerInvariant()
+            if ($scriptExt -ne '.ps1') {
+                throw "INVALID_ARGS (1206): -ScriptFile requires a .ps1 script file (got '$scriptExt'): $resolvedScriptFile"
+            }
+            if ($Encoding -eq 'oem') {
+                throw "INVALID_ARGS (1206): -Encoding oem is not allowed with -ScriptFile (save the script as UTF-8 or UTF-16): $resolvedScriptFile"
+            }
             $scriptBody = Read-ScriptFileStrict -Path $resolvedScriptFile -EncodingHint $Encoding
             $payloadArgs = [string[]]$ArgumentList
             $targetMeta = [ordered]@{
                 originalPath  = $ScriptFile
                 canonicalPath = $resolvedScriptFile
-                extension     = [System.IO.Path]::GetExtension($resolvedScriptFile).ToLowerInvariant()
+                extension     = $scriptExt
                 subsystem     = 'PS1'
             }
         }
         'FilePath' {
             $targetMeta = Resolve-AllowedElevatedTarget -TargetPath $FilePath
-            $scriptBody = New-ElevatedWrapperScript -TargetMeta $targetMeta -ArgList $ArgumentList
+            $payloadArgs = [string[]]$ArgumentList
         }
         default {
             throw "INVALID_ARGS (1206): Unknown parameter set '$mode'."
@@ -542,18 +553,20 @@ $sseSerializer.MaxJsonLength = [int]::MaxValue
 $sourceMeta = Get-SanitizedSourceMetadata
 
 $payload = [ordered]@{
-    protocolVersion = 1
+    protocolVersion = 2
     mode            = $mode
     callerPlugin    = 'elevated-exec'
     reason          = $Reason
-    script          = $scriptBody
-    args            = @($payloadArgs)
-    workDir         = $resolvedWorkDir
-    encoding        = $Encoding
-    normalWindow    = [bool]$NormalWindow
-    targetMeta      = $targetMeta
-    sourceMeta      = $sourceMeta
 }
+if ($mode -ne 'FilePath') {
+    $payload['script'] = $scriptBody
+}
+$payload['args'] = @($payloadArgs)
+$payload['workDir'] = $resolvedWorkDir
+$payload['encoding'] = $Encoding
+$payload['normalWindow'] = [bool]$NormalWindow
+$payload['targetMeta'] = $targetMeta
+$payload['sourceMeta'] = $sourceMeta
 
 $jsonBody = $payload | ConvertTo-Json -Depth 6 -Compress
 $bodyBytes = $utf8NoBom.GetBytes($jsonBody)

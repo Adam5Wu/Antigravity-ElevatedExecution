@@ -3,8 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { SidecarApp } from 'sidecar_sdk';
-import { isEntrypoint, registerShutdownHandlers } from '../../shared/js/sidecarBootstrap.mjs';
+import { constructSidecarApp, createSidecarApp, isEntrypoint } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
 import { createHelperTransport, PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
@@ -88,33 +87,6 @@ export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {
       }
     );
   });
-}
-
-// SidecarApp reads its port/token from the environment; apply the overrides only while constructing it.
-function createSidecarApp(options) {
-  const hasWebPort = options.webPort !== undefined && options.webPort !== null;
-  const hasUiToken = options.uiToken !== undefined && options.uiToken !== null;
-  if (!hasWebPort && !hasUiToken) return new SidecarApp();
-
-  const keys = [
-    'ANTIGRAVITY_LS_ADDRESS',
-    'ANTIGRAVITY_CSRF_TOKEN',
-    'ANTIGRAVITY_SIDECAR_WEB_PORT',
-    'ANTIGRAVITY_SIDECAR_UI_TOKEN',
-  ];
-  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    process.env.ANTIGRAVITY_LS_ADDRESS ||= '127.0.0.1:1';
-    process.env.ANTIGRAVITY_CSRF_TOKEN ||= 'sidecar-local';
-    if (hasWebPort) process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(options.webPort);
-    if (hasUiToken) process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = String(options.uiToken);
-    return new SidecarApp();
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
-  }
 }
 
 export async function startBroker(options = {}) {
@@ -223,20 +195,6 @@ export async function startBroker(options = {}) {
   );
   logger?.info?.(`[broker] IPC listening on 127.0.0.1:${ipcPort} (helper mode=${helperTransport.mode})`);
 
-  const app = createSidecarApp(options);
-  registerUiApi(app, {
-    jobs,
-    audit,
-    reminder,
-    config,
-    configPath,
-    bus,
-    openArchiveDir,
-    webRoot: __dirname,
-    logoPath: path.resolve(__dirname, '..', '..', 'assets', 'logo.svg'),
-    assetVersion: Date.now().toString(36),
-  });
-
   const removeRuntimeIfOwned = () => {
     try {
       const current = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
@@ -247,15 +205,15 @@ export async function startBroker(options = {}) {
   };
 
   let shuttingDown = false;
-  let detachSignals = () => {};
   let onExit = null;
+  let webServer = null;
+  let webPort = 0;
 
-  async function shutdown({ exitProcess = true, reason = 'shutdown' } = {}) {
+  async function cleanupBroker(reason = 'shutdown') {
     if (shuttingDown) return;
     shuttingDown = true;
     logger?.info?.(`[broker] Shutting down (${reason})`);
 
-    detachSignals();
     if (onExit) {
       process.off('exit', onExit);
       onExit = null;
@@ -275,29 +233,50 @@ export async function startBroker(options = {}) {
     } catch {
       // Already closed
     }
-    try {
-      await app.close();
-    } catch {
-      // Already closed
-    }
-    if (exitProcess) process.exit(0);
   }
 
   if (registerSignalHandlers) {
-    detachSignals = registerShutdownHandlers(
-      (sig) => shutdown({ exitProcess: sig !== 'beforeExit', reason: sig }),
-      { signals: ['SIGINT', 'SIGTERM', 'SIGHUP'], includeBeforeExit: false, logger }
-    );
     onExit = removeRuntimeIfOwned;
     process.on('exit', onExit);
   }
 
-  const webServer = await app.run();
-  const webPort = webServer.address()?.port ?? 0;
-  logger?.info?.(`[broker] Sidecar UI listening on 127.0.0.1:${webPort}`);
+  const sidecarLifecycle = createSidecarApp({
+    createApp: (opts) => constructSidecarApp({ webPort: opts.webPort, uiToken: opts.uiToken }),
+    registerRoutes: (app) => {
+      registerUiApi(app, {
+        jobs,
+        audit,
+        reminder,
+        config,
+        configPath,
+        bus,
+        openArchiveDir,
+        webRoot: __dirname,
+        logoPath: path.resolve(__dirname, '..', '..', 'assets', 'logo.svg'),
+        assetVersion: Date.now().toString(36),
+      });
+    },
+    onServer: (server) => {
+      webServer = server;
+      webPort = server?.address()?.port ?? 0;
+      logger?.info?.(`[broker] Sidecar UI listening on 127.0.0.1:${webPort}`);
+    },
+    onShutdown: async (_app, reason) => {
+      await cleanupBroker(reason);
+    },
+    logger,
+  });
+
+  let started;
+  try {
+    started = await sidecarLifecycle.start(options);
+  } catch (err) {
+    await cleanupBroker('startup_error');
+    throw err;
+  }
 
   return {
-    app,
+    app: started.app,
     ipcServer,
     ipcPort,
     ipcBearerToken,
@@ -306,7 +285,9 @@ export async function startBroker(options = {}) {
     dataDir,
     archiveDir,
     cacheDir,
-    close: () => shutdown({ exitProcess: false, reason: 'close' }),
+    close: async () => {
+      await started.stop('close');
+    },
   };
 }
 

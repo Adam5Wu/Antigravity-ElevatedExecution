@@ -4,8 +4,9 @@
  */
 /* global TextEncoder, ResizeObserver */
 import { $, collectElements } from './ui/dom.js';
-import { initThemeSync } from './ui/theme.js';
-import { apiPostJson, createToastController } from './ui/api.js';
+import { initThemeSync } from '../../shared/ui/themeSync.js';
+import { apiPostJson } from '../../shared/ui/sidecarClient.js';
+import { createToastController } from './ui/api.js';
 import { createTwoClickManager } from './ui/twoClick.js';
 import { createAuditController } from './ui/audit.js';
 import {

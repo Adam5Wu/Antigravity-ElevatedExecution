@@ -15,7 +15,7 @@ Canonical agent instructions for running rare Administrator-only commands on Win
 
 ---
 
-## 1. Scope and Hard Rules
+## Scope and Hard Rules
 
 - **Non-elevated by default**: Keep routine development (Scoop, Git/GitHub, language toolchains, builds) strictly non-elevated.
 - **Rare OS-level exceptions only**: Drivers, Windows services, HKLM registry hives, Windows Firewall, Program Files, and ProgramData.
@@ -24,7 +24,7 @@ Canonical agent instructions for running rare Administrator-only commands on Win
 
 ---
 
-## 2. Opening the Side Panel and Data Directory Rule
+## Opening the Side Panel and Data Directory Rule
 
 Surface a clickable chat link to open the **Elevated Execution** Auxiliary Side Pane *(only emit when the plugin is enabled and running)*:
 
@@ -34,16 +34,16 @@ Surface a clickable chat link to open the **Elevated Execution** Auxiliary Side 
 
 **Broker `runtime.json` resolution**: Check `ANTIGRAVITY_EXECUTABLE_DATA_DIR` first as the direct sidecar data directory (`$execDataDir\runtime.json`). Otherwise use `ANTIGRAVITY_APP_DATA_DIR` (defaulting to `$HOME\.gemini\antigravity`) and append `sidecar_data\elevated-exec\broker\data\runtime.json`.
 
-Invoke-Elevated.ps1 applies this precedence automatically; peer plugins calling `POST /ipc/requests` should use the shared resolver in `shared/js/elevatedClient.mjs` and `shared/js/dataDir.mjs` instead of hardcoding home paths.
+`Invoke-Elevated.ps1` applies this precedence automatically; peer plugins calling `POST /ipc/requests` should use the shared resolver in `shared/js/elevatedClient.mjs` and `shared/js/dataDir.mjs` (which ignores the caller's own `ANTIGRAVITY_EXECUTABLE_DATA_DIR`) instead of hardcoding home paths.
 
 ---
 
-## 3. Invoking `Invoke-Elevated.ps1`
+## Invoking `Invoke-Elevated.ps1`
 
-Run the validating CLI directly inside the registered plugin folder:
+Run the validating CLI directly inside `<plugin-root>` (default `$HOME\.gemini\config\plugins\elevated-exec`):
 
 ```powershell
-& "$HOME\.gemini\config\plugins\elevated-exec\tools\Invoke-Elevated.ps1" `
+& "<plugin-root>\tools\Invoke-Elevated.ps1" `
     -ScriptBlock { sc.exe query Appinfo; exit $LASTEXITCODE } `
     -Reason "Inspect Appinfo service status"
 ```
@@ -52,14 +52,14 @@ All parameter sets require `-Reason`, accept optional `-WorkDir`, `-Encoding <au
 
 - **ScriptBlock (default)**: Sends literal source text — no outer variable capture or `$using:`.
 - **ScriptText**: Explicit inline PowerShell script string.
-- **ScriptFile**: Self-contained `.ps1` file (no relative dot-sourcing; broker verifies Authenticode on-disk).
-- **FilePath**: Convenience wrapper strictly for `.exe`, `.com`, `.msc`, `.cpl`, and `.msi` (unqualified names resolve only from System32 and HKLM PATH; UNC/device/URI and script files like `.bat`/`.ps1` are rejected with 1206).
+- **ScriptFile**: Self-contained `.ps1` file only (no relative dot-sourcing; requires UTF-8 or UTF-16 and rejects `-Encoding oem`; broker verifies content and Authenticode on-disk).
+- **FilePath**: Convenience mode strictly for `.exe`, `.com`, `.msc`, `.cpl`, and `.msi` (unqualified names resolve only from System32 and HKLM PATH; UNC/device/URI and script files like `.bat`/`.ps1` are rejected with 1206; the broker synthesizes the invocation wrapper).
 
 See [README.md](../../README.md) for additional CLI invocation examples and parameter details.
 
 ---
 
-## 4. `run_command` and PowerShell 5.1 Rules
+## `run_command` and PowerShell 5.1 Rules
 
 - **Reactive wakeup (`WaitMsBeforeAsync = 5000`)**: Briefly explain the request to the user, then launch `Invoke-Elevated.ps1` with `WaitMsBeforeAsync = 5000` (never `IsDaemon = true`).
   - Pre-flight fails synchronously on exits 1202, 1203, 1204, or 1206.
@@ -71,14 +71,14 @@ See [README.md](../../README.md) for additional CLI invocation examples and para
 
 ---
 
-## 5. Exit Codes Quick Reference
+## Exit Codes Quick Reference
 
 Every run concludes with `[elevated-exec] OUTCOME=<OUTCOME> EXIT=<int32>`:
 
 - **0 / child Int32 (`COMPLETED`)**: Command finished with exact child exit code.
 - **1201 (`CANCELLED`)**: Cancelled before High-IL execution.
 - **1202 (`SESSION_NOT_INTERACTIVE`)**: Session locked, disconnected, or Secure Desktop active — ask the user to unlock `WinSta0\Default`.
-- **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
+- **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, SSE EOF, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
 - **1204 (`RUNNER_INVALID`)**: Runner incomplete, ACL/reparse error, or pre-connect failure — re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
 - **1205 (`SHA256_MISMATCH`)**: Manifest checksum mismatch inside runner.
 - **1206 (`INVALID_ARGS`)**: Bad parameter, disallowed target path/extension, or invalid UTF-8 input.

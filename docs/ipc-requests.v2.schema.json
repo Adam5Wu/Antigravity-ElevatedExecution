@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Adam5Wu/Antigravity-ElevatedExecution/docs/ipc-requests.v2.schema.json",
+  "title": "Elevated Execution IPC /ipc/requests v2 Envelope",
+  "type": "object",
+  "required": ["protocolVersion", "mode", "reason", "workDir"],
+  "additionalProperties": false,
+  "properties": {
+    "protocolVersion": {
+      "type": "integer",
+      "const": 2,
+      "description": "IPC envelope protocol version (must strictly be 2)."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["ScriptBlock", "ScriptText", "ScriptFile", "FilePath"]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "script": {
+      "type": "string",
+      "description": "Required for ScriptBlock, ScriptText, and ScriptFile (must match on-disk .ps1 text); forbidden for FilePath."
+    },
+    "args": {
+      "type": ["array", "null"],
+      "items": { "type": "string" },
+      "default": []
+    },
+    "workDir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "encoding": {
+      "type": ["string", "null"],
+      "enum": ["auto", "utf8", "oem", "utf16", "", null],
+      "default": "auto",
+      "description": "Child stream / script encoding ('oem' is forbidden for ScriptFile)."
+    },
+    "normalWindow": {
+      "type": "boolean",
+      "default": false
+    },
+    "callerPlugin": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "targetMeta": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "originalPath": { "type": "string" },
+        "canonicalPath": { "type": "string" },
+        "extension": { "type": "string" },
+        "subsystem": { "type": "string" },
+        "publisher": {
+          "type": "string",
+          "description": "Ignored by the broker; computed independently on-disk for ScriptFile and FilePath."
+        }
+      }
+    },
+    "sourceMeta": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "conversationId": { "type": "string" },
+        "stepIndex": { "type": ["integer", "number", "string"] },
+        "toolCallId": { "type": "string" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "mode": { "const": "FilePath" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "not": { "required": ["script"] },
+        "required": ["targetMeta"],
+        "properties": {
+          "targetMeta": {
+            "type": "object",
+            "required": ["canonicalPath"],
+            "properties": {
+              "canonicalPath": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "mode": { "const": "ScriptFile" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "required": ["script", "targetMeta"],
+        "properties": {
+          "encoding": {
+            "not": { "const": "oem" }
+          },
+          "targetMeta": {
+            "type": "object",
+            "required": ["canonicalPath"],
+            "properties": {
+              "canonicalPath": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "mode": { "enum": ["ScriptBlock", "ScriptText"] } },
+        "required": ["mode"]
+      },
+      "then": {
+        "required": ["script"]
+      }
+    }
+  ]
+}

@@ -1,10 +1,15 @@
 import http from 'node:http';
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { sanitizeSourceMeta, sanitizeTargetMeta, resolveAttribution, resolveTargetAttribution } from './attribution.mjs';
+import {
+  sanitizeSourceMeta,
+  prepareTargetRequest,
+  resolveAttribution,
+  resolveTargetAttribution,
+} from './attribution.mjs';
 import { createJob, preflightFailureBody } from './jobs.mjs';
 import { createHelperTransport } from './helperProc.mjs';
+import { writeAtomic } from './util.mjs';
 
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 const MAX_IPC_BODY_BYTES = 11 * 1024 * 1024;
@@ -12,47 +17,102 @@ const MAX_IPC_BODY_BYTES = 11 * 1024 * 1024;
 const VALID_MODES = new Set(['ScriptBlock', 'ScriptText', 'ScriptFile', 'FilePath']);
 const VALID_ENCODINGS = new Set(['auto', 'utf8', 'oem', 'utf16']);
 const CALLER_PLUGIN_RE = /^[a-z0-9-]+$/;
+const ALLOWED_PAYLOAD_KEYS = new Set([
+  'protocolVersion',
+  'mode',
+  'reason',
+  'script',
+  'args',
+  'workDir',
+  'encoding',
+  'normalWindow',
+  'callerPlugin',
+  'targetMeta',
+  'sourceMeta',
+]);
 
 const isNonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
 
-// Pure validation of the decoded IPC payload.
+// Pure validation of the decoded IPC v2 payload matching docs/ipc-requests.v2.schema.json.
 // Returns { error: { status, message } } or { value: { protocolVersion, mode, reason, script, workDir, args, encoding, normalWindow, callerPlugin } }.
 export function validatePayload(p) {
   const bad = (message, status = 400) => ({ error: { status, message } });
   if (!p || typeof p !== 'object' || Array.isArray(p)) return bad('Payload must be a JSON object');
-  if (p.protocolVersion !== undefined && p.protocolVersion !== null && p.protocolVersion !== 1) {
-    return bad('protocolVersion must be 1');
+
+  for (const key of Object.keys(p)) {
+    if (!ALLOWED_PAYLOAD_KEYS.has(key)) {
+      return bad(`Unknown property '${key}' is not allowed`);
+    }
+  }
+
+  if (p.protocolVersion !== 2) {
+    return bad('protocolVersion must be 2');
   }
   if (!VALID_MODES.has(p.mode)) return bad('mode must be one of ScriptBlock, ScriptText, ScriptFile, FilePath');
   if (!isNonEmptyString(p.reason)) return bad('reason must be a non-empty string');
-  if (typeof p.script !== 'string') return bad('script must be a string');
+
+  if (p.mode === 'FilePath') {
+    if (Object.hasOwn(p, 'script') && p.script !== undefined) {
+      return bad('script is forbidden for FilePath mode');
+    }
+  } else if (typeof p.script !== 'string') {
+    return bad('script must be a string');
+  }
+
   if (!isNonEmptyString(p.workDir)) return bad('workDir must be a non-empty string');
 
   const hasArgs = p.args !== undefined && p.args !== null;
   if (hasArgs && !(Array.isArray(p.args) && p.args.every((a) => typeof a === 'string'))) {
     return bad('args must be an array of strings');
   }
-  const encoding = p.encoding === undefined || p.encoding === null || p.encoding === '' ? 'auto' : String(p.encoding);
+
+  if (p.encoding !== undefined && p.encoding !== null && typeof p.encoding !== 'string') {
+    return bad('encoding must be one of auto, utf8, oem, utf16');
+  }
+  const encoding = p.encoding === undefined || p.encoding === null || p.encoding === '' ? 'auto' : p.encoding;
   if (!VALID_ENCODINGS.has(encoding)) return bad('encoding must be one of auto, utf8, oem, utf16');
+  if (p.mode === 'ScriptFile' && encoding === 'oem') {
+    return bad('encoding "oem" is not allowed for ScriptFile mode');
+  }
+
+  if (p.normalWindow !== undefined && typeof p.normalWindow !== 'boolean') {
+    return bad('normalWindow must be a boolean');
+  }
 
   let callerPlugin = '';
-  if (p.callerPlugin !== undefined && p.callerPlugin !== null && p.callerPlugin !== '') {
+  if (p.callerPlugin !== undefined && p.callerPlugin !== null) {
     if (typeof p.callerPlugin !== 'string' || !CALLER_PLUGIN_RE.test(p.callerPlugin)) {
       return bad('callerPlugin must match ^[a-z0-9-]+$');
     }
     callerPlugin = p.callerPlugin;
   }
 
+  if (p.targetMeta !== undefined && p.targetMeta !== null && (typeof p.targetMeta !== 'object' || Array.isArray(p.targetMeta))) {
+    return bad('targetMeta must be an object or null');
+  }
+  if (p.mode === 'ScriptFile' || p.mode === 'FilePath') {
+    if (!p.targetMeta || typeof p.targetMeta !== 'object' || Array.isArray(p.targetMeta)) {
+      return bad(`targetMeta is required for ${p.mode} mode`);
+    }
+    if (!isNonEmptyString(p.targetMeta.canonicalPath)) {
+      return bad('targetMeta.canonicalPath must be a non-empty string');
+    }
+  }
+
+  if (p.sourceMeta !== undefined && p.sourceMeta !== null && (typeof p.sourceMeta !== 'object' || Array.isArray(p.sourceMeta))) {
+    return bad('sourceMeta must be an object or null');
+  }
+
   return {
     value: {
-      protocolVersion: 1,
+      protocolVersion: 2,
       mode: p.mode,
       reason: p.reason.trim(),
-      script: p.script,
+      script: p.mode === 'FilePath' ? '' : p.script,
       workDir: p.workDir,
       args: hasArgs ? p.args : [],
       encoding,
-      normalWindow: Boolean(p.normalWindow),
+      normalWindow: p.normalWindow ?? false,
       callerPlugin,
     },
   };
@@ -89,7 +149,7 @@ export function createIpcServer({
     const socketClosed = () => ctx.aborted || ctx.resClosed || res.destroyed || res.writableEnded;
     const gone = () => socketClosed() || jobs.stopped;
 
-    if (!ctx.authValid) return sendJson(res, 401, { error: 'unauthorized' });
+    if (!ctx.authValid) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
     if (body.tooLarge) return sendBad(413, 'Request payload exceeds maximum allowed size');
 
     let payload;
@@ -102,12 +162,27 @@ export function createIpcServer({
     if (checked.error) return sendBad(checked.error.status, checked.error.message);
     const fields = checked.value;
 
-    const sanitizedTargetMeta =
-      fields.mode === 'ScriptFile' || fields.mode === 'FilePath' ? sanitizeTargetMeta(payload.targetMeta) : null;
+    // Pre-stage target verification: non-reparse target/ancestors, extension/PE check,
+    // ScriptFile .ps1 disk-read match, and FilePath wrapper synthesis all execute BEFORE
+    // stageJob() and BEFORE jobs.canRunIdleDirect() / jobs.preflightIdle().
+    const prepared = prepareTargetRequest({
+      mode: fields.mode,
+      script: fields.script,
+      args: fields.args,
+      encoding: fields.encoding,
+      targetMeta: payload.targetMeta,
+      maxScriptBytes: MAX_MANIFEST_BYTES,
+    });
+    if (prepared.error) return sendBad(prepared.error.status, prepared.error.message);
+
+    fields.script = prepared.value.script;
+    fields.args = prepared.value.args;
     fields.targetMeta = null;
+    const verifiedTargetMeta = prepared.value.targetMeta;
+    const manifestArgs = prepared.value.manifestArgs;
 
     const manifestBuf = Buffer.from(
-      JSON.stringify({ script: fields.script, args: fields.args, workDir: fields.workDir, encoding: fields.encoding }),
+      JSON.stringify({ script: fields.script, args: manifestArgs, workDir: fields.workDir, encoding: fields.encoding }),
       'utf8'
     );
     if (manifestBuf.length > MAX_MANIFEST_BYTES) return sendBad(413, 'Serialized manifest exceeds 10 MiB limit');
@@ -118,7 +193,7 @@ export function createIpcServer({
       }),
       resolveTargetAttribution({
         mode: fields.mode,
-        targetMeta: sanitizedTargetMeta,
+        targetMeta: verifiedTargetMeta,
         verifyAuthenticode,
       }),
     ]).then(([attribution, targetMeta]) => ({ attribution, targetMeta }));
@@ -126,7 +201,7 @@ export function createIpcServer({
     const stageJob = (extra) => {
       const requestId = `req-${crypto.randomBytes(6).toString('hex')}`;
       const manifestFile = path.join(stagedDir, `${requestId}.json`);
-      fs.writeFileSync(manifestFile, manifestBuf);
+      writeAtomic(manifestFile, manifestBuf);
       return createJob({
         ...fields,
         ...extra,
@@ -199,7 +274,11 @@ export function createIpcServer({
     if (req.method !== 'POST' || reqUrl.pathname !== '/ipc/requests') {
       req.resume();
       req.on('end', () => {
-        sendJson(res, reqUrl.pathname === '/ipc/requests' ? 405 : 404, { ok: false, error: 'not_found' });
+        const isIpcPath = reqUrl.pathname === '/ipc/requests';
+        sendJson(res, isIpcPath ? 405 : 404, {
+          ok: false,
+          error: isIpcPath ? 'method_not_allowed' : 'not_found',
+        });
       });
       return;
     }

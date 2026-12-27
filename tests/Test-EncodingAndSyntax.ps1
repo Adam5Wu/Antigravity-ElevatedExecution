@@ -14,49 +14,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
+. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
     if (-not [string]::IsNullOrWhiteSpace($resolvedNode)) { $AgyNodePath = $resolvedNode }
 }
 
 $binaryExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.dll', '.exe')
-
-function Resolve-NodeLaunchSpec {
-    param([Parameter(Mandatory = $true)][string]$NodePath)
-    $ext = [System.IO.Path]::GetExtension($NodePath).ToLowerInvariant()
-    if ($ext -in @('.cmd', '.bat') -and [System.IO.File]::Exists($NodePath)) {
-        $cmdText = [System.IO.File]::ReadAllText($NodePath)
-        $envVars = @{}
-        foreach ($m in [regex]::Matches($cmdText, '(?im)^\s*set\s+([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*)')) {
-            $envVars[$m.Groups[1].Value] = $m.Groups[2].Value.Trim()
-        }
-        $exeMatch = [regex]::Match($cmdText, '(?im)^\s*(?:"([^"]+\.exe)"|([^\s"]+\.exe))\s+%\*')
-        if ($exeMatch.Success) {
-            $candidate = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
-            if ([System.IO.File]::Exists($candidate)) {
-                return [pscustomobject]@{
-                    FilePath = $candidate
-                    UseCmd   = $false
-                    CmdPath  = $NodePath
-                    Env      = $envVars
-                }
-            }
-        }
-        return [pscustomobject]@{
-            FilePath = 'cmd.exe'
-            UseCmd   = $true
-            CmdPath  = $NodePath
-            Env      = @{}
-        }
-    }
-    return [pscustomobject]@{
-        FilePath = $NodePath
-        UseCmd   = $false
-        CmdPath  = $NodePath
-        Env      = @{}
-    }
-}
 
 function Invoke-NodeCommand {
     param(
@@ -139,41 +103,34 @@ function Get-RepoTextFiles {
 $tempRoot = Join-Path $env:TEMP ('ae-area1-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 try {
-Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs BOM + PS 5.1 parse, others no BOM + strict UTF-8, JSON parse, node --check' -Body {
+Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide encoding, syntax, manifest parity, and DOCS_STYLE compliance via shared Invoke-RepoEncodingAndDocsCheck' -Body {
     $files = @(Get-RepoTextFiles)
     $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
         'sidecars\broker\broker_helper.ps1', 'sidecars\broker\helper\Program.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
-        'eslint.config.mjs', 'docs\IPC.md', 'docs\ipc-requests.v1.schema.json',
+        'eslint.config.mjs', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json',
         'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
     foreach ($r in $required) {
         if ($files -notcontains (Join-Path $RepoRoot $r)) { throw "Scan did not include required file: $r" }
     }
     $helperCsFiles = @($files | Where-Object { $_ -like (Join-Path $RepoRoot 'sidecars\broker\helper\*.cs') })
     if ($helperCsFiles.Count -lt 9) { throw "Expected all 9 helper/*.cs files in Get-RepoTextFiles, found $($helperCsFiles.Count)" }
-    $failures = New-Object 'System.Collections.Generic.List[string]'
-    $jsFiles = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($f in $files) {
-        try {
-            Test-FileEncodingAndSyntax -Path $f -SkipNodeCheck
-            $ext = [System.IO.Path]::GetExtension($f).ToLowerInvariant()
-            if ($ext -in @('.mjs', '.js')) {
-                $jsFiles.Add($f) | Out-Null
-            }
-        } catch {
-            $failures.Add($_.Exception.Message) | Out-Null
-        }
+
+    $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
+    if (-not [System.IO.File]::Exists($docsGate)) {
+        throw "Required shared Invoke-RepoEncodingAndDocsCheck.ps1 not found: $docsGate"
     }
-    if ($jsFiles.Count -gt 0) {
-        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8').replace(/^\uFEFF/,''));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');const low=p.toLowerCase();const isEsm=low.endsWith('.mjs')||/[\\/]sidecars[\\/]broker[\\/]/.test(low);if(isEsm)new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
-        $filesJson = ConvertTo-Json -InputObject @($jsFiles.ToArray()) -Compress
-        $nr = Invoke-NodeCommand -Arguments @('--experimental-vm-modules', '--no-warnings', '-e', $vmCheckJs) -StdIn $filesJson -TimeoutMs 30000
-        if ($nr.ExitCode -ne 0) {
-            $failures.Add("Batched Node syntax check failed (exit $($nr.ExitCode)): $($nr.Stderr) $($nr.Stdout)") | Out-Null
-        }
+    $gateRes = Invoke-Child -PsFile $docsGate -PsArgs @(
+        '-RepoRoot', $RepoRoot,
+        '-ExpectedPluginId', 'elevated-exec',
+        '-ExtraBomExtensions', '.cs',
+        '-RequirePluginManifest',
+        '-RequireReadmeSkeleton'
+    ) -TimeoutMs 30000
+    if ($gateRes.ExitCode -ne 0) {
+        throw "Invoke-RepoEncodingAndDocsCheck failed (exit=$($gateRes.ExitCode)): $($gateRes.Stdout) $($gateRes.Stderr)"
     }
-    if ($failures.Count -gt 0) { throw ($failures -join ' | ') }
     $byExt = ($files | Group-Object { [System.IO.Path]::GetExtension($_).ToLowerInvariant() } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
-    "All $($files.Count) text files compliant ($byExt)"
+    "All $($files.Count) text files + docs compliant via Invoke-RepoEncodingAndDocsCheck ($byExt)"
 }
 
 Invoke-TestCase -Id 'A1-REPO-02' -Name 'Repo plugin.json, sidecar.json, and package.json schema contracts' -Body {

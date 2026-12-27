@@ -346,7 +346,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
 
 runCase('A5-INC-01', 'Incremental /api/stream: cursor deltas, reset on eviction/new request, script+audit omission, coalesced wakeups, payload size', async () => {
   const bigScript = '# ' + 'S'.repeat(1024 * 1024 - 64) + '\nWrite-Output 1';
-  const burst = { mode: 'ScriptText', reason: 'CHATTY burst', script: bigScript, args: [], workDir: 'C:\\Windows', encoding: 'auto' };
+  const burst = { protocolVersion: 2, mode: 'ScriptText', reason: 'CHATTY burst', script: bigScript, args: [], workDir: 'C:\\Windows', encoding: 'auto' };
   return await withBroker({ stub: {} }, async ({ postUi, openSse }) => {
     const waitFor = async (pred, ms = 30000) => {
       const dl = Date.now() + ms;
