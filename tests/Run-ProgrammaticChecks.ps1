@@ -125,11 +125,13 @@ foreach ($csName in @(
     'Test-PreflightCacheRaceAndProto.ps1',
     'Test-PreflightSla.ps1',
     'Test-BrokerModalsClick1.ps1',
+    'Test-BrokerModalsClick1Dpi.ps1',
     'Test-BrokerModalsReminder.ps1',
     'Test-BrokerModalsExeVis.ps1',
     'Test-BrokerModalsUacPipe.ps1',
     'Test-Decoder.ps1',
-    'Test-BrokerAuditAndCache.mjs'
+    'Test-BrokerBootCache.mjs',
+    'Test-BrokerExeFastPath.mjs'
 )) {
     [void]$csharpDependentSuites.Add($csName)
 }
@@ -146,34 +148,43 @@ try {
     $suiteSpecs = @(
         @{ Name = 'Test-InstallerAndPackaging.ps1';    Group = 'packaging';   Weight = 60;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-EncodingAndSyntax.ps1';        Group = 'lint';        Weight = 55;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-CliParsingAndSubsystem.ps1';   Group = 'cli';         Weight = 75;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-CliIpcInvocation.ps1';         Group = 'cli';         Weight = 78;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-Packaging.ps1';                Group = 'packaging';   Weight = 65;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-CliParsingAndSubsystem.ps1';   Group = 'cli';         Weight = 58;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-CliIpcInvocation.ps1';         Group = 'cli';         Weight = 54;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-CliIpcNegative.ps1';           Group = 'cli';         Weight = 46;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-Packaging.ps1';                Group = 'packaging';   Weight = 52;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-PreflightAclAndPipe.ps1';      Group = 'security';    Weight = 48;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-PreflightHelperCache.ps1';     Group = 'security';    Weight = 62;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-PreflightCacheRaceAndProto.ps1'; Group = 'security';  Weight = 58;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-RunnerManifest.ps1';           Group = 'runner';      Weight = 70;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerModalsClick1.ps1';       Group = 'modals';      Weight = 82;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerModalsReminder.ps1';     Group = 'modals';      Weight = 74;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-PreflightCacheRaceAndProto.ps1'; Group = 'security';  Weight = 56;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-RunnerManifest.ps1';           Group = 'runner';      Weight = 54;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerModalsClick1.ps1';       Group = 'modals';      Weight = 64;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerModalsClick1Dpi.ps1';    Group = 'modals';      Weight = 60;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerModalsReminder.ps1';     Group = 'modals';      Weight = 68;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-BrokerModalsExeVis.ps1';       Group = 'modals';      Weight = 52;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerModalsUacPipe.ps1';      Group = 'modals';      Weight = 62;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-Decoder.ps1';                  Group = 'decoder';     Weight = 50;  UsesCache = $true;  UsesAgyNode = $false; ForwardCiOnly = $false; NeedsDecoder = $true;  RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerAuditAndCache.mjs';      Group = 'broker';      Weight = 100; UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerUi.mjs';                 Group = 'ui';          Weight = 45;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerModalsUacPipe.ps1';      Group = 'modals';      Weight = 58;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-Decoder.ps1';                  Group = 'decoder';     Weight = 44;  UsesCache = $true;  UsesAgyNode = $false; ForwardCiOnly = $false; NeedsDecoder = $true;  RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerAuditAndCache.mjs';      Group = 'broker';      Weight = 50;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerBootCache.mjs';          Group = 'broker';      Weight = 76;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerExeFastPath.mjs';        Group = 'broker';      Weight = 72;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerUi.mjs';                 Group = 'ui';          Weight = 30;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-BrowserUi.mjs';                Group = 'browser';     Weight = 40;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $true;  SerialOnly = (-not $Sequential) }
-        @{ Name = 'Test-BrokerIpcCore.mjs';            Group = 'ipc';         Weight = 92;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
-        @{ Name = 'Test-BrokerIpcAttribution.mjs';     Group = 'ipc';         Weight = 88;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerIpcCore.mjs';            Group = 'ipc';         Weight = 66;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerIpcAuthAndQueue.mjs';    Group = 'ipc';         Weight = 64;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerIpcAttribution.mjs';     Group = 'ipc';         Weight = 56;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
+        @{ Name = 'Test-BrokerIpcScriptFileAttr.mjs';  Group = 'ipc';         Weight = 58;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false }
         @{ Name = 'Test-PreflightSla.ps1';             Group = 'sla';         Weight = 35;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = ((-not $NoIsolateSla) -and (-not $Sequential)) }
     )
 
     $aliasMap = @{
-        'Test-BrokerModals.ps1'        = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-BrokerModals'            = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-BrokerModalsQueueAndUac' = @('Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-CliAndSubsystem.ps1'     = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1')
-        'Test-CliAndSubsystem'         = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1')
-        'Test-PreflightAndSecurity.ps1'= @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
-        'Test-PreflightAndSecurity'    = @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
+        'Test-BrokerModals.ps1'         = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsClick1Dpi.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
+        'Test-BrokerModals'             = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsClick1Dpi.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
+        'Test-BrokerModalsQueueAndUac'  = @('Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
+        'Test-CliAndSubsystem.ps1'      = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1', 'Test-CliIpcNegative.ps1')
+        'Test-CliAndSubsystem'          = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1', 'Test-CliIpcNegative.ps1')
+        'Test-PreflightAndSecurity.ps1' = @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
+        'Test-PreflightAndSecurity'     = @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
+        'Test-BrokerAuditAndCache'      = @('Test-BrokerAuditAndCache.mjs', 'Test-BrokerBootCache.mjs', 'Test-BrokerExeFastPath.mjs')
+        'Test-BrokerIpcCore'            = @('Test-BrokerIpcCore.mjs', 'Test-BrokerIpcAuthAndQueue.mjs')
+        'Test-BrokerIpcAttribution'     = @('Test-BrokerIpcAttribution.mjs', 'Test-BrokerIpcScriptFileAttr.mjs')
     }
     $resolvedOnly = @()
     if ($Only -and $Only.Count -gt 0) {

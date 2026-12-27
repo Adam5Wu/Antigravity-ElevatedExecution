@@ -71,102 +71,73 @@ runCase('A5-IPC-01', '/ipc/requests v2 contract, JSON Schema, shared elevatedCli
   });
 });
 
-runCase('A5-IPC-02', 'Broker attribution: FilePath cmd.exe wrapper + Authenticode + ScriptFile BOM-stripped .ps1 match + ScriptText strips targetMeta', async () => {
+runCase('A5-IPC-02', 'Broker attribution: FilePath cmd.exe wrapper + Authenticode + manifest.args=[]; ScriptText strips targetMeta & propagates callerPlugin', async () => {
   const capturedCommands = [];
-  const tempScriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-attr-script-'));
-  const unsignedPs1 = path.join(tempScriptDir, 'unsigned_test.ps1');
-  const ps1Body = 'Write-Output "unsigned"\r\n';
-  fs.writeFileSync(unsignedPs1, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(ps1Body, 'utf8')]));
+  const signedCmdExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
 
-  try {
-    return await withBroker(
-      {
-        stub: { autoApprove: true, capturedCommands },
-      },
-      async ({ dataDir, postIpc }) => {
-        // 1. FilePath against signed Windows cmd.exe: no client script allowed; broker synthesizes wrapper and sets manifest.args=[]
-        const signedCmdExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
-        const rSigned = await postIpc({
-          protocolVersion: 2,
-          callerPlugin: 'cached-ram-build',
-          mode: 'FilePath',
-          reason: 'verify signed FilePath target on disk',
-          args: ['/c', 'echo hi'],
-          workDir: 'C:\\Windows',
-          targetMeta: {
-            originalPath: signedCmdExe,
-            canonicalPath: signedCmdExe,
-            extension: '.exe',
-            subsystem: 'CUI',
-            publisher: 'CN=Spoofed Evil Publisher',
-          },
-        });
-        assert.equal(rSigned.status, 200);
-        await rSigned.text();
+  return await withBroker(
+    {
+      stub: { autoApprove: true, capturedCommands },
+    },
+    async ({ dataDir, postIpc }) => {
+      // 1. FilePath against signed Windows cmd.exe: no client script allowed; broker synthesizes wrapper and sets manifest.args=[]
+      const rSigned = await postIpc({
+        protocolVersion: 2,
+        callerPlugin: 'cached-ram-build',
+        mode: 'FilePath',
+        reason: 'verify signed FilePath target on disk',
+        args: ['/c', 'echo hi'],
+        workDir: 'C:\\Windows',
+        targetMeta: {
+          originalPath: signedCmdExe,
+          canonicalPath: signedCmdExe,
+          extension: '.exe',
+          subsystem: 'CUI',
+          publisher: 'CN=Spoofed Evil Publisher',
+        },
+      });
+      assert.equal(rSigned.status, 200);
+      await rSigned.text();
 
-        // 2. ScriptFile against unsigned UTF-8 BOM local .ps1 with exact on-disk CRLF content (BOM stripped)
-        const rUnsigned = await postIpc({
-          protocolVersion: 2,
-          callerPlugin: 'cached-ram-build',
-          mode: 'ScriptFile',
-          reason: 'verify unsigned BOM script on disk',
-          script: ps1Body,
-          workDir: tempScriptDir,
-          targetMeta: {
-            originalPath: unsignedPs1,
-            canonicalPath: unsignedPs1,
-            extension: '.ps1',
-            subsystem: 'PS1',
-            publisher: 'CN=Spoofed Trusted Corp',
-          },
-        });
-        assert.equal(rUnsigned.status, 200);
-        await rUnsigned.text();
+      // 2. ScriptText with spoofed targetMeta -> targetMeta discarded, mode & callerPlugin forwarded to helper
+      const rText = await postIpc({
+        protocolVersion: 2,
+        callerPlugin: 'serial-monitor',
+        mode: 'ScriptText',
+        reason: 'script text attribution check',
+        script: 'Write-Output "text"',
+        workDir: 'C:\\Windows',
+        targetMeta: {
+          canonicalPath: signedCmdExe,
+          publisher: 'CN=Spoofed Microsoft',
+        },
+      });
+      assert.equal(rText.status, 200);
+      await rText.text();
 
-        // 3. ScriptText with spoofed targetMeta -> targetMeta discarded, mode & callerPlugin forwarded to helper
-        const rText = await postIpc({
-          protocolVersion: 2,
-          callerPlugin: 'serial-monitor',
-          mode: 'ScriptText',
-          reason: 'script text attribution check',
-          script: 'Write-Output "text"',
-          workDir: 'C:\\Windows',
-          targetMeta: {
-            canonicalPath: signedCmdExe,
-            publisher: 'CN=Spoofed Microsoft',
-          },
-        });
-        assert.equal(rText.status, 200);
-        await rText.text();
+      const startCmds = capturedCommands.filter((c) => c.cmd === 'start_request');
+      assert.equal(startCmds.length, 2);
+      assert.match(startCmds[0].targetMeta.publisher, /Microsoft/i, 'Signed FilePath must resolve real Microsoft Authenticode subject');
+      assert.equal(startCmds[0].targetMeta.publisher.includes('Spoofed'), false);
+      assert.equal(startCmds[0].targetMeta.subsystem, 'CUI');
+      assert.match(startCmds[0].scriptPreview, /cmd\.exe' '\/c' 'echo hi'/i, 'FilePath wrapper must invoke cmd.exe directly');
+      assert.equal(startCmds[1].targetMeta, null, 'ScriptText must discard client targetMeta');
+      assert.equal(startCmds[1].mode, 'ScriptText');
+      assert.equal(startCmds[1].callerPlugin, 'serial-monitor');
 
-        const startCmds = capturedCommands.filter((c) => c.cmd === 'start_request');
-        assert.equal(startCmds.length, 3);
-        assert.match(startCmds[0].targetMeta.publisher, /Microsoft/i, 'Signed FilePath must resolve real Microsoft Authenticode subject');
-        assert.equal(startCmds[0].targetMeta.publisher.includes('Spoofed'), false);
-        assert.equal(startCmds[0].targetMeta.subsystem, 'CUI');
-        assert.match(startCmds[0].scriptPreview, /cmd\.exe' '\/c' 'echo hi'/i, 'FilePath wrapper must invoke cmd.exe directly');
-        assert.equal(startCmds[1].targetMeta.publisher, 'Unsigned', `Unsigned .ps1 must resolve 'Unsigned', got ${startCmds[1].targetMeta.publisher}`);
-        assert.equal(startCmds[2].targetMeta, null, 'ScriptText must discard client targetMeta');
-        assert.equal(startCmds[2].mode, 'ScriptText');
-        assert.equal(startCmds[2].callerPlugin, 'serial-monitor');
-
-        const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
-        assert.equal(audits[0].targetMeta.publisher.includes('Spoofed'), false);
-        assert.equal(audits[1].targetMeta.publisher, 'Unsigned');
-        assert.equal(audits[2].targetMeta, null);
-        // Verify FilePath staged manifest used args: [] (verified by SHA-256 against canonical wrapper JSON)
-        const expectedWrapper = `& '${signedCmdExe}' '/c' 'echo hi'\r\nexit $LASTEXITCODE`;
-        const expectedManifestSha = crypto
-          .createHash('sha256')
-          .update(Buffer.from(JSON.stringify({ script: expectedWrapper, args: [], workDir: 'C:\\Windows', encoding: 'auto' }), 'utf8'))
-          .digest('hex');
-        assert.equal(audits[0].manifestSha256, expectedManifestSha, 'FilePath manifest must freeze args: []');
-        return 'Verified IPC v2 FilePath wrapper/manifest.args=[], ScriptFile CRLF+BOM parity, and ScriptText callerPlugin propagation';
-      }
-    );
-  } finally {
-    fs.rmSync(tempScriptDir, { recursive: true, force: true });
-  }
+      const audits = fs.readFileSync(path.join(dataDir, 'audit.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+      assert.equal(audits[0].targetMeta.publisher.includes('Spoofed'), false);
+      assert.equal(audits[1].targetMeta, null);
+      // Verify FilePath staged manifest used args: [] (verified by SHA-256 against canonical wrapper JSON)
+      const expectedWrapper = `& '${signedCmdExe}' '/c' 'echo hi'\r\nexit $LASTEXITCODE`;
+      const expectedManifestSha = crypto
+        .createHash('sha256')
+        .update(Buffer.from(JSON.stringify({ script: expectedWrapper, args: [], workDir: 'C:\\Windows', encoding: 'auto' }), 'utf8'))
+        .digest('hex');
+      assert.equal(audits[0].manifestSha256, expectedManifestSha, 'FilePath manifest must freeze args: []');
+      return 'Verified IPC v2 FilePath wrapper/manifest.args=[] and ScriptText callerPlugin propagation';
+    }
+  );
 });
 
 runCase('A5-IPC-03', 'Fail-closed hardenDataDirAcls: throws on whoami/icacls failure BEFORE binding IPC or writing runtime.json', async () => {

@@ -352,23 +352,20 @@ if ($DpiAware -eq 0) {
 '@
 
     function Start-StaProbesAsync {
-        if ($null -ne $script:BgStaProbes -or $script:StaProbes.Count -eq 2) { return }
+        if ($null -ne $script:BgStaProbes -or $script:StaProbes.Count -eq 1) { return }
         if (-not (Test-Path -LiteralPath $staProbePs1 -PathType Leaf)) {
             [System.IO.File]::WriteAllText($staProbePs1, $staProbeCode, $Utf8Bom)
         }
         $staCache = Get-SharedHelperCacheDir -Context $ctx
         $out0 = Join-Path $tempRoot 'sta_c1_probe_0.json'
-        $out1 = Join-Path $tempRoot 'sta_c1_probe_1.json'
         $h0 = Start-BgChild -Context $ctx -PsFile $staProbePs1 -PsArgs @('-HelperPath', $helperPath, '-OutJsonPath', $out0, '-DpiAware', '0', '-CacheDir', $staCache) -Sta -TimeoutMs 60000
-        $h1 = Start-BgChild -Context $ctx -PsFile $staProbePs1 -PsArgs @('-HelperPath', $helperPath, '-OutJsonPath', $out1, '-DpiAware', '1', '-CacheDir', $staCache) -Sta -TimeoutMs 60000
         $script:BgStaProbes = @(
-            [pscustomobject]@{ Flag = 0; OutJson = $out0; Handle = $h0 },
-            [pscustomobject]@{ Flag = 1; OutJson = $out1; Handle = $h1 }
+            [pscustomobject]@{ Flag = 0; OutJson = $out0; Handle = $h0 }
         )
     }
 
     function Confirm-StaProbesReady {
-        if ($script:StaProbes.Count -eq 2) { return }
+        if ($script:StaProbes.Count -eq 1) { return }
         Start-StaProbesAsync
         foreach ($item in $script:BgStaProbes) {
             $r = Wait-BgChild -Context $ctx -Handle $item.Handle
@@ -448,7 +445,7 @@ if ($DpiAware -eq 0) {
 
     Invoke-TestCase -Id 'A6-REPO-04' -Name 'Repo BrokerEngine BuildClick1Form prominent -Reason banner, 96/144 DPI zero overlap, preview >= S(140), and resize' -Body {
         $allSummaries = @()
-        foreach ($dpiFlag in @(0, 1)) {
+        foreach ($dpiFlag in @(0)) {
             $probe = Get-StaProbeResult $dpiFlag
             $recs = @(Confirm-SubCaseOk $probe 'click1Layout')
             if ($recs.Count -ne 3) { throw "Expected 3 Click1Form records (dpiFlag=$dpiFlag), got $($recs.Count)" }
@@ -483,39 +480,6 @@ if ($DpiAware -eq 0) {
             $allSummaries += ("dpi=$dpiFlag(scale=$($recs[0].dpiScale))")
         }
         "Verified BuildClick1Form prominent -Reason banner across $($allSummaries -join ', ')"
-    }
-
-    Invoke-TestCase -Id 'A6-REPO-05' -Name 'Repo BrokerEngine Click1Form click1DeadlineAt on click1_shown and UTC deadline countdown' -Body {
-        $probe = Get-StaProbeResult 1
-        $res = Confirm-SubCaseOk $probe 'click1Countdown'
-        if ($res.initCd0 -ne 'No timeout' -or $res.shownCd0 -ne 'No timeout') { throw "Case0 expected 'No timeout', got $($res.initCd0)/$($res.shownCd0)" }
-        if ($res.initCd2 -ne 'Auto-cancels in 00:02') { throw "Case2 expected initial 'Auto-cancels in 00:02', got $($res.initCd2)" }
-
-        $events = @()
-        foreach ($line in ($probe.Stdout -split "`r?`n")) {
-            $t = $line.Trim(); if (-not $t) { continue }
-            try { $events += ($t | ConvertFrom-Json) } catch {}
-        }
-        $shown0 = @($events | Where-Object { $_.event -eq 'click1_shown' -and $_.requestId -eq 'req-countdown-0' })[0]
-        if (-not $shown0 -or ($shown0.PSObject.Properties['click1DeadlineAt'] -and $null -ne $shown0.click1DeadlineAt)) {
-            throw 'Case0 click1_shown invalid or unexpectedly had click1DeadlineAt'
-        }
-        $shown2 = @($events | Where-Object { $_.event -eq 'click1_shown' -and $_.requestId -eq 'req-countdown-2s' })[0]
-        if (-not $shown2 -or [int64]$shown2.click1DeadlineAt -le 0) { throw 'Case2 missing positive click1DeadlineAt' }
-
-        $deadline = [int64]$shown2.click1DeadlineAt
-        if ($deadline -lt ([int64]$res.beforeShowUtcMs + 1800) -or $deadline -gt ([int64]$res.afterShownUtcMs + 2500)) {
-            throw "click1DeadlineAt=$deadline outside Form.Shown anchor window"
-        }
-        $dec2 = @($events | Where-Object { $_.event -eq 'click1_decision' -and $_.requestId -eq 'req-countdown-2s' })[0]
-        if (-not $dec2 -or $dec2.decision -ne 'timeout') { throw 'Expected click1_decision=timeout for req-countdown-2s' }
-        $delta = [int64]$res.afterTimeoutUtcMs - $deadline
-        if ($delta -lt -250 -or $delta -gt 1500) { throw "Timeout closed with delta=${delta}ms vs deadline" }
-        $texts = @($res.countdownTexts)
-        if ($texts -notcontains 'Auto-cancels in 00:02' -or $texts -notcontains 'Auto-cancels in 00:01' -or $texts[-1] -ne 'Auto-cancels in 00:00') {
-            throw "Unexpected countdown progression: [$($texts -join ', ')]"
-        }
-        "Verified UTC countdown anchor: deadline=$deadline, delta=${delta}ms, [$($texts -join ' -> ')]"
     }
 
     Invoke-TestCase -Id 'A6-REPO-07' -Name 'Repo Click1Form & ReminderForm Dark/Light/HighContrast styling, Flat buttons, disabled Paint contrast, 1px wrapper, and HandleCreated' -Body {

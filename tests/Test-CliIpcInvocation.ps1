@@ -188,13 +188,13 @@ try {
     $mockAppData = Join-Path $tempRoot 'mock_appdata'
     $brokerData = Join-Path $mockAppData 'sidecar_data\elevated-exec\broker\data'
     $capturedPath = Join-Path $tempRoot 'captured_requests.json'
-    $errAppData = Join-Path $tempRoot 'err_appdata'
-    $errData = Join-Path $errAppData 'sidecar_data\elevated-exec\broker\data'
+
+
     $bgMockBrokerHandle = $null
-    $bgMockErrHandle = $null
+
 
     if (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) {
-        New-Item -ItemType Directory -Path $brokerData, $errData -Force | Out-Null
+        New-Item -ItemType Directory -Path $brokerData -Force | Out-Null
         $mockServerJs = @'
 import http from 'node:http';
 import fs from 'node:fs';
@@ -255,37 +255,6 @@ server.listen(0, '127.0.0.1', () => {
         $mockServerFile = Join-Path $tempRoot 'mock_broker.mjs'
         [System.IO.File]::WriteAllText($mockServerFile, $mockServerJs, $Utf8NoBom)
 
-        $mockErrJs = @'
-import http from 'node:http';
-import fs from 'node:fs';
-import crypto from 'node:crypto';
-const token = crypto.randomBytes(32).toString('hex');
-const send = (res, code, body, type) => { res.writeHead(code, { 'Content-Type': type || 'application/json' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
-const server = http.createServer((req, res) => {
-  const chunks = [];
-  req.on('data', c => chunks.push(c));
-  req.on('end', () => {
-    if ((req.headers.authorization || '') !== `Bearer ${token}`) return send(res, 401, { ok: false, error: 'unauthorized' });
-    const reason = String(JSON.parse(Buffer.concat(chunks).toString('utf8')).reason || '');
-    if (reason === 'E409J') return send(res, 409, { outcome: 'SESSION_NOT_INTERACTIVE', exitCode: 1202, message: 'no interactive desktop' });
-    if (reason === 'E409P') return send(res, 409, 'busy-plain', 'text/plain');
-    if (reason === 'E400J') return send(res, 400, { outcome: 'INVALID_ARGS', exitCode: 1206, message: 'bad-request-msg' });
-    if (reason === 'E413M') return send(res, 413, { message: 'too-large-msg' });
-    if (reason === 'E404') return send(res, 404, 'nope', 'text/plain');
-    if (reason === 'E500') return send(res, 500, 'kaput', 'text/plain');
-    if (reason === 'E401') return send(res, 401, { ok: false, error: 'x' });
-    send(res, 418, 'teapot', 'text/plain');
-  });
-});
-server.listen(0, '127.0.0.1', () => {
-  const port = server.address().port;
-  fs.writeFileSync(`${process.env.MOCK_DATA_DIR}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
-  console.log(`READY:${port}`);
-});
-'@
-        $mockErrFile = Join-Path $tempRoot 'mock_err_broker.mjs'
-        [System.IO.File]::WriteAllText($mockErrFile, $mockErrJs, $Utf8NoBom)
-
         $nodeLaunch = Resolve-NodeLaunchSpec -NodePath $AgyNodePath
         $psiNode1 = New-Object System.Diagnostics.ProcessStartInfo
         $psiNode1.FileName = $nodeLaunch.FilePath
@@ -300,19 +269,7 @@ server.listen(0, '127.0.0.1', () => {
         $bgMockBrokerHandle = [pscustomobject]@{ Process = [System.Diagnostics.Process]::Start($psiNode1); Collected = $false }
         $bgHandles.Add($bgMockBrokerHandle) | Out-Null
 
-        $psiNode2 = New-Object System.Diagnostics.ProcessStartInfo
-        $psiNode2.FileName = $nodeLaunch.FilePath
-        $psiNode2.Arguments = if ($nodeLaunch.UseCmd) { '/d /c "' + (Join-ArgLine @($nodeLaunch.CmdPath, $mockErrFile)) + '"' } else { Join-ArgLine @($mockErrFile) }
-        $psiNode2.UseShellExecute = $false
-        $psiNode2.CreateNoWindow = $true
-        $psiNode2.RedirectStandardOutput = $true
-        $psiNode2.RedirectStandardError = $true
-        foreach ($k in $nodeLaunch.Env.Keys) { $psiNode2.EnvironmentVariables[$k] = $nodeLaunch.Env[$k] }
-        $psiNode2.EnvironmentVariables['MOCK_DATA_DIR'] = $errData
-        $bgMockErrHandle = [pscustomobject]@{ Process = [System.Diagnostics.Process]::Start($psiNode2); Collected = $false }
-        $bgHandles.Add($bgMockErrHandle) | Out-Null
     }
-
     Invoke-TestCase -Id 'A3-REPO-02' -Name 'Repo tools\Invoke-Elevated.ps1 opaque-box IPC v2 payloads (FilePath omits script + forwards args, ScriptFile zh-CN, rich SSE)' -Body {
         if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) -or $null -eq $bgMockBrokerHandle) { throw "agy-node.cmd missing: $AgyNodePath" }
         $mockProc = $bgMockBrokerHandle.Process
@@ -406,43 +363,6 @@ server.listen(0, '127.0.0.1', () => {
         }
     }
 
-    Invoke-TestCase -Id 'A3-REPO-04' -Name 'Repo tools\Invoke-Elevated.ps1 maps broker HTTP errors (409/400/413 JSON, plain 409/404, 401, 500) to the OUTCOME/EXIT contract' -Body {
-        if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf) -or $null -eq $bgMockErrHandle) { throw "agy-node.cmd missing: $AgyNodePath" }
-        $mockProc = $bgMockErrHandle.Process
-        try {
-            if ($mockProc.StandardOutput.ReadLine() -notlike 'READY:*') { throw "Mock error broker failed to start: $($mockProc.StandardError.ReadToEnd())" }
-            $rtPath = Join-Path $errData 'runtime.json'
-            $rt = (Get-Content -LiteralPath $rtPath -Raw) | ConvertFrom-Json
-            if (-not (Get-Process -Id $rt.pid -ErrorAction SilentlyContinue)) {
-                $rt.pid = $mockProc.Id
-                [System.IO.File]::WriteAllText($rtPath, ($rt | ConvertTo-Json -Compress), $Utf8NoBom)
-            }
-
-            $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $errAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
-            $cases = @(
-                @{ Reason = 'E409J'; Exit = 1202; Outcome = 'SESSION_NOT_INTERACTIVE'; Diag = 'no interactive desktop' },
-                @{ Reason = 'E409P'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'busy-plain' },
-                @{ Reason = 'E400J'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'bad-request-msg' },
-                @{ Reason = 'E413M'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'too-large-msg' },
-                @{ Reason = 'E404'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'nope' },
-                @{ Reason = 'E500'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 500' },
-                @{ Reason = 'E401'; Exit = 1203; Outcome = 'SIDECAR_UNAVAILABLE'; Diag = 'HTTP 401' },
-                @{ Reason = 'OTHER'; Exit = 1206; Outcome = 'INVALID_ARGS'; Diag = 'teapot' }
-            )
-            foreach ($c in $cases) {
-                $r = Invoke-CliInProcess -Params @{ ScriptText = 'Write-Output 1'; Reason = $c.Reason } -Env $envMap
-                if ($r.ExitCode -ne $c.Exit -or $r.Stdout -notmatch "OUTCOME=$($c.Outcome) EXIT=$($c.Exit)" -or -not $r.Stderr.Contains($c.Diag)) {
-                    throw "HTTP error mapping $($c.Reason): expected $($c.Outcome)/$($c.Exit) with [$($c.Diag)], got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
-                }
-            }
-            "Verified $($cases.Count) broker HTTP error mappings (JSON outcome passthrough, 401->1203, 4xx->1206, other->1203)"
-        }
-        finally {
-            $bgMockErrHandle.Collected = $true
-            try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}
-            $mockProc.Dispose()
-        }
-    }
     Invoke-RegisteredTestCases -Salt 'Test-CliIpcInvocation'
 }
 finally {
