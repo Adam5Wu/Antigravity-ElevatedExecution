@@ -1171,6 +1171,8 @@ namespace AeTestStdRedirect {
 
         'Verified neutral ScriptText Click-1 attribution across all themes and signed vs untrusted ScriptFile publisher styling'
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-BrokerModals'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { orderItems, resolveTestOrder } from '../../shared/test/orderGuard.mjs';
 
 export function parseSuiteArgs(argv) {
   const opts = { repoRoot: '', jsonReport: '' };
@@ -68,68 +69,83 @@ export function createSuiteRunner(moduleName) {
     return { record, logLine };
   }
 
-  async function runAndFinish({ jsonReport = '', concurrency = 4, priorityIds = [] } = {}) {
-    const slots = new Array(registeredCases.length);
-    let nextPrint = 0;
-    const flushLogs = () => {
-      while (nextPrint < slots.length && slots[nextPrint]) {
-        results.push(slots[nextPrint].record);
-        console.log(slots[nextPrint].logLine);
-        nextPrint++;
+  async function runAndFinish({ jsonReport = '', concurrency = 4, priorityIds = [], onFinally = null } = {}) {
+    let exitCode = 1;
+    try {
+      const orderCfg = resolveTestOrder(process.env);
+      const slots = new Array(registeredCases.length);
+      let nextPrint = 0;
+      const flushLogs = () => {
+        while (nextPrint < slots.length && slots[nextPrint]) {
+          results.push(slots[nextPrint].record);
+          console.log(slots[nextPrint].logLine);
+          nextPrint++;
+        }
+      };
+
+      let parallel = registeredCases.filter((c) => !c.serial);
+      let serial = registeredCases.filter((c) => c.serial);
+      if (orderCfg.mode === 'canonical') {
+        const heavyPriority = new Map(priorityIds.map((id, idx) => [id, idx]));
+        parallel.sort((a, b) => {
+          const pa = heavyPriority.has(a.id) ? heavyPriority.get(a.id) : 1000 + a.index;
+          const pb = heavyPriority.has(b.id) ? heavyPriority.get(b.id) : 1000 + b.index;
+          return pa - pb;
+        });
+      } else {
+        parallel = orderItems(parallel, { mode: orderCfg.mode, seed: orderCfg.seed, salt: `${moduleName}:parallel` });
+        serial = orderItems(serial, { mode: orderCfg.mode, seed: orderCfg.seed, salt: `${moduleName}:serial` });
       }
-    };
 
-    const heavyPriority = new Map(priorityIds.map((id, idx) => [id, idx]));
-    const parallel = registeredCases
-      .filter((c) => !c.serial)
-      .sort((a, b) => {
-        const pa = heavyPriority.has(a.id) ? heavyPriority.get(a.id) : 1000 + a.index;
-        const pb = heavyPriority.has(b.id) ? heavyPriority.get(b.id) : 1000 + b.index;
-        return pa - pb;
+      const execIndexByCase = new Map([...parallel, ...serial].map((c, idx) => [c, idx]));
+
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(concurrency, parallel.length) }, async () => {
+        while (cursor < parallel.length) {
+          const c = parallel[cursor++];
+          slots[execIndexByCase.get(c)] = await executeRegisteredCase(c);
+          flushLogs();
+        }
       });
-    const serial = registeredCases.filter((c) => c.serial);
+      await Promise.all(workers);
 
-    let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, parallel.length) }, async () => {
-      while (cursor < parallel.length) {
-        const c = parallel[cursor++];
-        slots[c.index] = await executeRegisteredCase(c);
+      for (const c of serial) {
+        slots[execIndexByCase.get(c)] = await executeRegisteredCase(c);
         flushLogs();
       }
-    });
-    await Promise.all(workers);
 
-    for (const c of serial) {
-      slots[c.index] = await executeRegisteredCase(c);
-      flushLogs();
-    }
+      const total = results.length;
+      const failedCount = results.filter((r) => r.status === 'FAIL').length;
+      const skippedCount = results.filter((r) => r.status === 'SKIP').length;
+      const passedCount = total - failedCount - skippedCount;
 
-    const total = results.length;
-    const failedCount = results.filter((r) => r.status === 'FAIL').length;
-    const skippedCount = results.filter((r) => r.status === 'SKIP').length;
-    const passedCount = total - failedCount - skippedCount;
+      if (jsonReport) {
+        fs.mkdirSync(path.dirname(path.resolve(jsonReport)), { recursive: true });
+        fs.writeFileSync(
+          jsonReport,
+          JSON.stringify(
+            {
+              module: moduleName,
+              summary: { total, passed: passedCount, failed: failedCount, skipped: skippedCount },
+              results,
+            },
+            null,
+            2
+          ),
+          'utf8'
+        );
+      }
 
-    if (jsonReport) {
-      fs.mkdirSync(path.dirname(path.resolve(jsonReport)), { recursive: true });
-      fs.writeFileSync(
-        jsonReport,
-        JSON.stringify(
-          {
-            module: moduleName,
-            summary: { total, passed: passedCount, failed: failedCount, skipped: skippedCount },
-            results,
-          },
-          null,
-          2
-        ),
-        'utf8'
+      console.log(
+        `${moduleName} Summary: ${passedCount}/${total} passed (${failedCount} failed, ${skippedCount} skipped) in ${Date.now() - suiteT0} ms`
       );
+      exitCode = failedCount > 0 || total === 0 ? 1 : 0;
+    } finally {
+      if (typeof onFinally === 'function') {
+        await onFinally();
+      }
     }
-
-    console.log(
-      `${moduleName} Summary: ${passedCount}/${total} passed (${failedCount} failed, ${skippedCount} skipped) in ${Date.now() - suiteT0} ms`
-    );
-    process.exit(failedCount > 0 || total === 0 ? 1 : 0);
+    process.exit(exitCode);
   }
 
   return { runCase, runAndFinish };

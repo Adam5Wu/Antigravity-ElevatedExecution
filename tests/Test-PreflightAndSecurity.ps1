@@ -20,7 +20,7 @@ Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 . (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
-$ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-preflight-'
+$ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-preflight-' -UseFixedTemp
 $tempRoot = $ctx.TempRoot
 $runnerPath = $ctx.RunnerPath
 $runnerCsPath = $ctx.RunnerCsPath
@@ -553,6 +553,8 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
 
             "Verified $($badManifests.Count) negative runner.json cases, zero System.Web.Extensions/Regex, tightened negative verdict=$($pfObj.code)/$($pfObj.exitCode)"
         }
+
+        Invoke-RegisteredTestCases -Salt 'Test-PreflightAndSecurity'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

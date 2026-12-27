@@ -136,6 +136,9 @@ function Get-RepoTextFiles {
         Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and ([System.IO.Path]::GetExtension($_).ToLowerInvariant() -notin $binaryExtensions) }
 }
 
+$tempRoot = Join-Path $env:TEMP ('ae-area1-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+try {
 Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs BOM + PS 5.1 parse, others no BOM + strict UTF-8, JSON parse, node --check' -Body {
     $files = @(Get-RepoTextFiles)
     $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
@@ -161,7 +164,7 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide scan (git ls-files): .ps1/.cs 
         }
     }
     if ($jsFiles.Count -gt 0) {
-        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8'));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');const low=p.toLowerCase();const isEsm=low.endsWith('.mjs')||/[\\/]sidecars[\\/]broker[\\/]/.test(low);if(isEsm)new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
+        $vmCheckJs = "const fs=require('node:fs'),vm=require('node:vm');const files=JSON.parse(fs.readFileSync(0,'utf8').replace(/^\uFEFF/,''));const errs=[];for(const p of files){try{const s=fs.readFileSync(p,'utf8');const low=p.toLowerCase();const isEsm=low.endsWith('.mjs')||/[\\/]sidecars[\\/]broker[\\/]/.test(low);if(isEsm)new vm.SourceTextModule(s,{identifier:p});else new vm.Script(s,{filename:p});}catch(e){errs.push(p+': '+(e&&e.message?e.message:String(e)));}}if(errs.length){process.stderr.write(errs.join('\n')+'\n');process.exit(1);}"
         $filesJson = ConvertTo-Json -InputObject @($jsFiles.ToArray()) -Compress
         $nr = Invoke-NodeCommand -Arguments @('--experimental-vm-modules', '--no-warnings', '-e', $vmCheckJs) -StdIn $filesJson -TimeoutMs 30000
         if ($nr.ExitCode -ne 0) {
@@ -202,9 +205,6 @@ Invoke-TestCase -Id 'A1-REPO-02' -Name 'Repo plugin.json, sidecar.json, and pack
     'Verified plugin.json, sidecar.json, and package.json schemas'
 }
 
-$tempRoot = Join-Path $env:TEMP ('ae-area1-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
-try {
     Invoke-TestCase -Id 'A1-T2-01' -Name 'Validator rejects missing/unwanted BOM, PS/JSON/ESM syntax errors, and invalid UTF-8' -Body {
         $fixtures = @(
             @{ Name = 'nobom.ps1'; Bom = $false; Text = "Write-Output 'ok'`r`n"; Expect = 'Missing required UTF-8 BOM' },
@@ -240,6 +240,8 @@ try {
         if ($results[1] -ne 0) { throw 'BOM copy should parse cleanly' }
         "BOM-less copy: $($results[0]) parse error(s); BOM copy: clean"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-EncodingAndSyntax'
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

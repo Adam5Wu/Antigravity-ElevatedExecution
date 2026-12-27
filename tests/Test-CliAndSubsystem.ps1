@@ -520,12 +520,17 @@ server.listen(0, '127.0.0.1', () => {
         $rogueWhoami = Join-Path $rogueDir 'whoami.exe'
         New-SyntheticPeFile -Path $rogueWhoami -Magic 0x020B -Subsystem 2
 
-        Set-Location -LiteralPath $rogueDir
-        $meta = Resolve-AllowedElevatedTarget -TargetPath 'whoami.exe'
-        if ($meta.canonicalPath -ine "$sys32\whoami.exe" -or $meta.subsystem -ne 'CUI') {
-            throw "Rogue CWD binary hijacked resolution! Got $($meta.canonicalPath) ($($meta.subsystem))"
+        Push-Location -LiteralPath $rogueDir
+        try {
+            $meta = Resolve-AllowedElevatedTarget -TargetPath 'whoami.exe'
+            if ($meta.canonicalPath -ine "$sys32\whoami.exe" -or $meta.subsystem -ne 'CUI') {
+                throw "Rogue CWD binary hijacked resolution! Got $($meta.canonicalPath) ($($meta.subsystem))"
+            }
+            "Ignored rogue $rogueWhoami; resolved $($meta.canonicalPath)"
         }
-        "Ignored rogue $rogueWhoami; resolved $($meta.canonicalPath)"
+        finally {
+            Pop-Location
+        }
     }
 
     Invoke-TestCase -Id 'A3-T2-05' -Name 'Reject malformed, truncated, non-MZ, bad-e_lfanew, and NATIVE PE binaries' -Body {
@@ -907,6 +912,8 @@ server.listen(0, '127.0.0.1', () => {
         }
         "Verified all $($probes.Count) UNC/device/CWD negative CLI probes returned INVALID_ARGS (1206) synchronously"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-CliAndSubsystem'
 }
 finally {
     foreach ($h in $bgHandles) {

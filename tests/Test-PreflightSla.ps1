@@ -110,6 +110,8 @@ try {
         }
         "Real-path helper EXE --preflight-only completed in $($timedRun.ElapsedMs) ms (< $slaMs ms SLA): code=$($pfObj.code) exit=$($pfObj.exitCode)"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-PreflightSla'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

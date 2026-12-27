@@ -12,7 +12,11 @@ param(
     [Alias('Serial')][switch]$Sequential,
     [switch]$QuietPass,
     [switch]$CiOnly,
-    [switch]$NoIsolateSla
+    [switch]$NoIsolateSla,
+    [ValidateSet('shuffle', 'reverse', 'canonical')]
+    [string]$Order = 'shuffle',
+    [Nullable[int]]$OrderSeed = $null,
+    [switch]$NoRamTemp
 )
 
 Set-StrictMode -Version Latest
@@ -29,11 +33,32 @@ $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 . (Join-Path $RepoRoot 'shared\ps\TestEnvResolvers.ps1')
 
+$prevAgyOrder = [Environment]::GetEnvironmentVariable('AGY_TEST_ORDER', 'Process')
+$prevAgySeed = [Environment]::GetEnvironmentVariable('AGY_TEST_SEED', 'Process')
+$prevTestCacheEnv = [Environment]::GetEnvironmentVariable('AE_TEST_CACHE_DIR', 'Process')
+$orderCfg = Resolve-TestOrderConfig `
+    -Order $Order `
+    -OrderExplicit:($PSBoundParameters.ContainsKey('Order')) `
+    -OrderSeed $OrderSeed `
+    -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
+    -Quiet:$QuietPass
+$ramScratch = Enter-TestRamScratch `
+    -ProjectName 'Antigravity-ElevatedExecution' `
+    -NoRamTemp:($NoRamTemp -or $CiOnly) `
+    -Quiet:$QuietPass
+
+$tempSdkDir = $null
+$tempReportDir = $null
+$testCacheDir = $null
+$allResults = New-Object 'System.Collections.Generic.List[object]'
+$moduleStatuses = New-Object 'System.Collections.Generic.List[object]'
+$script:timingEntries = New-Object 'System.Collections.Generic.List[object]'
+
+try {
 if ([string]::IsNullOrWhiteSpace($AgyNodePath) -or -not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $AgyNodePath = Resolve-AgyNodeCommand -AllowSystemNodeFallback
 }
 
-$tempSdkDir = $null
 $loaderUrl = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $RepoRoot -ForceMock:$CiOnly
 $usingMockSdk = ($loaderUrl -match 'mockSidecarLoader\.mjs$')
 $browserExe = Resolve-ChromiumCommand -Optional
@@ -112,6 +137,35 @@ $parallelModules = @($selectedModules | Where-Object {
     (-not $runSlaPhase -or $_ -ne 'Test-PreflightSla.ps1') -and
     (-not $runBrowserPhase -or $_ -ne 'Test-BrowserUi.mjs')
 })
+$lptWeights = @{
+    'Test-BrokerAuditAndCache.mjs'  = 100
+    'Test-BrokerIpcCore.mjs'        = 95
+    'Test-BrokerModals.ps1'         = 90
+    'Test-PreflightAndSecurity.ps1' = 85
+    'Test-CliAndSubsystem.ps1'      = 80
+    'Test-RunnerManifest.ps1'       = 75
+    'Test-InstallerAndPackaging.ps1'= 70
+    'Test-Packaging.ps1'            = 65
+    'Test-Decoder.ps1'              = 60
+    'Test-BrokerUi.mjs'             = 55
+    'Test-EncodingAndSyntax.ps1'    = 50
+    'Test-PreflightSla.ps1'         = 45
+    'Test-BrowserUi.mjs'            = 40
+}
+if ($Sequential) {
+    $parallelModules = Get-OrderedTestItems -Items $parallelModules -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt 'ee-outer-suites'
+}
+elseif ($parallelModules.Count -gt 1) {
+    $idxMap = @{}
+    for ($mi = 0; $mi -lt $parallelModules.Count; $mi++) {
+        $idxMap[$parallelModules[$mi]] = $mi
+    }
+    $parallelModules = @($parallelModules | Sort-Object -Property @{
+        Expression = { if ($lptWeights.ContainsKey($_)) { -$lptWeights[$_] } else { 0 } }
+    }, @{
+        Expression = { $idxMap[$_] }
+    })
+}
 $modeLabel = if ($Sequential) { 'Sequential' } elseif ($NoIsolateSla) { 'Parallel (NoIsolateSla)' } else { 'Parallel + Isolated Post-SLA' }
 $ciLabel = if ($CiOnly) { 'Yes' } else { 'No' }
 
@@ -123,7 +177,7 @@ if (-not $QuietPass) {
     Write-Host "NodeCmd   : $AgyNodePath"
     Write-Host "NodeExec  : $($nodeLaunch.FilePath)$(if ($nodeLaunch.UseCmd) { ' (cmd fallback)' } else { '' })"
     Write-Host "SdkMock   : $(if ($usingMockSdk) { 'Shared PluginCommon Mock' } else { 'Antigravity Host SDK' })"
-    Write-Host "Mode      : $modeLabel | CiOnly: $ciLabel"
+    Write-Host "Mode      : $modeLabel | CiOnly: $ciLabel | Order: $($orderCfg.Mode) (Seed: $($orderCfg.Seed))"
     Write-Host "SuiteRoot : $PSScriptRoot"
     Write-Host '========================================================================'
 }
@@ -132,12 +186,7 @@ $tempReportDir = Join-Path $env:TEMP ('ae-suite-rep-' + [Guid]::NewGuid().ToStri
 $testCacheDir = Join-Path $env:TEMP ('ae-suite-cache-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempReportDir, $testCacheDir -Force | Out-Null
 
-$prevTestCacheEnv = [Environment]::GetEnvironmentVariable('AE_TEST_CACHE_DIR', 'Process')
 [Environment]::SetEnvironmentVariable('AE_TEST_CACHE_DIR', $testCacheDir, 'Process')
-
-$allResults = New-Object 'System.Collections.Generic.List[object]'
-$moduleStatuses = New-Object 'System.Collections.Generic.List[object]'
-$script:timingEntries = New-Object 'System.Collections.Generic.List[object]'
 
 function Invoke-WarmTestCache {
     param(
@@ -219,6 +268,8 @@ function New-ModuleJobSpec {
     )
     $envMap = @{
         AE_TEST_CACHE_DIR = $testCacheDir
+        AGY_TEST_ORDER    = $orderCfg.Mode
+        AGY_TEST_SEED     = [string]$orderCfg.Seed
     }
     if ($ParallelSla) {
         $envMap['AE_EXE_PREFLIGHT_SLA_MS'] = '2000'
@@ -442,7 +493,6 @@ function Add-ModuleReport {
     }
 }
 
-try {
     Invoke-WarmTestCache -CacheDir $testCacheDir -Root $RepoRoot
 
     $jobSpecs = @(foreach ($mod in $parallelModules) {
@@ -479,6 +529,9 @@ finally {
             Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    Exit-TestRamScratch -Handle $ramScratch -Quiet:$QuietPass
+    [Environment]::SetEnvironmentVariable('AGY_TEST_ORDER', $prevAgyOrder, 'Process')
+    [Environment]::SetEnvironmentVariable('AGY_TEST_SEED', $prevAgySeed, 'Process')
 }
 
 $overallSw.Stop()
@@ -515,7 +568,7 @@ $timingRows = @(foreach ($te in $script:timingEntries) {
     }
 })
 
-$perfSummary = Write-PerfBudgetSummary -Results $timingRows -TotalBudgetSeconds 180.0 -SuiteBudgetSeconds 30.0 -TotalElapsedSeconds ([double]$overallSw.ElapsedMilliseconds / 1000.0) -QuietPass:$QuietPass
+$perfSummary = Write-PerfBudgetSummary -Results $timingRows -TotalBudgetSeconds 180.0 -SuiteBudgetSeconds 30.0 -TotalElapsedSeconds ([double]$overallSw.ElapsedMilliseconds / 1000.0) -OrderMode $orderCfg.Mode -OrderSeed $orderCfg.Seed -QuietPass:$QuietPass
 
 if (-not $QuietPass -or $totalFailed -gt 0 -or $badModules.Count -gt 0) {
     Write-Host ''
@@ -530,6 +583,9 @@ if (-not $QuietPass -or $totalFailed -gt 0 -or $badModules.Count -gt 0) {
     }
     Write-Host '------------------------------------------------------------------------'
     Write-Host ("TOTAL: {0}/{1} passed ({2} failed, {3} skipped) | Elapsed={4} ms | BudgetBreached={5}" -f $totalPassed, $totalTests, $totalFailed, $totalSkipped, $overallSw.ElapsedMilliseconds, $perfSummary.BudgetBreached)
+    if ($totalFailed -gt 0 -or $badModules.Count -gt 0) {
+        Write-Host ("[ORDER] Mode={0} Seed={1} (replay: {2})" -f $orderCfg.Mode, $orderCfg.Seed, $orderCfg.ReplayArgs) -ForegroundColor Yellow
+    }
     Write-Host '========================================================================'
 } else {
     Write-Host ("[PASS] {0}/{1} passed ({2} skipped) in {3:F2}s" -f $totalPassed, $totalTests, $totalSkipped, $perfSummary.TotalElapsedSeconds)
@@ -545,6 +601,8 @@ if ($JsonReport) {
         psVersion      = $PSVersionTable.PSVersion.ToString()
         elapsedMs      = $overallSw.ElapsedMilliseconds
         budgetBreached = $perfSummary.BudgetBreached
+        orderMode      = $orderCfg.Mode
+        orderSeed      = $orderCfg.Seed
         totals         = [pscustomobject]@{ total = $totalTests; passed = $totalPassed; failed = $totalFailed; skipped = $totalSkipped }
         byArea         = $areaSummary
         byTier         = $tierSummary

@@ -178,6 +178,8 @@ try {
         }
         "Verified Install-HelperExecutable compile, ACL compliance, stale pruning, running-EXE lock tolerance, and -WhatIf ($($r1.ExePath))"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-InstallerAndPackaging'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

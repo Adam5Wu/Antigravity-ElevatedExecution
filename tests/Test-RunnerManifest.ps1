@@ -368,6 +368,8 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         }
         "Negative security pin clean; runner failed closed non-elevated (exit=$($res.ExitCode))"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-RunnerManifest'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

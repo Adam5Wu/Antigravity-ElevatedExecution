@@ -13,7 +13,8 @@ function New-SecurityTestContext {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [string]$AgyNodePath = '',
         [string]$CacheDir = '',
-        [string]$TempPrefix = 'ae-sec-'
+        [string]$TempPrefix = 'ae-sec-',
+        [switch]$UseFixedTemp
     )
 
     if ([string]::IsNullOrWhiteSpace($AgyNodePath) -or -not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
@@ -25,7 +26,12 @@ function New-SecurityTestContext {
         }
     }
 
-    $tempRootRaw = Join-Path $env:TEMP ($TempPrefix + [Guid]::NewGuid().ToString('N'))
+    $baseTempDir = if ($UseFixedTemp -and -not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
+        $env:AGY_TEST_FIXED_TEMP_DIR
+    } else {
+        $env:TEMP
+    }
+    $tempRootRaw = Join-Path $baseTempDir ($TempPrefix + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tempRootRaw -Force | Out-Null
     $tempRoot = (Resolve-Path -LiteralPath $tempRootRaw).Path
 

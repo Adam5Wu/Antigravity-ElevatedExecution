@@ -10,6 +10,7 @@ runner (Invoke-Child), a loader for functions of scripts that cannot be dot-sour
 Set-StrictMode -Version Latest
 
 $script:Results = New-Object 'System.Collections.Generic.List[object]'
+$script:RegisteredCases = New-Object 'System.Collections.Generic.List[object]'
 $script:SkipMarker = '__TESTKIT_SKIP__:'
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -55,34 +56,73 @@ function Add-TestResult {
 
 function Invoke-TestCase {
     <#
-    Runs one test body. Area and tier are derived from the id (A3-T1-02 => area 3 / tier 1,
-    A5-REPO-04 => area 5 / REPO). The body's output (if any) becomes the PASS detail; a
-    thrown error is a FAIL; Skip-TestCase produces a SKIP.
+    Registers one test case for ordered execution via Invoke-RegisteredTestCases. Area and tier
+    are derived from the id (A3-T1-02 => area 3 / tier 1, A5-REPO-04 => area 5 / REPO).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Id,
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][scriptblock]$Body
     )
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $status = 'PASS'
-    try {
-        $out = @(& $Body)
-        $detail = if ($out.Count -gt 0) { ($out | ForEach-Object { [string]$_ }) -join ' ' } else { 'OK' }
+    $script:RegisteredCases.Add([pscustomobject]@{
+        Id       = $Id
+        Name     = $Name
+        Body     = $Body
+        Executed = $false
+    }) | Out-Null
+}
+
+function Invoke-RegisteredTestCases {
+    <#
+    Executes all pending test cases registered via Invoke-TestCase in the configured order
+    (AGY_TEST_ORDER / AGY_TEST_SEED, defaulting to shuffle). Must be called before finally
+    in each test module.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Salt = ''
+    )
+    $pending = @($script:RegisteredCases | Where-Object { -not $_.Executed })
+    if ($pending.Count -eq 0) {
+        return
     }
-    catch {
-        $msg = [string]$_.Exception.Message
-        if ($msg.StartsWith($script:SkipMarker)) {
-            $status = 'SKIP'
-            $detail = $msg.Substring($script:SkipMarker.Length)
+    if (-not (Get-Command 'Get-OrderedTestItems' -ErrorAction SilentlyContinue) -or
+        -not (Get-Command 'Resolve-TestOrderConfig' -ErrorAction SilentlyContinue)) {
+        $resolversPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\ps\TestEnvResolvers.ps1'
+        if (-not [System.IO.File]::Exists($resolversPath)) {
+            throw "Required shared TestEnvResolvers helper not found: $resolversPath"
         }
-        else {
-            $status = 'FAIL'
-            $detail = $msg
-        }
+        . $resolversPath
     }
-    $sw.Stop()
-    Add-TestResult -Id $Id -Name $Name -Status $status -Detail $detail -DurationMs $sw.ElapsedMilliseconds
+
+    $isStandalone = [string]::IsNullOrWhiteSpace($env:AGY_TEST_SEED)
+    $orderCfg = Resolve-TestOrderConfig -Quiet:(-not $isStandalone)
+    $ordered = Get-OrderedTestItems -Items $pending -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt $Salt
+    foreach ($case in $ordered) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $status = 'PASS'
+        $detail = 'OK'
+        try {
+            $out = @(& $case.Body)
+            $detail = if ($out.Count -gt 0) { ($out | ForEach-Object { [string]$_ }) -join ' ' } else { 'OK' }
+        }
+        catch {
+            $msg = [string]$_.Exception.Message
+            if ($msg.StartsWith($script:SkipMarker)) {
+                $status = 'SKIP'
+                $detail = $msg.Substring($script:SkipMarker.Length)
+            }
+            else {
+                $status = 'FAIL'
+                $detail = $msg
+            }
+        }
+        finally {
+            $case.Executed = $true
+        }
+        $sw.Stop()
+        Add-TestResult -Id $case.Id -Name $case.Name -Status $status -Detail $detail -DurationMs $sw.ElapsedMilliseconds
+    }
 }
 
 function Complete-TestModule {
@@ -91,6 +131,7 @@ function Complete-TestModule {
         [Parameter(Mandatory = $true)][string]$Module,
         [string]$JsonReport
     )
+    $unexecuted = @($script:RegisteredCases | Where-Object { -not $_.Executed })
     $total = $script:Results.Count
     $failed = @($script:Results | Where-Object { $_.status -eq 'FAIL' }).Count
     $skipped = @($script:Results | Where-Object { $_.status -eq 'SKIP' }).Count
@@ -106,6 +147,11 @@ function Complete-TestModule {
         [System.IO.File]::WriteAllText($JsonReport, ($report | ConvertTo-Json -Depth 6), $Utf8NoBom)
     }
     Write-Host ("{0} Summary: {1}/{2} passed ({3} failed, {4} skipped)" -f $Module, $passed, $total, $failed, $skipped)
+    if ($unexecuted.Count -gt 0) {
+        $missingIds = ($unexecuted | ForEach-Object { $_.Id }) -join ', '
+        Write-Host ("{0} Error: {1} registered test case(s) were not executed via Invoke-RegisteredTestCases: {2}" -f $Module, $unexecuted.Count, $missingIds) -ForegroundColor Red
+        return 1
+    }
     if ($failed -gt 0 -or $total -eq 0) { return 1 }
     return 0
 }
@@ -213,7 +259,9 @@ function Invoke-Child {
             $outTask = $p.StandardOutput.ReadToEndAsync()
             $errTask = $p.StandardError.ReadToEndAsync()
             if ($info.Psi.RedirectStandardInput) {
-                $p.StandardInput.Write($StdIn)
+                $stdInBytes = $Utf8NoBom.GetBytes($StdIn)
+                $p.StandardInput.BaseStream.Write($stdInBytes, 0, $stdInBytes.Length)
+                $p.StandardInput.BaseStream.Flush()
                 $p.StandardInput.Close()
             }
             if (-not $p.WaitForExit($TimeoutMs)) {
@@ -379,6 +427,6 @@ function Get-CommentStrippedText {
     return $out
 }
 
-Export-ModuleMember -Function Invoke-TestCase, Skip-TestCase, Complete-TestModule, Join-ArgLine, Invoke-Child, Invoke-ChildBatch,
+Export-ModuleMember -Function Invoke-TestCase, Invoke-RegisteredTestCases, Skip-TestCase, Complete-TestModule, Join-ArgLine, Invoke-Child, Invoke-ChildBatch,
     Import-ScriptFunctions, Test-HasBom, Get-Sha256Hex, Assert-Throws, Get-CommentStrippedText `
     -Variable Utf8NoBom, Utf8Bom, Utf8Strict

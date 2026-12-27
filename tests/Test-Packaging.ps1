@@ -177,6 +177,8 @@ process.stdout.write(computeHelperSourceSha16($(($helperCsDir | ConvertTo-Json))
         }
         "Exact 3-way multi-file <sha16> parity across Node, PS, and Installer: $nodeSha16"
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-Packaging'
 }
 finally {
     Clear-SecurityTestContext -Context $ctx

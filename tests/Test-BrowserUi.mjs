@@ -24,7 +24,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const SKIP_MARKER = '__TESTKIT_SKIP__:';
 
 let sharedBrowser = null;
-let openArchiveCalls = [];
 
 async function ensureBrowser() {
   const browserExe = resolveChromiumExecutable();
@@ -40,53 +39,42 @@ async function ensureBrowser() {
   return sharedBrowser;
 }
 
-async function withBrokerPage(artifactName, brokerOverrides, fn, { closeBrowserAfter = false } = {}) {
+async function withBrokerPage(artifactName, brokerOverrides, fn) {
   const browser = await ensureBrowser();
-  openArchiveCalls = [];
+  const openArchiveCalls = [];
   const fakeVerifyAuth = async (targetPath) =>
     String(targetPath).includes('trusted.ps1') ? 'CN=Verified Broker Test' : 'Unsigned';
 
-  try {
-    await withBroker(
-      {
-        stub: {
-          sendClick1Deadline: true,
-          click1DelayMs: 25,
-          slowStartDelayMs: 600,
-          delayExitMs: 12000,
-          ...(brokerOverrides?.stub || {}),
-        },
-        brokerOpts: {
-          verifyAuthenticode: fakeVerifyAuth,
-          openArchiveDir: (dir) => {
-            openArchiveCalls.push(dir);
-          },
-          reminderIntervalMs: 80,
-          ...(brokerOverrides?.brokerOpts || {}),
-        },
+  await withBroker(
+    {
+      stub: {
+        sendClick1Deadline: true,
+        click1DelayMs: 25,
+        slowStartDelayMs: 600,
+        delayExitMs: 12000,
+        ...(brokerOverrides?.stub || {}),
       },
-      async (ctx) => {
-        const baseUrl = `http://127.0.0.1:${ctx.broker.webPort}/?token=${encodeURIComponent(ctx.uiToken)}`;
-        const page = await browser.newPage();
-        try {
-          await runWithFailureArtifacts(page, artifactName, () => fn(page, ctx, baseUrl));
-        } finally {
-          await page.close();
-          if (closeBrowserAfter && sharedBrowser) {
-            await sharedBrowser.close();
-            sharedBrowser = null;
-          }
-          ctx.broker.webServer?.closeAllConnections?.();
-          ctx.broker.ipcServer?.closeAllConnections?.();
-        }
+      brokerOpts: {
+        verifyAuthenticode: fakeVerifyAuth,
+        openArchiveDir: (dir) => {
+          openArchiveCalls.push(dir);
+        },
+        reminderIntervalMs: 80,
+        ...(brokerOverrides?.brokerOpts || {}),
       },
-    );
-  } finally {
-    if (closeBrowserAfter && sharedBrowser) {
-      await sharedBrowser.close();
-      sharedBrowser = null;
-    }
-  }
+    },
+    async (ctx) => {
+      const baseUrl = `http://127.0.0.1:${ctx.broker.webPort}/?token=${encodeURIComponent(ctx.uiToken)}`;
+      const page = await browser.newPage();
+      try {
+        await runWithFailureArtifacts(page, artifactName, () => fn(page, ctx, baseUrl, openArchiveCalls));
+      } finally {
+        await page.close();
+        ctx.broker.webServer?.closeAllConnections?.();
+        ctx.broker.ipcServer?.closeAllConnections?.();
+      }
+    },
+  );
 }
 
 async function openAndDenyRequest(page, ctx, reason, callerPlugin = 'test-plugin') {
@@ -193,10 +181,14 @@ runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout &
       workDir: ctx.tempRoot,
       encoding: 'auto',
     });
-    await page.waitForText('#active-state-badge', 'AWAITING_CLICK1');
-    await page.waitFor(() => !document.getElementById('btn-approve')?.disabled, {
-      message: 'AWAIT_UAC_HANG approve enabled',
-    });
+    await page.waitFor(
+      () =>
+        !document.getElementById('active-card')?.classList.contains('hidden') &&
+        document.getElementById('active-reason')?.textContent?.trim() === 'AWAIT_UAC_HANG cancel check' &&
+        document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_CLICK1' &&
+        !document.getElementById('btn-approve')?.disabled,
+      { message: 'AWAIT_UAC_HANG approve enabled' },
+    );
     await page.click('#btn-approve');
     await page.waitForText('#active-state-badge', 'AWAITING_UAC');
     assert.match(await page.getText('#uac-hint'), /Waiting for Windows UAC prompt/);
@@ -276,8 +268,14 @@ runCase('A5-BROWSER-03', 'Click-1 Deny, verified ScriptFile RUNNING, queue, remi
         publisher: 'SPOOFED BY CLIENT',
       },
     });
-    await page.waitForText('#active-state-badge', 'AWAITING_CLICK1');
-    await page.waitFor(() => !document.getElementById('btn-approve')?.disabled, { message: 'ScriptFile approve enabled' });
+    await page.waitFor(
+      () =>
+        !document.getElementById('active-card')?.classList.contains('hidden') &&
+        document.getElementById('active-reason')?.textContent?.trim() === 'CHATTY broker-verified ScriptFile test' &&
+        document.getElementById('active-state-badge')?.textContent?.trim() === 'AWAITING_CLICK1' &&
+        !document.getElementById('btn-approve')?.disabled,
+      { message: 'ScriptFile approve enabled' },
+    );
     const sfTarget = await page.getText('#active-target');
     assert.match(sfTarget, /CN=Verified Broker Test/);
     assert.equal(sfTarget.includes('SPOOFED BY CLIENT'), false, 'Client-supplied publisher must be ignored');
@@ -343,7 +341,7 @@ runCase('A5-BROWSER-04', 'Live audit expand/collapse, Archive Escape/confirm, mu
   await withBrokerPage(
     'ee-browser-ui-archives',
     {},
-    async (page, ctx, baseUrl) => {
+    async (page, ctx, baseUrl, openArchiveCalls) => {
       await page.goto(baseUrl);
       await page.waitForText('#summary-badge', 'Idle');
 
@@ -422,9 +420,18 @@ runCase('A5-BROWSER-04', 'Live audit expand/collapse, Archive Escape/confirm, mu
       await page.assertNoHorizontalOverflow();
       await page.assertClean();
     },
-    { closeBrowserAfter: true },
   );
   return 'Live audit, Archive Escape/confirm, multi-archive & corrupt gzip passed';
 }, { serial: true });
 
-await runAndFinish({ jsonReport: opts.jsonReport, concurrency: 1 });
+await runAndFinish({
+  jsonReport: opts.jsonReport,
+  concurrency: 1,
+  onFinally: async () => {
+    if (sharedBrowser) {
+      const browser = sharedBrowser;
+      sharedBrowser = null;
+      await browser.close();
+    }
+  },
+});

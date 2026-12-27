@@ -170,6 +170,7 @@ function Assert-Emits {
     if (-not $ok) { throw "${Label}: expected $(ConvertTo-Json @($Expected) -Compress) got $(ConvertTo-Json @($Actual) -Compress)" }
 }
 
+try {
 # --- TIER 1 ---
 Invoke-TestCase -Id 'A4-T1-01' -Name 'ASCII \r\n and bare \n line splitting preserves exact line endings' -Body {
     Assert-Emits (Invoke-DecoderSequence -Chunks @(, $utf8.GetBytes("line1`r`nline2`nline3"))) @("line1`r`n", "line2`n", 'line3') 'ASCII'
@@ -434,6 +435,11 @@ Invoke-TestCase -Id 'A4-REPO-01' -Name 'Runner never calls SetConsoleOutputCP (c
     $srcCs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'runner\RunnerNative.cs') -StripCComments
     if ($srcPs -match 'SetConsoleOutputCP' -or $srcCs -match 'SetConsoleOutputCP') { throw 'Runner must NOT call SetConsoleOutputCP' }
     'No SetConsoleOutputCP in runner PS/CS code'
+}
+
+Invoke-RegisteredTestCases -Salt 'Test-Decoder'
+}
+finally {
 }
 
 exit (Complete-TestModule -Module 'Test-Decoder.ps1' -JsonReport $JsonReport)
