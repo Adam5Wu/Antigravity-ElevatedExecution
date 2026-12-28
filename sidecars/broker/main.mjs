@@ -43,7 +43,7 @@ let cachedUserSid = null;
 
 function resolveUserSidOnce(execFileImpl) {
   return new Promise((resolve, reject) => {
-    execFileImpl('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 2000, windowsHide: true }, (err, stdout, stderr) => {
+    execFileImpl('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
         return;
@@ -77,7 +77,7 @@ export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {
     execFileImpl(
       'icacls.exe',
       [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${sid}:(OI)(CI)F`],
-      { timeout: 3000, windowsHide: true },
+      { timeout: 15000, windowsHide: true },
       (err, _stdout, stderr) => {
         if (err) {
           reject(new Error(`icacls.exe ACL hardening failed for '${dataDir}': ${String(stderr || err.message || err).trim()}`));

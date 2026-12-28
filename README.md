@@ -109,7 +109,7 @@ Runtime environment variables:
 
 ## Testing
 
-Run the non-elevated programmatic verification suite (focused sub-suites running in parallel via the shared test runner with conditional C# DLL/EXE cache warmup, RAM scratch isolation, and an isolated SLA check):
+Run the non-elevated programmatic verification suite (focused sub-suites executed in parallel across a persistent PowerShell worker pool via the shared test runner with conditional C# DLL/EXE cache warmup, RAM scratch isolation, and an isolated SLA check):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
@@ -118,13 +118,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 Supported runner options:
 
 - `-Only <pattern[,pattern]>`: Filter to matching sub-suite names (for example `-Only Test-BrokerUi,Test-EncodingAndSyntax` or `-Only BrowserUi`).
-- `-Sequential` (alias `-Serial`): Run selected sub-suites one at a time instead of concurrently.
-- `-Order <shuffle|reverse|canonical>`: Control sub-suite and test-case execution order (`shuffle` by default).
+- `-MaxWorkers <int>`: Override worker-pool concurrency (`0` auto-detects CPU and SMT topology; overridable via `AGY_TEST_MAX_WORKERS`).
+- `-Order <shuffle|reverse|canonical>`: Control sub-suite and test-case execution order (`shuffle` by default; routine runs execute in parallel across the persistent worker pool).
 - `-OrderSeed <int>`: Replay an exact positive Int32 shuffle permutation reported by `[ORDER]`.
+- `-Sequential` (alias `-Serial`): Reserved strictly for failure triage and reproduction, forcing selected sub-suites to run one at a time.
 - `-NoRamTemp`: Disable CRB RAMDisk scratch redirection and keep temporary test files under standard `%TEMP%`.
 - `-JsonReport <path>`: Write aggregated machine-readable results, order replay metadata, and timing summaries.
 - `-QuietPass`: Suppress stdout/stderr details for passing sub-suites and print compact pass status.
-- `-CiOnly`: Enable CI headless mode (allows system Node fallback, mocks `sidecar_sdk` if absent, skips host-specific Program Files checks, and requires BrowserUi Chromium).
+- `-CiOnly`: Reserved for GitHub Actions CI (`windows-latest`) headless mode; local runs should omit it to execute the full suite including interactive desktop probes.
 - `-AgyNodePath <path>`: Override Node.js executable path (auto-resolves Antigravity Node or system node by default).
 - `-NoIsolateSla`: Run SLA checks inline with parallel suites rather than in a clean post-parallel pass.
 - `-RepoRoot <path>`: Target repository directory (defaults to parent of `tests/`).

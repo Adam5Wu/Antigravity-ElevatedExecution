@@ -43,7 +43,8 @@ function Invoke-CliInProcess {
         [hashtable]$Env,
         [string]$Location
     )
-    if ([Console]::OutputEncoding.CodePage -ne 65001) {
+    $savedEncoding = [Console]::OutputEncoding
+    if ($savedEncoding.CodePage -ne 65001) {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     }
 
@@ -99,6 +100,7 @@ function Invoke-CliInProcess {
             Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
         }
         Set-Location -LiteralPath $savedLoc.Path
+        [Console]::OutputEncoding = $savedEncoding
     }
 }
 
