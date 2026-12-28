@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Response } from 'sidecar_sdk';
+import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
 import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { HttpError, writeAtomic } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
@@ -42,31 +43,26 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
 export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath, assetVersion }) {
   // ---- static assets: read once at boot, served from memory ----
   const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
+  const bundleServer = createClassicUiBundleServer({
+    entryPath: path.join(webRoot, 'app.js'),
+    allowedRoots: [webRoot, sharedUiDir],
+    watchMtimes: false,
+  });
+  const appBundle = bundleServer.getBundle();
   const assets = [
     ['/styles.css', path.join(webRoot, 'styles.css'), 'text/css; charset=utf-8'],
-    ['/app.js', path.join(webRoot, 'app.js'), 'application/javascript; charset=utf-8'],
-    ['/shared/ui/twoClickArm.js', path.join(sharedUiDir, 'twoClickArm.js'), 'application/javascript; charset=utf-8'],
-    ['/shared/ui/sidecarClient.js', path.join(sharedUiDir, 'sidecarClient.js'), 'application/javascript; charset=utf-8'],
-    ['/shared/ui/themeSync.js', path.join(sharedUiDir, 'themeSync.js'), 'application/javascript; charset=utf-8'],
     ['/assets/logo.svg', logoPath, 'image/svg+xml; charset=utf-8'],
   ];
-  const uiDir = path.join(webRoot, 'ui');
-  if (fs.existsSync(uiDir)) {
-    for (const fileName of fs.readdirSync(uiDir)) {
-      if (fileName.endsWith('.js')) {
-        assets.push([`/ui/${fileName}`, path.join(uiDir, fileName), 'application/javascript; charset=utf-8']);
-      }
-    }
-  }
   const noStore = { 'Cache-Control': 'no-store' };
   for (const [route, file, contentType] of assets) {
     const body = fs.readFileSync(file, 'utf8');
     app.api(route, () => new Response(body, { contentType, headers: noStore }), 'GET');
   }
+  app.api('/app.js', () => new Response(appBundle.code, { contentType: 'application/javascript; charset=utf-8', headers: noStore }), 'GET');
   const indexHtml = fs
     .readFileSync(path.join(webRoot, 'index.html'), 'utf8')
     .replace('href="/styles.css"', `href="/styles.css?v=${assetVersion}"`)
-    .replace('src="/app.js"', `src="/app.js?v=${assetVersion}"`);
+    .replace('src="/app.js"', `src="/app.js?v=${appBundle.hash}"`);
   app.page('/', () => new Response(indexHtml, { contentType: 'text/html; charset=utf-8', headers: noStore }));
 
   // ---- state snapshots ----

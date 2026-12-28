@@ -253,10 +253,21 @@ function Set-ProtectedAcl {
     }
 }
 
+function Import-BrokerHelperIfMissing {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Context)
+
+    if (-not (Get-Command 'Get-BrokerHelperSourceHash' -ErrorAction SilentlyContinue) -or
+        -not (Get-Command 'Build-BrokerHelperCache' -ErrorAction SilentlyContinue)) {
+        . $Context.HelperPath
+    }
+}
+
 function Get-SharedHelperExe {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)]$Context)
 
+    . Import-BrokerHelperIfMissing -Context $Context
     if ($Context.SharedHelperExe -and (Test-Path -LiteralPath $Context.SharedHelperExe -PathType Leaf)) {
         return $Context.SharedHelperExe
     }
@@ -280,6 +291,7 @@ function Get-SharedHelperCacheDir {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)]$Context)
 
+    . Import-BrokerHelperIfMissing -Context $Context
     if ($Context.SharedHelperCache -and (Test-Path -LiteralPath $Context.SharedHelperCache -PathType Container)) {
         return $Context.SharedHelperCache
     }

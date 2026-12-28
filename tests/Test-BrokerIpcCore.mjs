@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -169,16 +170,6 @@ runCase('A5-T1-05', 'Real startBroker SidecarApp GET static routes + POST /api/s
       '/',
       '/styles.css',
       '/app.js',
-      '/ui/dom.js',
-      '/ui/theme.js',
-      '/ui/api.js',
-      '/ui/twoClick.js',
-      '/ui/output.js',
-      '/ui/audit.js',
-      '/ui/activeJob.js',
-      '/shared/ui/twoClickArm.js',
-      '/shared/ui/sidecarClient.js',
-      '/shared/ui/themeSync.js',
       '/assets/logo.svg',
       '/preload.js',
     ];
@@ -186,6 +177,18 @@ runCase('A5-T1-05', 'Real startBroker SidecarApp GET static routes + POST /api/s
       const r = await fetch(`http://127.0.0.1:${broker.webPort}${p}`);
       assert.equal(r.status, 200, `GET ${p} returned ${r.status}`);
       assert.equal((r.headers.get('content-type') || '').includes('application/json'), false, `GET ${p} must not return JSON`);
+      if (p === '/') {
+        const html = await r.text();
+        assert.match(html, /<script\b[^>]*\bsrc="\/app\.js\?v=[0-9a-f]{12}"/i, 'GET / must serve classic stamped /app.js?v=<12-hex>');
+        assert.equal(/\btype\s*=\s*["']?module\b/i.test(html), false, 'GET / must not contain type="module"');
+      } else if (p === '/app.js') {
+        const appBody = await r.text();
+        assert.doesNotThrow(() => new vm.Script(appBody), 'GET /app.js must compile cleanly as classic JS');
+      }
+    }
+    for (const removedRoute of ['/shared/ui/themeSync.js', '/ui/dom.js']) {
+      const r = await fetch(`http://127.0.0.1:${broker.webPort}${removedRoute}`);
+      assert.equal(r.status, 404, `Removed raw ESM route ${removedRoute} must return 404, got ${r.status}`);
     }
     const st = await postUi('/api/state', {});
     assert.equal(st.status, 200);
