@@ -311,6 +311,81 @@ if ($DpiAware -eq 0) {
         }
         'THEME_FORMS_OK'
     }
+
+    Run-SubCase 'uacCompletedCloseGuard' {
+        $flags = [System.Reflection.BindingFlags]'NonPublic,Instance'
+        $fDecision = [AgentElevation.BrokerEngine].GetField('_decisionState', $flags)
+        $fUacCompleted = [AgentElevation.BrokerEngine].GetField('_uacCompleted', $flags)
+        $fRunnerConn = [AgentElevation.BrokerEngine].GetField('_runnerConnected', $flags)
+        $fAllowClose = [AgentElevation.BrokerEngine].GetField('_allowClick1Close', $flags)
+        $fClick1Form = [AgentElevation.BrokerEngine].GetField('_click1Form', $flags)
+        $mCloseAsync = [AgentElevation.BrokerEngine].GetMethod('CloseClick1FormAsync', $flags)
+        if ($null -eq $fUacCompleted -or $null -eq $mCloseAsync) {
+            throw 'BrokerEngine missing _uacCompleted field or CloseClick1FormAsync() method'
+        }
+
+        $light = [AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::Light)
+        $req = New-Object AgentElevation.BrokerRequestData
+        $req.RequestId = 'req-uac-guard'; $req.Reason = 'Verify _uacCompleted guard'; $req.WorkDir = 'C:\Windows'
+        $req.ManifestSha256 = '0123456789abcdef' * 4; $req.Click1TimeoutSeconds = 0; $req.ScriptPreview = 'Write-Output 1'
+
+        # Part A: DECISION_PROCEED blocks Form.Close() while _uacCompleted == 0, allows close once _uacCompleted == 1 (even with _runnerConnected == 0)
+        $eng1 = New-StubEngine
+        $form1 = $eng1.BuildClick1Form($req, $light)
+        $script:cancelWhenUac0 = $null
+        $script:cancelWhenUac1 = $null
+        $script:phase = 0
+        $form1.Add_FormClosing({
+            param($s, $e)
+            if ($script:phase -eq 1) { $script:cancelWhenUac0 = $e.Cancel }
+            elseif ($script:phase -eq 2) { $script:cancelWhenUac1 = $e.Cancel }
+        })
+        Invoke-ModalShown $form1 10000 {
+            try {
+                $fDecision.SetValue($eng1, 1)
+                $fUacCompleted.SetValue($eng1, 0)
+                $fRunnerConn.SetValue($eng1, 0)
+                $fAllowClose.SetValue($eng1, $false)
+
+                $script:phase = 1
+                $form1.Close()
+                if ($script:cancelWhenUac0 -ne $true -or $form1.IsDisposed) {
+                    throw "Expected FormClosing to cancel close when _uacCompleted=0, cancel=$($script:cancelWhenUac0)"
+                }
+
+                $fUacCompleted.SetValue($eng1, 1)
+                $script:phase = 2
+                $form1.Close()
+            } catch {
+                $fAllowClose.SetValue($eng1, $true)
+                throw
+            }
+        } -AutoClose:$false
+        if ($script:cancelWhenUac1 -ne $false) {
+            throw "Expected FormClosing to allow close once _uacCompleted=1 (before _runnerConnected), cancel=$($script:cancelWhenUac1)"
+        }
+
+        # Part B: CloseClick1FormAsync() hides the form before calling Close()
+        $eng2 = New-StubEngine
+        $form2 = $eng2.BuildClick1Form($req, $light)
+        $script:visibleAtClosing = $null
+        $script:asyncCancelled = $null
+        $form2.Add_FormClosing({
+            param($s, $e)
+            $script:visibleAtClosing = $form2.Visible
+            $script:asyncCancelled = $e.Cancel
+        })
+        Invoke-ModalShown $form2 10000 {
+            $fClick1Form.SetValue($eng2, $form2)
+            $fDecision.SetValue($eng2, 1)
+            $fUacCompleted.SetValue($eng2, 1)
+            $fRunnerConn.SetValue($eng2, 0)
+            $null = $mCloseAsync.Invoke($eng2, @())
+        } -AutoClose:$false
+        if ($script:asyncCancelled -ne $false) { throw "CloseClick1FormAsync close was unexpectedly cancelled" }
+        if ($script:visibleAtClosing -ne $false) { throw "CloseClick1FormAsync must call Hide() before Close() (Visible=$script:visibleAtClosing)" }
+        'UAC_COMPLETED_GUARD_AND_HIDE_OK'
+    }
 } else {
     Run-SubCase 'click1Countdown' {
         $engine0 = New-StubEngine
@@ -484,6 +559,10 @@ if ($DpiAware -eq 0) {
 
     Invoke-TestCase -Id 'A6-REPO-07' -Name 'Repo Click1Form & ReminderForm Dark/Light/HighContrast styling, Flat buttons, disabled Paint contrast, 1px wrapper, and HandleCreated' -Body {
         Confirm-SubCaseOk (Get-StaProbeResult 0) 'themeForms'
+    }
+
+    Invoke-TestCase -Id 'A6-REPO-12' -Name 'Click1Form _uacCompleted monotonic FormClosing guard and CloseClick1FormAsync() Hide()-before-Close()' -Body {
+        Confirm-SubCaseOk (Get-StaProbeResult 0) 'uacCompletedCloseGuard'
     }
 
     Invoke-TestCase -Id 'A6-REPO-11' -Name 'Click-1 ScriptText neutral attribution (no TargetSignedForeColor) and ScriptFile signed/untrusted/unsigned badge styling' -Body {

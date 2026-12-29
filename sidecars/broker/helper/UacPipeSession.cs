@@ -188,6 +188,8 @@ namespace AgentElevation
                 sei.nShow = req.NormalWindow ? NativeMethods.SW_SHOWNORMAL : NativeMethods.SW_SHOWMINNOACTIVE;
 
                 bool launched = NativeMethods.ShellExecuteExW(ref sei);
+                Interlocked.Exchange(ref _uacCompleted, 1);
+                CloseClick1FormAsync();
                 hProcess = sei.hProcess;
                 if (!launched)
                 {
@@ -200,6 +202,8 @@ namespace AgentElevation
                     }
                     return;
                 }
+
+                Emit("uac_approved", req.RequestId);
 
                 // Race the pipe connect ONLY against pre-connect exit of the elevated process (or cancel disposal).
                 IAsyncResult connectAr = pipeServer.BeginWaitForConnection(null, null);

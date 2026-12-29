@@ -26,6 +26,7 @@ export function createJob(fields) {
     finishedAt: null,
     state: 'QUEUED',
     click1Shown: false,
+    uacApproved: false,
     detached: false,
     finished: false,
     cancelRequested: false,
@@ -271,6 +272,12 @@ export function createJobs({
         break;
       case 'uac_started':
         setState(job, 'AWAITING_UAC');
+        break;
+      case 'uac_approved':
+        if (job.state === 'AWAITING_UAC') {
+          job.uacApproved = true;
+          onChange();
+        }
         break;
       case 'uac_denied':
         finalize(job, 'DENIED_UAC', 1223, 'Denied at Windows UAC prompt');

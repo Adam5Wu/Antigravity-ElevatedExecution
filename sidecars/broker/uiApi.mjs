@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Response } from 'sidecar_sdk';
 import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
+import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { HttpError, writeAtomic } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
 
@@ -17,6 +17,7 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
     requestId: job.requestId,
     state: job.state,
     click1Shown: Boolean(job.click1Shown),
+    uacApproved: Boolean(job.uacApproved),
     detached: Boolean(job.detached),
     createdAt: job.createdAt,
     startedAt: job.startedAt,
@@ -59,10 +60,14 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
     app.api(route, () => new Response(body, { contentType, headers: noStore }), 'GET');
   }
   app.api('/app.js', () => new Response(appBundle.code, { contentType: 'application/javascript; charset=utf-8', headers: noStore }), 'GET');
-  const indexHtml = fs
-    .readFileSync(path.join(webRoot, 'index.html'), 'utf8')
-    .replace('href="/styles.css"', `href="/styles.css?v=${assetVersion}"`)
-    .replace('src="/app.js"', `src="/app.js?v=${appBundle.hash}"`);
+  const panelVersion = readSidecarVersion(webRoot);
+  const indexHtml = injectSidecarVersion(
+    fs
+      .readFileSync(path.join(webRoot, 'index.html'), 'utf8')
+      .replace('href="/styles.css"', `href="/styles.css?v=${assetVersion}"`)
+      .replace('src="/app.js"', `src="/app.js?v=${appBundle.hash}"`),
+    panelVersion
+  );
   app.page('/', () => new Response(indexHtml, { contentType: 'text/html; charset=utf-8', headers: noStore }));
 
   // ---- state snapshots ----

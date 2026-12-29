@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { constructSidecarApp, createSidecarApp, isEntrypoint } from '../../shared/js/sidecarBootstrap.mjs';
+import { constructSidecarApp, createSidecarApp, isEntrypoint, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
 import { createHelperTransport, PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
@@ -185,13 +185,33 @@ export async function startBroker(options = {}) {
   });
   const ipcPort = ipcServer.address().port;
 
+  const brokerVersion = (() => {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+      if (typeof pkg?.version === 'string') {
+        const normalized = pkg.version.trim().replace(/^v/i, '');
+        if (normalized) return normalized;
+      }
+    } catch {
+      // Fallback to shared manifest helper
+    }
+    return readSidecarVersion(__dirname).replace(/^v/i, '') || null;
+  })();
+
   let cacheWarmup = null;
   if (options.buildCache !== false) {
     cacheWarmup = helperTransport.spawnBuildCache();
   }
   writeAtomic(
     runtimePath,
-    JSON.stringify({ port: ipcPort, token: ipcBearerToken, pid: process.pid, startedAt: new Date().toISOString() })
+    JSON.stringify({
+      port: ipcPort,
+      token: ipcBearerToken,
+      pid: process.pid,
+      protocolVersion: 2,
+      version: brokerVersion,
+      startedAt: new Date().toISOString(),
+    })
   );
   logger?.info?.(`[broker] IPC listening on 127.0.0.1:${ipcPort} (helper mode=${helperTransport.mode})`);
 

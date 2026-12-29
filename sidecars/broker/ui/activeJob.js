@@ -204,7 +204,7 @@ export function renderActiveJob(snap, state, els, utf8Encoder, killCtrl, { skipO
     els.scriptSizeBadge.textContent = `(${formatBytes(scriptBytes)})`;
   }
 
-  const controlsKey = `${job.state}|${job.click1Shown ? 1 : 0}|${job.detached ? 1 : 0}|${state.actionBusy ? 1 : 0}`;
+  const controlsKey = `${job.state}|${job.click1Shown ? 1 : 0}|${job.uacApproved ? 1 : 0}|${job.detached ? 1 : 0}|${state.actionBusy ? 1 : 0}`;
   if (controlsKey !== state.lastControlsKey) {
     state.lastControlsKey = controlsKey;
 
@@ -227,7 +227,11 @@ export function renderActiveJob(snap, state, els, utf8Encoder, killCtrl, { skipO
     els.btnCancel.disabled = state.actionBusy;
     els.btnKill.disabled = state.actionBusy;
 
-    const hintText = isClick1 && !click1Ready ? 'Initializing Click-1 dialog...' : isUac ? UAC_HINT_TEXT : '';
+    const hintText = isClick1 && !click1Ready
+      ? 'Initializing Click-1 dialog...'
+      : isUac
+        ? (job.uacApproved ? 'UAC approved — starting elevated runner…' : UAC_HINT_TEXT)
+        : '';
     els.uacHint.textContent = hintText;
     els.uacHint.classList.toggle('hidden', !hintText);
   }

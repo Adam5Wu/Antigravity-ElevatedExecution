@@ -36,6 +36,9 @@ runCase('A5-T1-01', 'Real startBroker atomic runtime.json (64-hex token), stale 
       assert.match(rt.token, /^[0-9a-f]{64}$/);
       assert.equal(rt.token, broker.ipcBearerToken);
       assert.equal(rt.pid, process.pid);
+      assert.equal(rt.protocolVersion, 2, 'runtime.json must advertise protocolVersion === 2');
+      assert.equal(typeof rt.version, 'string', 'runtime.json must include string semver version');
+      assert.match(rt.version, /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/, `runtime.json version must be valid semver, got: ${rt.version}`);
       assert.ok(Date.parse(rt.startedAt) > 0);
       const icaclsOut = await new Promise((resolve, reject) => {
         execFile('icacls.exe', [dataDir], { encoding: 'utf8', windowsHide: true }, (err, stdout, stderr) => {
@@ -306,6 +309,16 @@ runCase('A5-UNIT-02', 'Jobs state machine (unit): missing helper fails closed wi
     ]);
     assert.equal(run({ event: 'preflight_result', ok: true }).finished, false);
     assert.equal(run({ event: 'uac_started' }).state, 'AWAITING_UAC');
+    const uacJob = createJob({ ...fields('req-unit-uac'), state: 'AWAITING_UAC', click1TimeoutSeconds: 0 });
+    assert.equal(uacJob.uacApproved, false);
+    const changesBeforeUacApproved = changes;
+    jobs.handleHelperEvent(uacJob, { event: 'uac_approved' });
+    assert.equal(uacJob.uacApproved, true, 'uac_approved in AWAITING_UAC sets uacApproved=true');
+    assert.equal(uacJob.state, 'AWAITING_UAC', 'uac_approved must preserve AWAITING_UAC state');
+    assert.equal(uacJob.finished, false);
+    assert.equal(changes, changesBeforeUacApproved + 1, 'uac_approved must notify UI subscribers');
+    const nonUacJob = run({ event: 'uac_approved' });
+    assert.equal(nonUacJob.uacApproved, false, 'uac_approved outside AWAITING_UAC must be ignored');
     const running = run({ event: 'runner_connected' });
     assert.equal(running.state, 'RUNNING');
     assert.ok(reminderCalls.includes('schedule'));

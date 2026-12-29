@@ -81,6 +81,7 @@ namespace AgentElevation
         private int _proceedUiHandled = 0;
         private int _terminalEmitted = 0;
         private int _runnerConnected = 0;
+        private int _uacCompleted = 0;
         private int _cancelled = 0;
         private int _killed = 0;
         private int _shuttingDown = 0;
@@ -229,13 +230,15 @@ namespace AgentElevation
 
         private void CloseClick1FormAsync()
         {
-            CloseFormAsync(CurrentForm(ref _click1Form), delegate()
+            Form f = CurrentForm(ref _click1Form);
+            CloseFormAsync(f, delegate()
             {
                 _allowClick1Close = true;
                 if (_countdownTimer != null)
                 {
                     try { _countdownTimer.Stop(); } catch { }
                 }
+                try { if (!f.IsDisposed) f.Hide(); } catch { }
             });
         }
 
@@ -590,6 +593,7 @@ namespace AgentElevation
         /// <returns>true when the Click-1 UI was started; false when the request completed immediately.</returns>
         private bool StartRequestInitialPhase(BrokerRequestData req, ManualResetEventSlim uiDone)
         {
+            Interlocked.Exchange(ref _uacCompleted, 0);
             Func<bool> finish = delegate() { _doneEvent.Set(); uiDone.Set(); return false; };
 
             if (IsAborted()) return finish();

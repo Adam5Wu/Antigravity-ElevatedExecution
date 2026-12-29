@@ -155,6 +155,55 @@ try {
         "UacPipeSession fail-closed EOF verified ($($outcomes -join ', '))"
     }
 
+    Invoke-TestCase -Id 'A6-T2-11' -Name 'C# compilation and _uacCompleted / Hide-before-Close / uac_approved contracts' -Body {
+        $flags = [System.Reflection.BindingFlags]'NonPublic,Instance'
+        $uacCompletedField = [AgentElevation.BrokerEngine].GetField('_uacCompleted', $flags)
+        if ($null -eq $uacCompletedField -or $uacCompletedField.FieldType -ne [int]) {
+            throw 'Compiled BrokerEngine must declare private int _uacCompleted'
+        }
+        $closeClick1Method = [AgentElevation.BrokerEngine].GetMethod('CloseClick1FormAsync', $flags)
+        if ($null -eq $closeClick1Method) {
+            throw 'Compiled BrokerEngine must declare CloseClick1FormAsync()'
+        }
+
+        $engineCs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'sidecars\broker\helper\BrokerEngine.cs') -StripCComments
+        $uacCs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'sidecars\broker\helper\UacPipeSession.cs') -StripCComments
+        $click1Cs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'sidecars\broker\helper\Click1Dialog.cs') -StripCComments
+
+        if ($engineCs -notmatch 'Interlocked\.Exchange\s*\(\s*ref\s+_uacCompleted\s*,\s*0\s*\)') {
+            throw 'BrokerEngine.cs must reset _uacCompleted to 0 in StartRequestInitialPhase'
+        }
+        $closeIdx = $engineCs.IndexOf('CloseClick1FormAsync()', [System.StringComparison]::Ordinal)
+        if ($closeIdx -lt 0) { throw 'CloseClick1FormAsync() not found in BrokerEngine.cs' }
+        $closeSlice = $engineCs.Substring($closeIdx, [Math]::Min(600, $engineCs.Length - $closeIdx))
+        if ($closeSlice -notmatch '\.Hide\s*\(\s*\)' -and $engineCs -notmatch '\.Hide\s*\(\s*\)[\s\S]{0,200}\.Close\s*\(\s*\)') {
+            throw 'BrokerEngine.cs CloseClick1FormAsync() must call Hide() before Close()'
+        }
+
+        $shellIdx = $uacCs.IndexOf('ShellExecuteExW', [System.StringComparison]::Ordinal)
+        if ($shellIdx -lt 0) { throw 'ShellExecuteExW not found in UacPipeSession.cs' }
+        $uacSlice = $uacCs.Substring($shellIdx, [Math]::Min(1200, $uacCs.Length - $shellIdx))
+        $uacSetMatch = [regex]::Match($uacSlice, 'Interlocked\.Exchange\s*\(\s*ref\s+_uacCompleted\s*,\s*1\s*\)')
+        $uacCloseMatch = [regex]::Match($uacSlice, 'CloseClick1FormAsync\s*\(\s*\)')
+        $uacNotLaunchedMatch = [regex]::Match($uacSlice, 'if\s*\(\s*!\s*launched\s*\)')
+        $uacApprovedMatch = [regex]::Match($uacSlice, 'Emit\s*\(\s*"uac_approved"\s*,\s*req\.RequestId\s*\)')
+        $beginWaitMatch = [regex]::Match($uacSlice, 'BeginWaitForConnection\s*\(')
+        if (-not $uacSetMatch.Success -or -not $uacCloseMatch.Success -or -not $uacNotLaunchedMatch.Success -or -not $uacApprovedMatch.Success -or -not $beginWaitMatch.Success) {
+            throw 'UacPipeSession.cs missing _uacCompleted=1, CloseClick1FormAsync(), or uac_approved emission around ShellExecuteExW'
+        }
+        if ($uacSetMatch.Index -gt $uacNotLaunchedMatch.Index -or $uacCloseMatch.Index -gt $uacNotLaunchedMatch.Index) {
+            throw 'UacPipeSession.cs must set _uacCompleted=1 and call CloseClick1FormAsync() immediately upon ShellExecuteExW return'
+        }
+        if ($uacApprovedMatch.Index -lt $uacNotLaunchedMatch.Index -or $uacApprovedMatch.Index -gt $beginWaitMatch.Index) {
+            throw 'UacPipeSession.cs must emit uac_approved after !launched check and before BeginWaitForConnection'
+        }
+
+        if ($click1Cs -notmatch 'current\s*==\s*DECISION_PROCEED\s*&&\s*Volatile\.Read\s*\(\s*ref\s+_uacCompleted\s*\)\s*==\s*0') {
+            throw 'Click1Dialog.cs FormClosing must guard DECISION_PROCEED with _uacCompleted == 0'
+        }
+        'Verified C# compilation, _uacCompleted monotonic guard, Hide()-before-Close(), and uac_approved emission'
+    }
+
     Invoke-RegisteredTestCases -Salt 'Test-BrokerModalsUacPipe'
 }
 finally {

@@ -15,6 +15,7 @@ import {
   parseSuiteArgs,
   createSuiteRunner,
   createWithBroker,
+  createFakeHelperTransport,
 } from './lib/brokerTestHarness.mjs';
 
 const opts = parseSuiteArgs(process.argv.slice(2));
@@ -100,10 +101,12 @@ async function openAndDenyRequest(page, ctx, reason, callerPlugin = 'test-plugin
   await sse.textPromise;
 }
 
-runCase('A5-BROWSER-01', 'Idle state, theme & POST auth, Settings presets, reload & validation', async () => {
+runCase('A5-BROWSER-01', 'Idle state, #panel-version v2.0.0, theme & POST auth, Settings presets, reload & validation', async () => {
   await withBrokerPage('ee-browser-ui-idle-settings', {}, async (page, ctx, baseUrl) => {
     await page.goto(baseUrl);
     await page.waitForText('#summary-badge', 'Idle');
+    assert.equal(await page.isVisible('#panel-version'), true);
+    assert.equal(await page.getText('#panel-version'), 'v2.0.0');
     assert.equal(await page.isVisible('#empty-state'), true);
     assert.equal(await page.isVisible('#active-card'), false);
     await page.assertNoHorizontalOverflow();
@@ -136,8 +139,29 @@ runCase('A5-BROWSER-01', 'Idle state, theme & POST auth, Settings presets, reloa
   return 'Idle, theme, auth, Settings persistence & validation passed';
 }, { serial: true });
 
-runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout & AWAITING_UAC cancel', async () => {
-  await withBrokerPage('ee-browser-ui-uac', {}, async (page, ctx, baseUrl) => {
+runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout & AWAITING_UAC uac_approved + cancel', async () => {
+  let emitUacApproved = null;
+  const baseTransport = createFakeHelperTransport({
+    sendClick1Deadline: true,
+    click1DelayMs: 25,
+    slowStartDelayMs: 600,
+    delayExitMs: 12000,
+  });
+  const wrappedTransport = {
+    ...baseTransport,
+    spawnHelper: (extraArgs, cbs) =>
+      baseTransport.spawnHelper(extraArgs, {
+        ...cbs,
+        onEvent: (ev) => {
+          cbs?.onEvent?.(ev);
+          if (ev?.event === 'uac_started' && ev.requestId) {
+            emitUacApproved = () => cbs?.onEvent?.({ event: 'uac_approved', requestId: ev.requestId });
+          }
+        },
+      }),
+  };
+
+  await withBrokerPage('ee-browser-ui-uac', { brokerOpts: { helperTransport: wrappedTransport } }, async (page, ctx, baseUrl) => {
     await page.goto(baseUrl);
     await page.waitForText('#summary-badge', 'Idle');
 
@@ -195,13 +219,20 @@ runCase('A5-BROWSER-02', 'SLOW_START pre-click1Shown disabled state, 0 timeout &
     assert.equal(await page.isVisible('#btn-approve'), false);
     assert.equal(await page.isVisible('#btn-deny'), false);
     assert.equal(await page.isVisible('#btn-cancel'), true);
+    assert.ok(emitUacApproved, 'expected uac_started hook for uac_approved check');
+    emitUacApproved();
+    await page.waitForText('#uac-hint', 'UAC approved — starting elevated runner…');
+    assert.equal(await page.getText('#active-state-badge'), 'AWAITING_UAC');
+    assert.equal(await page.isVisible('#btn-cancel'), true);
+    assert.equal(await page.isDisabled('#btn-cancel'), false);
+    await page.assertNoHorizontalOverflow();
     await page.click('#btn-cancel');
     await page.waitForHidden('#active-card');
     await sseUac.textPromise;
 
     await page.assertClean();
   });
-  return 'SLOW_START, 0-timeout & AWAITING_UAC cancel passed';
+  return 'SLOW_START, 0-timeout & AWAITING_UAC uac_approved + cancel passed';
 }, { serial: true });
 
 runCase('A5-BROWSER-03', 'Click-1 Deny, verified ScriptFile RUNNING, queue, reminder & Kill arm', async () => {

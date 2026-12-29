@@ -534,7 +534,7 @@ namespace AgentElevation
                     }
                     return;
                 }
-                if (current == DECISION_PROCEED && Volatile.Read(ref _runnerConnected) == 0)
+                if (current == DECISION_PROCEED && Volatile.Read(ref _uacCompleted) == 0)
                 {
                     // Keep modal handle alive while ShellExecuteExW / UAC owns it
                     e.Cancel = true;

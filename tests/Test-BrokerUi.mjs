@@ -2,11 +2,14 @@
  * Area 5 (Modular Side Pane UI, TwoClickArmController, Incremental /api/stream, and Output DOM).
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   parseSuiteArgs,
   createSuiteRunner,
   createWithBroker,
   createAppSandbox,
+  createFakeHelperTransport,
 } from './lib/brokerTestHarness.mjs';
 
 const opts = parseSuiteArgs(process.argv.slice(2));
@@ -790,6 +793,85 @@ runCase('A5-UI-01', 'Side Pane UI renders neutral ScriptText callerPlugin attrib
   } finally {
     sb.closeLoop();
   }
+});
+
+runCase('A5-UI-02', 'Header #panel-version renders v2.0.0 and uac_approved updates #uac-hint while preserving AWAITING_UAC and #btn-cancel', async () => {
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'sidecars', 'broker', 'package.json'), 'utf8')).version;
+  assert.equal(pkgVer, '2.0.0');
+
+  // 1. Sandbox DOM: uacApproved false -> true transitions #uac-hint without altering AWAITING_UAC badge or #btn-cancel
+  const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
+  const sb = createAppSandbox(opts.repoRoot, {
+    initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: [] },
+  });
+  try {
+    await sb.start();
+    const baseUacJob = {
+      requestId: 'req-uac-hint',
+      state: 'AWAITING_UAC',
+      click1Shown: true,
+      uacApproved: false,
+      reason: 'uac hint transition test',
+      mode: 'ScriptText',
+      encoding: 'auto',
+      workDir: 'C:\\Windows',
+      manifestSha256: 'ab'.repeat(32),
+      script: 'Write-Output 1',
+    };
+    await sb.pushSnap({ seq: 2, activeJob: baseUacJob, queue: [], config: cfg, audit: [] });
+    assert.equal(sb.getEl('active-state-badge').textContent, 'AWAITING_UAC');
+    assert.equal(sb.getEl('uac-hint').textContent, 'Waiting for Windows UAC prompt on WinSta0\\Default...');
+    assert.equal(sb.getEl('uac-hint').classList.contains('hidden'), false);
+    assert.equal(sb.getEl('btn-cancel').classList.contains('hidden'), false);
+    assert.equal(sb.getEl('btn-cancel').disabled, false);
+
+    await sb.pushSnap({ seq: 3, activeJob: { ...baseUacJob, uacApproved: true }, queue: [], config: cfg, audit: [] });
+    assert.equal(sb.getEl('active-state-badge').textContent, 'AWAITING_UAC');
+    assert.equal(sb.getEl('uac-hint').textContent, 'UAC approved — starting elevated runner…');
+    assert.equal(sb.getEl('uac-hint').classList.contains('hidden'), false);
+    assert.equal(sb.getEl('btn-cancel').classList.contains('hidden'), false);
+    assert.equal(sb.getEl('btn-cancel').disabled, false);
+  } finally {
+    sb.closeLoop();
+  }
+
+  // 2. Real broker: GET / injects #panel-version v2.0.0 and uac_approved helper event updates snapshot.uacApproved
+  const baseTransport = createFakeHelperTransport({});
+  let emitUacApproved = null;
+  const wrappedTransport = {
+    ...baseTransport,
+    spawnHelper: (extraArgs, cbs) =>
+      baseTransport.spawnHelper(extraArgs, {
+        ...cbs,
+        onEvent: (ev) => {
+          cbs?.onEvent?.(ev);
+          if (ev?.event === 'uac_started' && ev.requestId) {
+            emitUacApproved = () => cbs?.onEvent?.({ event: 'uac_approved', requestId: ev.requestId });
+          }
+        },
+      }),
+  };
+
+  return await withBroker({ brokerOpts: { helperTransport: wrappedTransport } }, async ({ broker, postUi, watchStream, openSse }) => {
+    const htmlRes = await fetch(`http://127.0.0.1:${broker.webPort}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /<span\b[^>]*\bid="panel-version"[^>]*>v2\.0\.0<\/span>/);
+
+    const sse = await openSse('AWAIT_UAC_HANG broker uac_approved check');
+    const st1 = await watchStream(0, (sr) => sr.state.activeJob?.click1Shown === true);
+    const rid = st1.state.activeJob.requestId;
+    await postUi('/api/action', { action: 'approve', requestId: rid });
+    const stUac = await watchStream(st1.seq, (sr) => sr.state.activeJob?.state === 'AWAITING_UAC');
+    assert.equal(stUac.state.activeJob.uacApproved, false);
+    assert.ok(emitUacApproved, 'expected uac_started hook to capture uac_approved trigger');
+    emitUacApproved();
+    const stApproved = await watchStream(stUac.seq, (sr) => sr.state.activeJob?.uacApproved === true);
+    assert.equal(stApproved.state.activeJob.state, 'AWAITING_UAC');
+    await postUi('/api/action', { action: 'cancel', requestId: rid });
+    await sse.textPromise;
+    return 'Verified #panel-version v2.0.0 and uac_approved -> #uac-hint update while keeping AWAITING_UAC and #btn-cancel';
+  });
 });
 
 await runAndFinish({
