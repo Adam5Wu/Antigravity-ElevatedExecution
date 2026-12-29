@@ -217,10 +217,18 @@ runCase('A5-IPC-04', 'Auth posture regression: zero JSON data GET routes, 405 on
   });
 });
 
-runCase('A5-IPC-06', 'prepareTargetRequest (unit): BOM/UTF-16 ScriptFile decoding, FilePath GUI/MSC/MSI wrapper synthesis + manifest.args=[]', async () => {
+runCase('A5-IPC-06', 'prepareTargetRequest, wrapper synthesis, Win32 quoting, and verifyAuthenticodeSignature (tampered PE)', async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-prep-unit-'));
   try {
-    const { prepareTargetRequest, isValidLocalFilePath } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'attribution.mjs')).href);
+    const {
+      prepareTargetRequest,
+      isValidLocalFilePath,
+      synthesizeFilePathWrapper,
+      escapePsSingleQuoted,
+      convertToWin32CommandLine,
+      verifyAuthenticodeSignature,
+    } = await import(pathToFileURL(path.join(opts.repoRoot, 'sidecars', 'broker', 'attribution.mjs')).href);
+
     const benignTxt = path.join(tempRoot, 'benign.txt');
     fs.writeFileSync(benignTxt, 'benign\r\n', 'utf8');
     const adsPath = `${benignTxt}:evil.ps1`;
@@ -248,18 +256,93 @@ runCase('A5-IPC-06', 'prepareTargetRequest (unit): BOM/UTF-16 ScriptFile decodin
     assert.equal(sfRes.value.script, bodyText);
     assert.deepEqual(sfRes.value.manifestArgs, ['-Foo', 'Bar']);
 
+    // escapePsSingleQuoted: ASCII apostrophe + Unicode single quotes U+2018..U+201B
+    assert.equal(escapePsSingleQuoted("O'Reilly"), "O''Reilly");
+    assert.equal(escapePsSingleQuoted('\u2018a\u2019\u201ab\u201bc'), '\u2018\u2018a\u2019\u2019\u201a\u201ab\u201b\u201bc');
+
+    // convertToWin32CommandLine quoting rules
+    assert.equal(convertToWin32CommandLine(['']), '""');
+    assert.equal(convertToWin32CommandLine(['plain', 'a b']), 'plain "a b"');
+    assert.equal(convertToWin32CommandLine(['say "hi"']), '"say \\"hi\\""');
+    assert.equal(convertToWin32CommandLine(['C:\\space dir\\']), '"C:\\space dir\\\\"');
+    assert.equal(convertToWin32CommandLine(['a\\"b\\']), '"a\\\\\\"b\\\\"');
+
+    // synthesizeFilePathWrapper across CUI, GUI, MSC, CPL, and MSI (with and without args, plus Unicode quotes)
     const sys32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-    const notepadExe = path.join(sys32, 'notepad.exe');
-    const fpGui = prepareTargetRequest({
-      mode: 'FilePath',
-      args: ['C:\\temp\\a "quoted".txt'],
-      targetMeta: { canonicalPath: notepadExe },
-    });
-    assert.equal(fpGui.error, undefined, fpGui.error?.message);
-    assert.equal(fpGui.value.targetMeta.subsystem, 'GUI');
-    assert.deepEqual(fpGui.value.manifestArgs, []);
-    assert.match(fpGui.value.script, /Start-Process -FilePath .*notepad\.exe.*-Wait -PassThru/i);
-    return 'Verified UTF-16LE ScriptFile BOM parity and GUI FilePath wrapper + manifestArgs=[]';
+    const cuiWrap = synthesizeFilePathWrapper('C:\\Tools\\sc.exe', 'CUI', ['query', "x'y\u2019z"]);
+    assert.equal(cuiWrap, "& 'C:\\Tools\\sc.exe' 'query' 'x''y\u2019\u2019z'\r\nexit $LASTEXITCODE");
+    assert.equal(synthesizeFilePathWrapper('C:\\Tools\\sc.exe', 'CUI', []), "& 'C:\\Tools\\sc.exe'\r\nexit $LASTEXITCODE");
+
+    const guiWrap = synthesizeFilePathWrapper("C:\\O'Reilly\u2018App\\gui.exe", 'GUI', ['C:\\temp\\a "quoted".txt']);
+    assert.equal(
+      guiWrap,
+      "$p = Start-Process -FilePath 'C:\\O''Reilly\u2018\u2018App\\gui.exe' -ArgumentList '\"C:\\temp\\a \\\"quoted\\\".txt\"' -Wait -PassThru\r\nexit $p.ExitCode"
+    );
+    assert.equal(
+      synthesizeFilePathWrapper('C:\\Windows\\System32\\certmgr.msc', 'MSC', []),
+      "$p = Start-Process -FilePath 'C:\\Windows\\System32\\certmgr.msc' -Wait -PassThru\r\nexit $p.ExitCode"
+    );
+    assert.equal(
+      synthesizeFilePathWrapper('C:\\Windows\\System32\\appwiz.cpl', 'CPL', []),
+      "$p = Start-Process -FilePath 'C:\\Windows\\System32\\appwiz.cpl' -Wait -PassThru\r\nexit $p.ExitCode"
+    );
+    const msiWrap = synthesizeFilePathWrapper("C:\\My Setup \u201b1\\pkg.msi", 'MSI', ['/qn']);
+    assert.equal(
+      msiWrap,
+      `$p = Start-Process -FilePath '${path.win32.join(sys32, 'msiexec.exe')}' -ArgumentList '/i "C:\\My Setup \u201b\u201b1\\pkg.msi" /qn' -Wait -PassThru\r\nexit $p.ExitCode`
+    );
+
+    // prepareTargetRequest FilePath across real CUI, GUI, MSC, CPL, and synthetic MSI targets
+    const evilDir = path.join(tempRoot, "O'Reilly \u2018Dir\u2019");
+    fs.mkdirSync(evilDir, { recursive: true });
+    const dummyMsi = path.join(evilDir, 'My Setup \u201b.msi');
+    fs.writeFileSync(dummyMsi, Buffer.from([0xD0, 0xCF, 0x11, 0xE0]));
+
+    const filePathCases = [
+      { target: path.join(sys32, 'whoami.exe'), args: ['/groups'], subsystem: 'CUI', match: /& '.*whoami\.exe' '\/groups'/i },
+      { target: path.join(sys32, 'notepad.exe'), args: ['C:\\temp\\a "quoted".txt'], subsystem: 'GUI', match: /Start-Process -FilePath '.*notepad\.exe' -ArgumentList '.*' -Wait -PassThru/i },
+      { target: path.join(sys32, 'certmgr.msc'), args: [], subsystem: 'MSC', match: /Start-Process -FilePath '.*certmgr\.msc' -Wait -PassThru/i },
+      { target: path.join(sys32, 'appwiz.cpl'), args: [], subsystem: 'CPL', match: /Start-Process -FilePath '.*appwiz\.cpl' -Wait -PassThru/i },
+      { target: dummyMsi, args: ['/qn'], subsystem: 'MSI', match: /Start-Process -FilePath '.*msiexec\.exe' -ArgumentList '\/i ".*My Setup \u201b\u201b\.msi" \/qn' -Wait -PassThru/i },
+    ];
+    for (const c of filePathCases) {
+      const fpRes = prepareTargetRequest({
+        mode: 'FilePath',
+        args: c.args,
+        targetMeta: { canonicalPath: c.target },
+      });
+      assert.equal(fpRes.error, undefined, fpRes.error?.message);
+      assert.equal(fpRes.value.targetMeta.subsystem, c.subsystem);
+      assert.deepEqual(fpRes.value.manifestArgs, []);
+      assert.match(fpRes.value.script, c.match);
+    }
+
+    // Authenticode verification: signed Microsoft binary vs unsigned synthetic PE vs tampered PE copy
+    const whoamiExe = path.join(sys32, 'whoami.exe');
+    const signedPub = await verifyAuthenticodeSignature(whoamiExe);
+    assert.match(signedPub, /Microsoft/i, `Expected Microsoft publisher for whoami.exe, got: ${signedPub}`);
+
+    const unsignedExe = path.join(tempRoot, 'unsigned.exe');
+    const peBuf = Buffer.alloc(160);
+    peBuf[0] = 0x4D;
+    peBuf[1] = 0x5A;
+    peBuf.writeInt32LE(0x40, 0x3C);
+    peBuf[0x40] = 0x50;
+    peBuf[0x41] = 0x45;
+    peBuf.writeUInt16LE(0x020B, 0x40 + 24);
+    peBuf.writeUInt16LE(3, 0x40 + 92);
+    fs.writeFileSync(unsignedExe, peBuf);
+    const unsignedPub = await verifyAuthenticodeSignature(unsignedExe);
+    assert.match(unsignedPub, /^(Unsigned|Untrusted signature)/, `Expected Unsigned/Untrusted for synthetic binary, got: ${unsignedPub}`);
+
+    const tamperedWhoami = path.join(tempRoot, 'tampered_whoami.exe');
+    fs.copyFileSync(whoamiExe, tamperedWhoami);
+    fs.appendFileSync(tamperedWhoami, '0', 'utf8');
+    const tamperedPub = await verifyAuthenticodeSignature(tamperedWhoami);
+    assert.match(tamperedPub, /^(Unsigned|Untrusted signature)/, `Tampered PE must fail Authenticode, got: ${tamperedPub}`);
+    assert.equal(/Microsoft/i.test(tamperedPub), false, `Tampered PE must never report Microsoft signer: ${tamperedPub}`);
+
+    return 'Verified UTF-16LE ScriptFile, escapePsSingleQuoted, convertToWin32CommandLine, FilePath CUI/GUI/MSC/CPL/MSI wrappers, and tampered-PE Authenticode rejection';
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

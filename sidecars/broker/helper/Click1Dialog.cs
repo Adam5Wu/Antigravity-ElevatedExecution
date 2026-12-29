@@ -149,13 +149,13 @@ namespace AgentElevation
             if (isScriptText)
             {
                 string caller = string.IsNullOrEmpty(req.CallerPlugin) ? "unknown" : req.CallerPlugin;
-                addMeta("Target:", string.Format("Unsigned script text, requested by {0}", caller), null, null);
+                addMeta("Target:", string.Format(CultureInfo.InvariantCulture, "Unsigned script text, requested by {0}", caller), null, null);
             }
             else if (req.HasTargetMeta)
             {
                 string pub = string.IsNullOrEmpty(req.TargetPublisher) ? "Unsigned / Unknown" : req.TargetPublisher;
                 string sub = string.IsNullOrEmpty(req.TargetSubsystem) ? "" : " [" + req.TargetSubsystem + "]";
-                addMeta("Target:", string.Format("{0}{1} — Publisher: {2}", req.TargetPath, sub, pub), WinFormsThemeChrome.Fonts.Bold95,
+                addMeta("Target:", string.Format(CultureInfo.InvariantCulture, "{0}{1} — Publisher: {2}", req.TargetPath, sub, pub), WinFormsThemeChrome.Fonts.Bold95,
                     IsSignedPublisher(req.TargetPublisher) ? t.TargetSignedForeColor : t.TargetUnsignedForeColor);
             }
             addMeta("ManifestSha256:", FormatSha256Grouped(req.ManifestSha256), WinFormsThemeChrome.Fonts.Mono9, null);

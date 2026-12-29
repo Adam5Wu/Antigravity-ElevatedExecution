@@ -36,7 +36,7 @@ try {
             'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v2.schema.json' = '{}'
             'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
             'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
-            'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\helper\Program.cs' = 'c'; 'sidecars\broker\helper\BrokerEngine.cs' = 'e'
+            'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\helper_hash.ps1' = '#hh'; 'sidecars\broker\helper\Program.cs' = 'c'; 'sidecars\broker\helper\BrokerEngine.cs' = 'e'
             'sidecars\broker\index.html' = 'i'; 'sidecars\broker\styles.css' = 'c'; 'sidecars\broker\app.js' = 'a'; 'sidecars\broker\ui\twoClick.js' = 'u'
             'sidecars\broker\sidecar.json' = '{"command":"node","args":["main.mjs"],"env":{"FOO":"bar"},"x_custom":{"keep":[1,2]},"ui_config":{"views":[{"path":"/"},{"path":"/second"}]}}'
         }
@@ -67,10 +67,10 @@ try {
         }
 
         $null = & $fakeReg -PluginDir $dest -Force 6>$null
-        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\twoClickArm.js')) {
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper_hash.ps1', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\twoClickArm.js')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
         }
-        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'shared\test')) {
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'docs\ipc-requests.v1.schema.json', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'sidecars\broker\ui\theme.js', 'shared\test')) {
             if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
         }
         $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
@@ -81,6 +81,12 @@ try {
         if (Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Filter '*.tmp') { throw 'temp sidecar left behind' }
 
         $null = & $fakeReg -PluginRoot $dest -LinkSource -Force 6>$null
+        $destToolsDir = Join-Path $dest 'tools'
+        $ctx.JunctionsToCleanup.Add($destToolsDir) | Out-Null
+        $toolsItem = Get-Item -LiteralPath $destToolsDir -Force
+        if (($toolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            throw 'Link mode must create a tools\ junction'
+        }
         $left = @(Get-ChildItem -LiteralPath (Join-Path $dest 'sidecars\broker') -Recurse -File | ForEach-Object { $_.Name })
         if ($left.Count -ne 1 -or $left[0] -ne 'sidecar.json') { throw "Link mode must leave only sidecar.json in broker dir, got: $($left -join ',')" }
         if (Test-Path -LiteralPath (Join-Path $dest 'shared')) { throw 'Link mode must remove bundled shared directory' }
@@ -92,7 +98,22 @@ try {
             throw "link args mismatch: got=$($sc2.args -join ',') expectedSuffix=$expectedSuffix"
         }
         if (-not (Test-Path -LiteralPath (Join-Path $fakeSrc 'sidecars\broker\extra_module.mjs'))) { throw 'source was modified' }
-        'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, and -LinkSource cleanup'
+
+        # Round-trip -LinkSource -> standalone: pre-sync tools\ reparse-point removal
+        $null = & $fakeReg -PluginDir $dest -Force 6>$null
+        $null = $ctx.JunctionsToCleanup.Remove($destToolsDir)
+        $toolsItemAfter = Get-Item -LiteralPath $destToolsDir -Force
+        if (($toolsItemAfter.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Standalone round-trip must remove existing tools\ reparse point before syncing'
+        }
+        $cliAfter = Get-Item -LiteralPath (Join-Path $destToolsDir 'Invoke-Elevated.ps1') -Force
+        if (($cliAfter.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Standalone round-trip tools\Invoke-Elevated.ps1 must be a standalone file'
+        }
+        foreach ($rel in @('sidecars\broker\helper_hash.ps1', 'shared\js\fsAtomic.mjs')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Round-trip standalone bundle missing $rel" }
+        }
+        'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, -LinkSource cleanup, and -LinkSource -> standalone round-trip'
     }
 
     Invoke-TestCase -Id 'A2-REPO-02' -Name 'Build-PluginRelease builds standalone zip + SHA256SUMS.txt and unpacks cleanly for isolated Register-Plugin' -Body {
@@ -134,14 +155,16 @@ try {
             'docs\ipc-requests.v2.schema.json',
             'tools\Invoke-Elevated.ps1',
             'sidecars\broker\main.mjs',
+            'sidecars\broker\helper_hash.ps1',
             'sidecars\broker\ui\twoClick.js',
             'shared\js\classicUiBundle.mjs',
             'shared\js\dataDir.mjs',
+            'shared\js\fsAtomic.mjs',
             'shared\js\sidecarBootstrap.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
             'shared\ui\twoClickArm.js'
-        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'TODO.md', 'shared\test') -ThrowOnFailure
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'sidecars\broker\ui\theme.js', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
         "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, and isolated Register-Plugin -PluginDir passed"
     }
 

@@ -26,6 +26,12 @@ $script:HelperRoot = $PSScriptRoot
 $script:HelperSourceDir = [System.IO.Path]::Combine($PSScriptRoot, 'helper')
 $script:HelperCacheDir = ''
 
+$script:HelperHashScript = [System.IO.Path]::Combine($PSScriptRoot, 'helper_hash.ps1')
+if (-not [System.IO.File]::Exists($script:HelperHashScript)) {
+    throw "Required helper hash script not found: $($script:HelperHashScript)"
+}
+. $script:HelperHashScript
+
 $script:HelperReferencedAssemblies = @(
     'System.dll',
     'System.Core.dll',
@@ -34,19 +40,6 @@ $script:HelperReferencedAssemblies = @(
     'System.Web.Extensions.dll'
 )
 
-function Get-HelperBytesSha256Hex {
-    param([byte[]]$Bytes)
-    if ($null -eq $Bytes) {
-        throw 'Bytes must not be null.'
-    }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-}
-
 function Write-Utf8StdoutLine {
     param([string]$Line)
     if ($null -eq $Line) { $Line = '' }
@@ -54,97 +47,6 @@ function Write-Utf8StdoutLine {
     $stdout = [Console]::OpenStandardOutput()
     $stdout.Write($bytes, 0, $bytes.Length)
     $stdout.Flush()
-}
-
-function Get-BrokerHelperSourceHash {
-    param([string]$HelperDir = $script:HelperSourceDir)
-    if ([string]::IsNullOrWhiteSpace($HelperDir)) {
-        $HelperDir = [System.IO.Path]::Combine($PSScriptRoot, 'helper')
-    }
-    if (-not [System.IO.Directory]::Exists($HelperDir)) {
-        throw "Helper source directory not found at: $HelperDir"
-    }
-    $dirAttrs = [System.IO.File]::GetAttributes($HelperDir)
-    if (($dirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "ReparsePoint detected on helper source directory: $HelperDir"
-    }
-
-    $di = New-Object System.IO.DirectoryInfo($HelperDir)
-    $csFiles = @($di.GetFiles('*.cs') | Where-Object { $_.Extension -ieq '.cs' })
-    if ($csFiles.Count -eq 0) {
-        throw "No .cs source files found in helper directory: $HelperDir"
-    }
-
-    $entries = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.FileInfo]' ([System.StringComparer]::Ordinal)
-    $lowerNames = New-Object string[] $csFiles.Count
-    for ($i = 0; $i -lt $csFiles.Count; $i++) {
-        $fi = $csFiles[$i]
-        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "ReparsePoint detected on helper source file: $($fi.FullName)"
-        }
-        $lower = $fi.Name.ToLowerInvariant()
-        if ($entries.ContainsKey($lower)) {
-            throw "Duplicate case-insensitive helper source filename: $($fi.Name)"
-        }
-        $lowerNames[$i] = $lower
-        $entries[$lower] = $fi
-    }
-    [Array]::Sort($lowerNames, [System.StringComparer]::Ordinal)
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fileItems = New-Object 'System.Collections.Generic.List[pscustomobject]'
-    try {
-        foreach ($lower in $lowerNames) {
-            $fi = $entries[$lower]
-            $rawBytes = [System.IO.File]::ReadAllBytes($fi.FullName)
-            $headerBytes = $utf8NoBom.GetBytes("$lower`n$($rawBytes.Length)`n")
-            [void]$sha.TransformBlock($headerBytes, 0, $headerBytes.Length, $null, 0)
-            if ($rawBytes.Length -gt 0) {
-                [void]$sha.TransformBlock($rawBytes, 0, $rawBytes.Length, $null, 0)
-            }
-            $fileItems.Add([pscustomobject]@{
-                Name      = $fi.Name
-                LowerName = $lower
-                Path      = $fi.FullName
-                Bytes     = $rawBytes
-            }) | Out-Null
-        }
-        $empty = New-Object byte[] 0
-        [void]$sha.TransformFinalBlock($empty, 0, 0)
-        $sha256Hex = ([System.BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-
-    return [pscustomobject]@{
-        HelperDir = $HelperDir
-        Sha16     = $sha256Hex.Substring(0, 16)
-        Files     = $fileItems.ToArray()
-    }
-}
-
-function Read-BrokerHelperCSharpSource {
-    param(
-        [string]$HelperDir = $script:HelperSourceDir,
-        [pscustomobject]$SourceInfo = $null
-    )
-    if ($null -eq $SourceInfo) {
-        $SourceInfo = Get-BrokerHelperSourceHash -HelperDir $HelperDir
-    }
-    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
-    $sources = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($item in $SourceInfo.Files) {
-        $csBytes = [byte[]]$item.Bytes
-        $offset = if ($csBytes.Length -ge 3 -and $csBytes[0] -eq 0xEF -and $csBytes[1] -eq 0xBB -and $csBytes[2] -eq 0xBF) { 3 } else { 0 }
-        $sources.Add($strictUtf8.GetString($csBytes, $offset, $csBytes.Length - $offset)) | Out-Null
-    }
-    return [pscustomobject]@{
-        HelperDir = $SourceInfo.HelperDir
-        Sha16     = $SourceInfo.Sha16
-        Files     = $SourceInfo.Files
-        Sources   = $sources.ToArray()
-    }
 }
 
 function Invoke-CompileBrokerHelperAssembly {
@@ -388,8 +290,13 @@ function Invoke-BrokerHelperMain {
     # Interactive: the engine runs the pre-flight itself (C#), per-request runner path; the reminder only
     # needs the session check, so -RunnerPath is not used here.
     $engine = New-BrokerEngine
-    $engine.StartStdinReaderThread($null)
-    exit $engine.RunMainLoop()
+    try {
+        $engine.StartStdinReaderThread($null)
+        $exitCode = $engine.RunMainLoop()
+    } finally {
+        $engine.Dispose()
+    }
+    exit $exitCode
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

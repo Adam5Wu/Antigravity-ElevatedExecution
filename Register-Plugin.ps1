@@ -52,10 +52,12 @@ foreach ($rel in @(
     'CHANGELOG.md',
     'LICENSE',
     'assets\logo.svg',
-    'tools\Invoke-Elevated.ps1',
     'skills\elevated-execution\SKILL.md'
 )) {
     [void]$bundle.Add($rel)
+}
+if (-not $LinkSource) {
+    [void]$bundle.Add('tools\Invoke-Elevated.ps1')
 }
 
 $optional = @('README.md', 'CHANGELOG.md')
@@ -71,12 +73,14 @@ if (-not $LinkSource) {
     foreach ($rel in @(
         'sidecars\broker\package.json',
         'sidecars\broker\broker_helper.ps1',
+        'sidecars\broker\helper_hash.ps1',
         'sidecars\broker\index.html',
         'sidecars\broker\styles.css',
         'sidecars\broker\app.js',
         'shared\js\classicUiBundle.mjs',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',
+        'shared\js\fsAtomic.mjs',
         'shared\ui\sidecarClient.js',
         'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js'
@@ -108,9 +112,17 @@ elseif (-not [System.IO.File]::Exists((Join-Path $srcRoot 'sidecars\broker\main.
     throw "Required plugin source file not found: $(Join-Path $srcRoot 'sidecars\broker\main.mjs')"
 }
 
-$pruneDirs = @('assets', 'docs', 'tools', 'skills\elevated-execution', 'sidecars\broker')
+$pruneDirs = @('assets', 'docs', 'skills\elevated-execution', 'sidecars\broker')
 if (-not $LinkSource) {
-    $pruneDirs += 'shared'
+    $pruneDirs += @('tools', 'shared')
+}
+
+$regToolsDir = Join-Path $regDir 'tools'
+if (-not $LinkSource) {
+    $existingTools = Get-Item -LiteralPath $regToolsDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingTools -and (($existingTools.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        Remove-DirectoryReparseSafe -Path $regToolsDir
+    }
 }
 
 $null = Sync-PluginBundleFiles `
@@ -126,6 +138,12 @@ if ($LinkSource) {
     if (Test-Path -LiteralPath $regSharedDir) {
         Remove-DirectoryReparseSafe -Path $regSharedDir
     }
+    $srcToolsDir = Join-Path $srcRoot 'tools'
+    $existingTools = Get-Item -LiteralPath $regToolsDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingTools) {
+        Remove-DirectoryReparseSafe -Path $regToolsDir
+    }
+    New-Item -ItemType Junction -Path $regToolsDir -Target $srcToolsDir | Out-Null
     $sidecarArgs = @(($srcRoot -replace '\\', '/') + '/sidecars/broker/main.mjs')
     $targetDesc = "$($sidecarArgs[0]) (linked)"
 }
@@ -146,11 +164,13 @@ $requiredVerify = @('plugin.json', 'LICENSE', 'assets\logo.svg', 'tools\Invoke-E
 if (-not $LinkSource) {
     $requiredVerify += @(
         'sidecars\broker\main.mjs',
+        'sidecars\broker\helper_hash.ps1',
         'sidecars\broker\app.js',
         'sidecars\broker\ui\twoClick.js',
         'shared\js\classicUiBundle.mjs',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',
+        'shared\js\fsAtomic.mjs',
         'shared\ui\sidecarClient.js',
         'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js'
@@ -159,7 +179,7 @@ if (-not $LinkSource) {
 $null = Test-PluginRegisteredLayout `
     -PluginRoot $regDir `
     -RequiredRelPaths $requiredVerify `
-    -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png', 'shared\test') `
+    -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png', 'shared\.git', 'shared\test', 'shared\tests') `
     -ThrowOnFailure
 
 Write-Host "Registered plugin 'elevated-exec' -> $targetDesc" -ForegroundColor Green

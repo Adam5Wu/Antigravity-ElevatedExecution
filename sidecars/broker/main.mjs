@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
 import { constructSidecarApp, createSidecarApp, isEntrypoint, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
@@ -39,55 +40,7 @@ function ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath) {
   }
 }
 
-let cachedUserSid = null;
-
-function resolveUserSidOnce(execFileImpl) {
-  return new Promise((resolve, reject) => {
-    execFileImpl('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
-        return;
-      }
-      const match = String(stdout || '').match(/"(S-1-[0-9-]+)"/);
-      if (!match) {
-        reject(new Error('whoami.exe did not return a valid Windows user SID.'));
-        return;
-      }
-      resolve(match[1]);
-    });
-  });
-}
-
-async function getCurrentUserSid(execFileImpl = execFile) {
-  if (execFileImpl === execFile && cachedUserSid) {
-    return cachedUserSid;
-  }
-  const sid = await resolveUserSidOnce(execFileImpl);
-  if (execFileImpl === execFile) {
-    cachedUserSid = sid;
-  }
-  return sid;
-}
-
-// Fail-closed ACL hardening: throws if whoami.exe or icacls.exe fails or exits non-zero.
-// Must complete BEFORE binding the IPC server or writing runtime.json.
-export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {}) {
-  const sid = await getCurrentUserSid(execFileImpl);
-  await new Promise((resolve, reject) => {
-    execFileImpl(
-      'icacls.exe',
-      [dataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `*${sid}:(OI)(CI)F`],
-      { timeout: 15000, windowsHide: true },
-      (err, _stdout, stderr) => {
-        if (err) {
-          reject(new Error(`icacls.exe ACL hardening failed for '${dataDir}': ${String(stderr || err.message || err).trim()}`));
-          return;
-        }
-        resolve();
-      }
-    );
-  });
-}
+export { hardenDataDirAcls };
 
 export async function startBroker(options = {}) {
   const logger = options.logger || console;
@@ -124,7 +77,7 @@ export async function startBroker(options = {}) {
   const registerSignalHandlers = options.registerSignalHandlers ?? true;
 
   ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath);
-  await hardenDataDirAcls(dataDir, { execFileImpl: options.execFile || execFile });
+  await hardenDataDirAcls(dataDir, { execFileImpl: options.execFile });
   logger?.info?.(`[broker] Data directory ACLs hardened: ${dataDir}`);
 
   const config = loadConfig(configPath);
@@ -185,18 +138,7 @@ export async function startBroker(options = {}) {
   });
   const ipcPort = ipcServer.address().port;
 
-  const brokerVersion = (() => {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
-      if (typeof pkg?.version === 'string') {
-        const normalized = pkg.version.trim().replace(/^v/i, '');
-        if (normalized) return normalized;
-      }
-    } catch {
-      // Fallback to shared manifest helper
-    }
-    return readSidecarVersion(__dirname).replace(/^v/i, '') || null;
-  })();
+  const brokerVersion = readSidecarVersion(__dirname, { prefix: '' }) || null;
 
   let cacheWarmup = null;
   if (options.buildCache !== false) {
@@ -273,7 +215,6 @@ export async function startBroker(options = {}) {
         openArchiveDir,
         webRoot: __dirname,
         logoPath: path.resolve(__dirname, '..', '..', 'assets', 'logo.svg'),
-        assetVersion: Date.now().toString(36),
       });
     },
     onServer: (server) => {
@@ -289,7 +230,7 @@ export async function startBroker(options = {}) {
 
   let started;
   try {
-    started = await sidecarLifecycle.start(options);
+    started = await sidecarLifecycle.start({ ...options, registerSignalHandlers });
   } catch (err) {
     await cleanupBroker('startup_error');
     throw err;

@@ -88,9 +88,11 @@ namespace AgentElevation
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static int RunInteractive()
         {
-            BrokerEngine engine = new BrokerEngine();
-            engine.StartStdinReaderThread(null);
-            return engine.RunMainLoop();
+            using (BrokerEngine engine = new BrokerEngine())
+            {
+                engine.StartStdinReaderThread(null);
+                return engine.RunMainLoop();
+            }
         }
     }
 }

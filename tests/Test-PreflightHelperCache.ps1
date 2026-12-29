@@ -59,6 +59,7 @@ try {
         $modCsDir = Join-Path $modHelperDir 'helper'
         New-Item -ItemType Directory -Path $modCsDir -Force | Out-Null
         Copy-Item -LiteralPath $helperPath -Destination (Join-Path $modHelperDir 'broker_helper.ps1') -Force
+        Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $helperPath) 'helper_hash.ps1') -Destination (Join-Path $modHelperDir 'helper_hash.ps1') -Force
         Get-ChildItem -LiteralPath $helperCsDir -Filter '*.cs' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $modCsDir -Force }
         $modProgramCs = Join-Path $modCsDir 'Program.cs'
         $modCs = ([System.IO.File]::ReadAllText($modProgramCs, $Utf8Strict)) + "`nnamespace AgentElevation { public static class HelperProbeMarker { public const int Magic = 7373; } }`n"

@@ -1,8 +1,6 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { Response } from 'sidecar_sdk';
-import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
 import { HttpError, writeAtomic } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
 
@@ -41,34 +39,14 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
 }
 
 // Registers the SidecarApp routes: static UI, /api/state, /api/stream (long poll), /api/action.
-export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath, assetVersion }) {
-  // ---- static assets: read once at boot, served from memory ----
+export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath }) {
   const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
-  const bundleServer = createClassicUiBundleServer({
-    entryPath: path.join(webRoot, 'app.js'),
-    allowedRoots: [webRoot, sharedUiDir],
-    watchMtimes: false,
+  registerClassicUiRoutes(app, {
+    webRoot,
+    sharedUiDir,
+    ResponseCtor: Response,
+    logoPath,
   });
-  const appBundle = bundleServer.getBundle();
-  const assets = [
-    ['/styles.css', path.join(webRoot, 'styles.css'), 'text/css; charset=utf-8'],
-    ['/assets/logo.svg', logoPath, 'image/svg+xml; charset=utf-8'],
-  ];
-  const noStore = { 'Cache-Control': 'no-store' };
-  for (const [route, file, contentType] of assets) {
-    const body = fs.readFileSync(file, 'utf8');
-    app.api(route, () => new Response(body, { contentType, headers: noStore }), 'GET');
-  }
-  app.api('/app.js', () => new Response(appBundle.code, { contentType: 'application/javascript; charset=utf-8', headers: noStore }), 'GET');
-  const panelVersion = readSidecarVersion(webRoot);
-  const indexHtml = injectSidecarVersion(
-    fs
-      .readFileSync(path.join(webRoot, 'index.html'), 'utf8')
-      .replace('href="/styles.css"', `href="/styles.css?v=${assetVersion}"`)
-      .replace('src="/app.js"', `src="/app.js?v=${appBundle.hash}"`),
-    panelVersion
-  );
-  app.page('/', () => new Response(indexHtml, { contentType: 'text/html; charset=utf-8', headers: noStore }));
 
   // ---- state snapshots ----
   // Full snapshot without a cursor. With a cursor ({ outputCursor, haveScriptFor, auditSeq })

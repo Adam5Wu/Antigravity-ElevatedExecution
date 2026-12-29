@@ -199,7 +199,7 @@ const server = http.createServer((req, res) => {
 });
 server.listen(0, '127.0.0.1', () => {
   const port = server.address().port;
-  fs.writeFileSync(`${process.env.MOCK_DATA_DIR}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
+  fs.writeFileSync(`${process.env.MOCK_DATA_DIR}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, protocolVersion: 2, version: '2.0.0', startedAt: new Date().toISOString() }), 'utf8');
   console.log(`READY:${port}`);
 });
 '@
@@ -256,6 +256,29 @@ server.listen(0, '127.0.0.1', () => {
             try { if (-not $mockProc.HasExited) { $null = & taskkill.exe /F /T /PID $mockProc.Id 2>&1 } } catch {}
             $mockProc.Dispose()
         }
+    }
+
+    Invoke-TestCase -Id 'A3-REPO-05' -Name 'Repo tools\Invoke-Elevated.ps1 fails fast (1203) with directional remediation on missing, v1, v3, or invalid protocolVersion' -Body {
+        $pvAppData = Join-Path $tempRoot 'pv_appdata'
+        $pvBrokerData = Join-Path $pvAppData 'sidecar_data\elevated-exec\broker\data'
+        New-Item -ItemType Directory -Path $pvBrokerData -Force | Out-Null
+        $rtFile = Join-Path $pvBrokerData 'runtime.json'
+        $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $pvAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $null }
+
+        $pvCases = @(
+            @{ Label = 'missing'; Runtime = @{ port = 54321; token = ('a' * 64); pid = $PID }; Expect = 'older IPC protocol \(v1; v2 required\)\. Update or restart the elevated-exec plugin\.' },
+            @{ Label = 'v1';      Runtime = @{ port = 54321; token = ('a' * 64); pid = $PID; protocolVersion = 1 }; Expect = 'older IPC protocol \(v1; v2 required\)\. Update or restart the elevated-exec plugin\.' },
+            @{ Label = 'v3';      Runtime = @{ port = 54321; token = ('a' * 64); pid = $PID; protocolVersion = 3 }; Expect = 'newer IPC protocol \(v3; v2 expected\)\. Update the calling plugin\.' },
+            @{ Label = 'string';  Runtime = @{ port = 54321; token = ('a' * 64); pid = $PID; protocolVersion = '2' }; Expect = 'invalid IPC protocol version \(v2 required\)\. Update or restart the elevated-exec plugin\.' }
+        )
+        foreach ($c in $pvCases) {
+            [System.IO.File]::WriteAllText($rtFile, ($c.Runtime | ConvertTo-Json -Compress), $Utf8NoBom)
+            $r = Invoke-CliInProcess -Params @{ ScriptText = 'Write-Output 1'; Reason = "pv-$($c.Label)" } -Env $envMap
+            if ($r.ExitCode -ne 1203 -or $r.Stdout -notmatch 'OUTCOME=SIDECAR_UNAVAILABLE EXIT=1203' -or $r.Stderr -notmatch $c.Expect) {
+                throw "protocolVersion=$($c.Label): expected exit 1203 matching /$($c.Expect)/, got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
+            }
+        }
+        "Verified $($pvCases.Count) protocolVersion mismatch cases (missing/v1/v3/invalid) fail fast with exit 1203 and directional remediation"
     }
     Invoke-RegisteredTestCases -Salt 'Test-CliIpcNegative'
 }

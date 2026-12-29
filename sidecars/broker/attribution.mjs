@@ -345,21 +345,6 @@ export function sanitizeSourceMeta(raw) {
   };
 }
 
-// Sanitizes target path metadata while stripping any client-supplied `publisher` so the
-// broker always computes Authenticode attribution independently from the on-disk file.
-export function sanitizeTargetMeta(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const meta = {
-    originalPath: pickStr(raw.originalPath),
-    canonicalPath: pickStr(raw.canonicalPath),
-    extension: pickStr(raw.extension),
-    subsystem: pickStr(raw.subsystem),
-    publisher: '',
-  };
-  const hasMeaningfulField = Boolean(meta.originalPath || meta.canonicalPath || meta.extension || meta.subsystem);
-  return hasMeaningfulField ? meta : null;
-}
-
 export function verifyAuthenticodeSignature(targetPath, { timeoutMs = AUTHENTICODE_TIMEOUT_MS } = {}) {
   const p = pickStr(targetPath);
   if (!isValidLocalFilePath(p)) {

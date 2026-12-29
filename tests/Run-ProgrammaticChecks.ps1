@@ -75,7 +75,12 @@ function Invoke-WarmTestCache {
     }
 
     $runnerBytes = [System.IO.File]::ReadAllBytes($runnerCs)
-    $runnerSha16 = (Get-HelperBytesSha256Hex $runnerBytes).Substring(0, 16)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $runnerSha16 = ([System.BitConverter]::ToString($sha.ComputeHash($runnerBytes)) -replace '-', '').ToLowerInvariant().Substring(0, 16)
+    } finally {
+        $sha.Dispose()
+    }
     $runnerDll = Join-Path $CacheDir "AgentElevation.Runner.$runnerSha16.dll"
     if (-not [System.IO.File]::Exists($runnerDll)) {
         $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)

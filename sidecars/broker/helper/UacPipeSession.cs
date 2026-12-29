@@ -195,10 +195,16 @@ namespace AgentElevation
                 {
                     int winErr = Marshal.GetLastWin32Error();
                     DisposeActivePipe();
-                    if (!IsStopping() && TryClaimTerminal())
+                    if (!IsStopping())
                     {
-                        if (winErr == NativeMethods.ERROR_CANCELLED) Emit("uac_denied", req.RequestId);
-                        else EmitRunnerError(req.RequestId, "RUNNER_ERROR", "ShellExecuteExW failed with Win32 error " + winErr);
+                        if (winErr == NativeMethods.ERROR_CANCELLED)
+                        {
+                            if (TryClaimTerminal()) Emit("uac_denied", req.RequestId);
+                        }
+                        else
+                        {
+                            EmitRunnerError(req.RequestId, "RUNNER_ERROR", "ShellExecuteExW failed with Win32 error " + winErr);
+                        }
                     }
                     return;
                 }
@@ -255,7 +261,7 @@ namespace AgentElevation
                 DisposeActivePipe();
                 if (hProcess != IntPtr.Zero) NativeMethods.CloseHandle(hProcess);
                 CloseClick1FormAsync();
-                _doneEvent.Set();
+                SafeSet(_doneEvent);
             }
         }
 

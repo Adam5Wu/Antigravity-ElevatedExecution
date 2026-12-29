@@ -1,5 +1,4 @@
-import fs from 'node:fs';
-import crypto from 'node:crypto';
+import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 
 // Error carrying an HTTP status; the UI action dispatcher turns it into a JSON failure response.
 export class HttpError extends Error {
@@ -16,18 +15,7 @@ export function pathEq(a, b) {
 
 // Write to a unique temp file next to the target, then rename over it.
 export function writeAtomic(targetPath, data) {
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tmpPath, data);
-    fs.renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Best-effort temp file cleanup
-    }
-    throw err;
-  }
+  writeFileAtomicSync(targetPath, data);
 }
 
 export function truncateUtf8Head(str, maxBytes) {

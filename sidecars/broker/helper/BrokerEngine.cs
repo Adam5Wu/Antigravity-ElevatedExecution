@@ -40,7 +40,7 @@ namespace AgentElevation
         public string ToolCallId = string.Empty;
     }
 
-    public sealed partial class BrokerEngine
+    public sealed partial class BrokerEngine : IDisposable
     {
         private const int DECISION_NONE = 0;
         private const int DECISION_PROCEED = 1;
@@ -64,6 +64,8 @@ namespace AgentElevation
         private readonly ManualResetEventSlim _reminderClosedEvent = new ManualResetEventSlim(true);
         private readonly object _pipeLock = new object();
         private readonly object _formLock = new object();
+        private readonly object _disposeLock = new object();
+        private int _disposedFlag = 0;
         private IntPtr _proceedModalHwnd = IntPtr.Zero;
 
         private NamedPipeServerStream _activePipe = null;
@@ -162,9 +164,9 @@ namespace AgentElevation
             HelperIo.WriteJson(d);
         }
 
-        private static void EmitRunnerError(string requestId, string code, string detail)
+        private void EmitRunnerError(string requestId, string code, string detail)
         {
-            Emit("runner_error", requestId, "code", code, "detail", detail);
+            if (TryClaimTerminal()) Emit("runner_error", requestId, "code", code, "detail", detail);
         }
 
         private static void EmitPreflight(string requestId, PreflightResult pf)
@@ -176,7 +178,79 @@ namespace AgentElevation
         {
             if (decision == "deny" || decision == "timeout") TryClaimTerminal();
             Emit("click1_decision", requestId, "decision", decision);
-            if (decision != "proceed") _doneEvent.Set();
+            if (decision != "proceed") SafeSet(_doneEvent);
+        }
+
+        private void SafeSet(ManualResetEventSlim ev)
+        {
+            lock (_disposeLock)
+            {
+                if (_disposedFlag != 0 || ev == null) return;
+                try { ev.Set(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private void SafeSet(AutoResetEvent ev)
+        {
+            lock (_disposeLock)
+            {
+                if (_disposedFlag != 0 || ev == null) return;
+                try { ev.Set(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private void SafeReset(ManualResetEventSlim ev)
+        {
+            lock (_disposeLock)
+            {
+                if (_disposedFlag != 0 || ev == null) return;
+                try { ev.Reset(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private bool SafeIsSet(ManualResetEventSlim ev)
+        {
+            lock (_disposeLock)
+            {
+                if (_disposedFlag != 0 || ev == null) return true;
+                try { return ev.IsSet; } catch (ObjectDisposedException) { return true; }
+            }
+        }
+
+        private static void ReleaseUiDone(ManualResetEventSlim uiDone, int[] uiDoneRefs)
+        {
+            if (uiDone != null && uiDoneRefs != null && Interlocked.Decrement(ref uiDoneRefs[0]) == 0)
+            {
+                try { uiDone.Dispose(); } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.CompareExchange(ref _shuttingDown, 1, 0) == 0)
+            {
+                DisposeActivePipe();
+                CloseClick1FormAsync();
+                CloseReminderFormAsync();
+            }
+            lock (_disposeLock)
+            {
+                if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
+                try { _workEvent.Set(); } catch { }
+                try { _doneEvent.Set(); } catch { }
+                try { _shutdownOrEofEvent.Set(); } catch { }
+                try { _proceedSignal.Set(); } catch { }
+                try { _uacDoneEvent.Set(); } catch { }
+                try { _reminderClosedEvent.Set(); } catch { }
+
+                try { _workEvent.Dispose(); } catch { }
+                try { _doneEvent.Dispose(); } catch { }
+                try { _shutdownOrEofEvent.Dispose(); } catch { }
+                try { _proceedSignal.Dispose(); } catch { }
+                try { _uacDoneEvent.Dispose(); } catch { }
+                try { _reminderClosedEvent.Dispose(); } catch { }
+            }
+            DisposeActivePipe();
         }
 
         // ------------------------------------------------------------------ state predicates
@@ -311,17 +385,17 @@ namespace AgentElevation
 
         private void TriggerShutdown()
         {
-            _shutdownOrEofEvent.Set();
+            SafeSet(_shutdownOrEofEvent);
             if (Interlocked.CompareExchange(ref _shuttingDown, 1, 0) != 0)
             {
-                _workEvent.Set();
+                SafeSet(_workEvent);
                 return;
             }
             DisposeActivePipe();
             CloseClick1FormAsync();
             CloseReminderFormAsync();
-            _doneEvent.Set();
-            _workEvent.Set();
+            SafeSet(_doneEvent);
+            SafeSet(_workEvent);
         }
 
         // ------------------------------------------------------------------ stdin
@@ -365,6 +439,7 @@ namespace AgentElevation
 
         public void HandleStdinCommand(string cmd, Dictionary<string, object> msg)
         {
+            if (Volatile.Read(ref _shuttingDown) != 0 || Volatile.Read(ref _disposedFlag) != 0) return;
             string reqId = GetDictString(msg, "requestId");
             BrokerRequestData active = Volatile.Read(ref _activeRequest);
             bool match = active != null && (reqId.Length == 0 || string.Equals(reqId, active.RequestId, StringComparison.Ordinal));
@@ -377,12 +452,12 @@ namespace AgentElevation
                 case "start_request":
                     Interlocked.CompareExchange(ref _activeRequest, ParseRequestData(msg), null);
                     _workQueue.Enqueue(msg);
-                    _workEvent.Set();
+                    SafeSet(_workEvent);
                     break;
 
                 case "show_reminder":
                     _workQueue.Enqueue(msg);
-                    _workEvent.Set();
+                    SafeSet(_workEvent);
                     break;
 
                 case "approve":
@@ -417,7 +492,7 @@ namespace AgentElevation
             DisposeActivePipe();
             if (TryClaimTerminal()) Emit(ev, active.RequestId);
             CloseClick1FormAsync();
-            _doneEvent.Set();
+            SafeSet(_doneEvent);
         }
 
         private void CloseWaitFormUpdateOnProceed(bool fromSidePanel)
@@ -444,84 +519,92 @@ namespace AgentElevation
             bool standaloneReminderSkipped = false;
             BrokerRequestData activeReq = null;
             ManualResetEventSlim uiDone = new ManualResetEventSlim(false);
+            int[] uiDoneRefs = new int[] { 1 };
 
-            while (Volatile.Read(ref _shuttingDown) == 0)
+            try
             {
-                Dictionary<string, object> msg;
-                while (Volatile.Read(ref _shuttingDown) == 0 && _workQueue.TryDequeue(out msg))
+                while (Volatile.Read(ref _shuttingDown) == 0)
                 {
-                    string cmd = GetDictString(msg, "cmd");
-                    if (cmd == "start_request" && !hasRequest)
+                    Dictionary<string, object> msg;
+                    while (Volatile.Read(ref _shuttingDown) == 0 && _workQueue.TryDequeue(out msg))
                     {
-                        hasRequest = true;
-                        activeReq = Volatile.Read(ref _activeRequest) ?? ParseRequestData(msg);
-                        Volatile.Write(ref _activeRequest, activeReq);
-                        if (!StartRequestInitialPhase(activeReq, uiDone)) requestCompleted = true;
-                    }
-                    else if (cmd == "show_reminder")
-                    {
-                        bool startedModal = StartShowReminderPhase(msg);
-                        if (!hasRequest)
+                        string cmd = GetDictString(msg, "cmd");
+                        if (cmd == "start_request" && !hasRequest)
                         {
-                            if (startedModal) standaloneReminderStarted = true;
-                            else if (Volatile.Read(ref _reminderOpen) == 0) standaloneReminderSkipped = true;
+                            hasRequest = true;
+                            activeReq = Volatile.Read(ref _activeRequest) ?? ParseRequestData(msg);
+                            Volatile.Write(ref _activeRequest, activeReq);
+                            if (!StartRequestInitialPhase(activeReq, uiDone, uiDoneRefs)) requestCompleted = true;
+                        }
+                        else if (cmd == "show_reminder")
+                        {
+                            bool startedModal = StartShowReminderPhase(msg);
+                            if (!hasRequest)
+                            {
+                                if (startedModal) standaloneReminderStarted = true;
+                                else if (Volatile.Read(ref _reminderOpen) == 0) standaloneReminderSkipped = true;
+                            }
                         }
                     }
-                }
 
-                if (Volatile.Read(ref _shuttingDown) != 0) break;
+                    if (Volatile.Read(ref _shuttingDown) != 0) break;
 
-                if (hasRequest && !requestCompleted && !preUacStarted && _proceedSignal.IsSet)
-                {
-                    preUacStarted = true;
-                    LaunchPreUacAndBackgroundUac(activeReq);
-                }
-
-                if (hasRequest && !requestCompleted && _doneEvent.IsSet)
-                {
-                    if (Volatile.Read(ref _cancelled) != 0 && Volatile.Read(ref _runnerConnected) == 0)
+                    if (hasRequest && !requestCompleted && !preUacStarted && _proceedSignal.IsSet)
                     {
-                        if (!uiDone.IsSet) uiDone.Wait(250);
-                        requestCompleted = true;
+                        preUacStarted = true;
+                        LaunchPreUacAndBackgroundUac(activeReq);
                     }
-                    else if (uiDone.IsSet && (!preUacStarted || _uacDoneEvent.IsSet))
+
+                    if (hasRequest && !requestCompleted && _doneEvent.IsSet)
                     {
-                        requestCompleted = true;
+                        if (Volatile.Read(ref _cancelled) != 0 && Volatile.Read(ref _runnerConnected) == 0)
+                        {
+                            if (!uiDone.IsSet) uiDone.Wait(250);
+                            requestCompleted = true;
+                        }
+                        else if (uiDone.IsSet && (!preUacStarted || _uacDoneEvent.IsSet))
+                        {
+                            requestCompleted = true;
+                        }
                     }
+
+                    if (requestCompleted) break;
+
+                    if (!hasRequest && Volatile.Read(ref _reminderOpen) == 0 &&
+                        (standaloneReminderStarted ? _reminderClosedEvent.IsSet : standaloneReminderSkipped))
+                    {
+                        break;
+                    }
+
+                    List<WaitHandle> waits = new List<WaitHandle>(6);
+                    waits.Add(_workEvent);
+                    waits.Add(_shutdownOrEofEvent.WaitHandle);
+                    if (hasRequest && !requestCompleted)
+                    {
+                        if (!preUacStarted && !_proceedSignal.IsSet) waits.Add(_proceedSignal.WaitHandle);
+                        if (!uiDone.IsSet) waits.Add(uiDone.WaitHandle);
+                        if (!_doneEvent.IsSet) waits.Add(_doneEvent.WaitHandle);
+                        if (preUacStarted && !_uacDoneEvent.IsSet) waits.Add(_uacDoneEvent.WaitHandle);
+                    }
+                    else if (!hasRequest && standaloneReminderStarted && !_reminderClosedEvent.IsSet)
+                    {
+                        waits.Add(_reminderClosedEvent.WaitHandle);
+                    }
+                    WaitHandle.WaitAny(waits.ToArray());
                 }
 
-                if (requestCompleted) break;
-
-                if (!hasRequest && Volatile.Read(ref _reminderOpen) == 0 &&
-                    (standaloneReminderStarted ? _reminderClosedEvent.IsSet : standaloneReminderSkipped))
+                if (Volatile.Read(ref _shuttingDown) == 0)
                 {
-                    break;
+                    // Brief grace so caller can send shutdown or close stdin without broken-pipe race
+                    _shutdownOrEofEvent.Wait(200);
                 }
-
-                List<WaitHandle> waits = new List<WaitHandle>(6);
-                waits.Add(_workEvent);
-                waits.Add(_shutdownOrEofEvent.WaitHandle);
-                if (hasRequest && !requestCompleted)
-                {
-                    if (!preUacStarted && !_proceedSignal.IsSet) waits.Add(_proceedSignal.WaitHandle);
-                    if (!uiDone.IsSet) waits.Add(uiDone.WaitHandle);
-                    if (!_doneEvent.IsSet) waits.Add(_doneEvent.WaitHandle);
-                    if (preUacStarted && !_uacDoneEvent.IsSet) waits.Add(_uacDoneEvent.WaitHandle);
-                }
-                else if (!hasRequest && standaloneReminderStarted && !_reminderClosedEvent.IsSet)
-                {
-                    waits.Add(_reminderClosedEvent.WaitHandle);
-                }
-                WaitHandle.WaitAny(waits.ToArray());
+                HelperIo.Flush();
+                return 0;
             }
-
-            if (Volatile.Read(ref _shuttingDown) == 0)
+            finally
             {
-                // Brief grace so caller can send shutdown or close stdin without broken-pipe race
-                _shutdownOrEofEvent.Wait(200);
+                ReleaseUiDone(uiDone, uiDoneRefs);
             }
-            HelperIo.Flush();
-            return 0;
         }
 
         private static PreflightResult RunCheck(Func<PreflightResult> check)
@@ -555,7 +638,7 @@ namespace AgentElevation
                 return false;
             }
 
-            _reminderClosedEvent.Reset();
+            SafeReset(_reminderClosedEvent);
             StartStaModal(
                 "BrokerReminderUi",
                 delegate() { return Volatile.Read(ref _shuttingDown) != 0; },
@@ -583,7 +666,7 @@ namespace AgentElevation
                 delegate()
                 {
                     Interlocked.Exchange(ref _reminderOpen, 0);
-                    _reminderClosedEvent.Set();
+                    SafeSet(_reminderClosedEvent);
                 });
             return true;
         }
@@ -591,10 +674,10 @@ namespace AgentElevation
         // ------------------------------------------------------------------ request: Click-1 phase
 
         /// <returns>true when the Click-1 UI was started; false when the request completed immediately.</returns>
-        private bool StartRequestInitialPhase(BrokerRequestData req, ManualResetEventSlim uiDone)
+        private bool StartRequestInitialPhase(BrokerRequestData req, ManualResetEventSlim uiDone, int[] uiDoneRefs)
         {
             Interlocked.Exchange(ref _uacCompleted, 0);
-            Func<bool> finish = delegate() { _doneEvent.Set(); uiDone.Set(); return false; };
+            Func<bool> finish = delegate() { SafeSet(_doneEvent); uiDone.Set(); return false; };
 
             if (IsAborted()) return finish();
             PreflightResult pf = RunCheck(() => _runnerCheck(req.RunnerPath));
@@ -608,29 +691,39 @@ namespace AgentElevation
             }
             if (IsAborted()) return finish();
 
-            _proceedSignal.Reset();
-            _uacDoneEvent.Set();
+            SafeReset(_proceedSignal);
+            SafeSet(_uacDoneEvent);
             _proceedModalHwnd = IntPtr.Zero;
             _proceedUiHandled = 0;
             _click1ShownFired = false;
 
-            StartStaModal(
-                "BrokerClick1Ui",
-                IsAborted,
-                delegate() { return BuildClick1Form(req); },
-                delegate(Form f) { _click1Form = f; },
-                delegate()
-                {
-                    if (!_proceedSignal.IsSet && !_doneEvent.IsSet)
+            Interlocked.Increment(ref uiDoneRefs[0]);
+            try
+            {
+                StartStaModal(
+                    "BrokerClick1Ui",
+                    IsAborted,
+                    delegate() { return BuildClick1Form(req); },
+                    delegate(Form f) { _click1Form = f; },
+                    delegate()
                     {
-                        if (Volatile.Read(ref _decisionState) == DECISION_NONE && TryClaimTerminal())
+                        if (!SafeIsSet(_proceedSignal) && !SafeIsSet(_doneEvent))
                         {
-                            EmitRunnerError(req.RequestId, "RUNNER_ERROR", "Click-1 UI exited unexpectedly.");
+                            if (Volatile.Read(ref _decisionState) == DECISION_NONE)
+                            {
+                                EmitRunnerError(req.RequestId, "RUNNER_ERROR", "Click-1 UI exited unexpectedly.");
+                            }
+                            SafeSet(_doneEvent);
                         }
-                        _doneEvent.Set();
-                    }
-                    uiDone.Set();
-                });
+                        try { uiDone.Set(); } catch (ObjectDisposedException) { }
+                        ReleaseUiDone(uiDone, uiDoneRefs);
+                    });
+            }
+            catch
+            {
+                ReleaseUiDone(uiDone, uiDoneRefs);
+                throw;
+            }
             return true;
         }
 
@@ -642,7 +735,7 @@ namespace AgentElevation
             if (IsStopping())
             {
                 CloseClick1FormAsync();
-                _doneEvent.Set();
+                SafeSet(_doneEvent);
                 return;
             }
             EmitPreflight(req.RequestId, pf);
@@ -650,11 +743,11 @@ namespace AgentElevation
             {
                 TryClaimTerminal();
                 CloseClick1FormAsync();
-                _doneEvent.Set();
+                SafeSet(_doneEvent);
                 return;
             }
 
-            _uacDoneEvent.Reset();
+            SafeReset(_uacDoneEvent);
             IntPtr hwndForUac = _proceedModalHwnd;
             Thread uacThread = new Thread(delegate()
             {
@@ -665,13 +758,13 @@ namespace AgentElevation
                 }
                 catch (Exception ex)
                 {
-                    if (!IsStopping() && TryClaimTerminal()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", ex.Message);
+                    if (!IsStopping()) EmitRunnerError(req.RequestId, "RUNNER_ERROR", ex.Message);
                 }
                 finally
                 {
                     CloseClick1FormAsync();
-                    _doneEvent.Set();
-                    _uacDoneEvent.Set();
+                    SafeSet(_doneEvent);
+                    SafeSet(_uacDoneEvent);
                 }
             });
             uacThread.IsBackground = true;
@@ -713,7 +806,7 @@ namespace AgentElevation
 
             // Signal the main loop to run the pre-flight re-check and spawn the STA UAC/pipe thread
             _proceedModalHwnd = modalHwnd;
-            _proceedSignal.Set();
+            SafeSet(_proceedSignal);
         }
 
         // ------------------------------------------------------------------ request parsing
@@ -742,7 +835,7 @@ namespace AgentElevation
                 if (seq != null)
                 {
                     List<string> list = new List<string>();
-                    foreach (object item in seq) list.Add(item == null ? string.Empty : Convert.ToString(item));
+                    foreach (object item in seq) list.Add(item == null ? string.Empty : Convert.ToString(item, CultureInfo.InvariantCulture));
                     r.Args = list.ToArray();
                 }
             }

@@ -81,6 +81,11 @@ function Test-RunnerSourceFile {
 Test-RunnerSourceFile -SourcePath (Join-Path $PSScriptRoot 'runner\Invoke-ElevatedRunner.ps1') | Out-Null
 . (Join-Path $PSScriptRoot 'runner\Invoke-ElevatedRunner.ps1')
 
+$script:HelperHashScriptPath = Join-Path $PSScriptRoot 'sidecars\broker\helper_hash.ps1'
+Test-RunnerSourceFile -SourcePath $script:HelperHashScriptPath | Out-Null
+Test-PathSegmentChainNoReparsePoint -Path $script:HelperHashScriptPath
+. $script:HelperHashScriptPath
+
 function New-HardenedDirectorySecurity {
     [CmdletBinding()]
     [OutputType([System.Security.AccessControl.DirectorySecurity])]
@@ -399,60 +404,11 @@ function Get-HelperSourceHash {
     param([Parameter(Mandatory = $true)][string]$HelperDir)
 
     Test-PathSegmentChainNoReparsePoint -Path $HelperDir -RequireLeafDirectory -CheckChildren
-
-    $di = New-Object System.IO.DirectoryInfo($HelperDir)
-    $csFiles = @($di.GetFiles('*.cs') | Where-Object { $_.Extension -ieq '.cs' })
-    if ($csFiles.Count -eq 0) {
-        throw "No .cs source files found in helper directory: '$HelperDir'."
-    }
-
-    $entries = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.FileInfo]' ([System.StringComparer]::Ordinal)
-    $lowerNames = New-Object string[] $csFiles.Count
-    for ($i = 0; $i -lt $csFiles.Count; $i++) {
-        $fi = $csFiles[$i]
-        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "ReparsePoint detected on helper source file: '$($fi.FullName)'."
-        }
-        Test-RunnerSourceFile -SourcePath $fi.FullName | Out-Null
-        $lower = $fi.Name.ToLowerInvariant()
-        if ($entries.ContainsKey($lower)) {
-            throw "Duplicate case-insensitive helper source filename: '$($fi.Name)'."
-        }
-        $lowerNames[$i] = $lower
-        $entries[$lower] = $fi
-    }
-    [Array]::Sort($lowerNames, [System.StringComparer]::Ordinal)
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $sources = New-Object 'System.Collections.Generic.List[string]'
-    try {
-        foreach ($lower in $lowerNames) {
-            $fi = $entries[$lower]
-            $rawBytes = [System.IO.File]::ReadAllBytes($fi.FullName)
-            if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
-                throw "Source artifact '$($fi.FullName)' must have a UTF-8 BOM (EF BB BF)."
-            }
-            $sources.Add($strictUtf8.GetString($rawBytes, 3, $rawBytes.Length - 3)) | Out-Null
-
-            $headerBytes = $utf8NoBom.GetBytes("$lower`n$($rawBytes.Length)`n")
-            [void]$sha.TransformBlock($headerBytes, 0, $headerBytes.Length, $null, 0)
-            if ($rawBytes.Length -gt 0) {
-                [void]$sha.TransformBlock($rawBytes, 0, $rawBytes.Length, $null, 0)
-            }
-        }
-        $empty = New-Object byte[] 0
-        [void]$sha.TransformFinalBlock($empty, 0, 0)
-        $sha256Hex = ([System.BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-
+    $src = Read-BrokerHelperCSharpSource -HelperDir $HelperDir -RequireUtf8Bom
     return [pscustomobject]@{
-        HelperDir = $HelperDir
-        Sha16     = $sha256Hex.Substring(0, 16)
-        Sources   = $sources.ToArray()
+        HelperDir = $src.HelperDir
+        Sha16     = $src.Sha16
+        Sources   = $src.Sources
     }
 }
 

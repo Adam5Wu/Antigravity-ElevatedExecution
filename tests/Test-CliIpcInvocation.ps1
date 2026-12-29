@@ -250,7 +250,7 @@ const server = http.createServer((req, res) => {
 });
 server.listen(0, '127.0.0.1', () => {
   const port = server.address().port;
-  fs.writeFileSync(`${dataDir}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
+  fs.writeFileSync(`${dataDir}\\runtime.json`, JSON.stringify({ port, token, pid: process.pid, protocolVersion: 2, version: '2.0.0', startedAt: new Date().toISOString() }), 'utf8');
   console.log(`READY:${port}`);
 });
 '@

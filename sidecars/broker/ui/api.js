@@ -1,5 +1,3 @@
-export { apiFetch, apiJson, apiPostJson, apiPost } from '../../../shared/ui/sidecarClient.js';
-
 export function createToastController(toastBanner) {
   let timer = null;
   return function showToast(msg, isError = false) {

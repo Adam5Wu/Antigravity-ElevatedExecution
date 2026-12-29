@@ -22,14 +22,10 @@ if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
 
 $cliPath = Join-Path $RepoRoot 'tools\Invoke-Elevated.ps1'
 Import-ScriptFunctions -Path $cliPath -Name @(
-    'Escape-PsSingleQuoted',
-    'ConvertTo-Win32CommandLine',
     'Get-PeSubsystemInfo',
     'Test-LocalDriveRoot',
     'Resolve-LocalFsPath',
     'Resolve-AllowedElevatedTarget',
-    'New-ElevatedWrapperScript',
-    'Get-ActiveOemCodePage',
     'Read-ScriptFileStrict',
     'Get-SanitizedSourceMetadata'
 )
@@ -124,23 +120,6 @@ try {
     $sys32 = [System.Environment]::SystemDirectory
     $winRoot = $env:SystemRoot
 
-    $echoScript = Join-Path $tempRoot 'echo_win32_args.ps1'
-    [System.IO.File]::WriteAllText($echoScript, "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)`r`nforeach (`$a in `$args) { [Console]::Out.WriteLine('ARG=' + `$a) }`r`n", $Utf8Bom)
-    $rtArgs = @('plain', '', 'space arg', 'say "hi"', 'C:\space dir\', 'a\"b\', "unicode’quote; echo x")
-    $rawArgLine = "-NoProfile -ExecutionPolicy Bypass -File `"$echoScript`" " + (ConvertTo-Win32CommandLine -ArgList $rtArgs)
-    $psiEcho = New-Object System.Diagnostics.ProcessStartInfo
-    $psiEcho.FileName = 'powershell.exe'
-    $psiEcho.Arguments = $rawArgLine
-    $psiEcho.UseShellExecute = $false
-    $psiEcho.CreateNoWindow = $true
-    $psiEcho.RedirectStandardOutput = $true
-    $psiEcho.RedirectStandardError = $true
-    $psiEcho.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psiEcho.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $bgEchoProc = [System.Diagnostics.Process]::Start($psiEcho)
-    $bgEchoOutTask = $bgEchoProc.StandardOutput.ReadToEndAsync()
-    $bgEchoErrTask = $bgEchoProc.StandardError.ReadToEndAsync()
-
     # --- TIER 1 ---
     Invoke-TestCase -Id 'A3-T1-01' -Name 'Real Get-PeSubsystemInfo on Windows System32, Windows, and SysWOW64 binaries' -Body {
         $expected = @(
@@ -182,10 +161,11 @@ try {
         'Accepted all 5 allowlisted extensions (.exe, .com, .msc, .cpl, .msi)'
     }
 
-    Invoke-TestCase -Id 'A3-T1-03' -Name 'Real unqualified System32/HKLM PATH resolution and Valid-only Authenticode publisher' -Body {
+    Invoke-TestCase -Id 'A3-T1-03' -Name 'Real unqualified System32/HKLM PATH resolution and synthetic PE target acceptance' -Body {
         $t1 = Resolve-AllowedElevatedTarget -TargetPath 'whoami.exe'
-        if ($t1.canonicalPath -ine "$sys32\whoami.exe") { throw "Unexpected path: $($t1.canonicalPath)" }
-        if ($t1.publisher -notmatch 'Microsoft') { throw "Expected Microsoft publisher, got: $($t1.publisher)" }
+        if ($t1.canonicalPath -ine "$sys32\whoami.exe" -or $t1.subsystem -ne 'CUI') {
+            throw "Unexpected whoami resolution: $($t1 | ConvertTo-Json -Compress)"
+        }
 
         $t2 = Resolve-AllowedElevatedTarget -TargetPath 'regedit.exe'
         if ($t2.canonicalPath -ine "$winRoot\regedit.exe" -or $t2.subsystem -ne 'GUI') {
@@ -195,48 +175,11 @@ try {
         $unsignedExe = Join-Path $tempRoot 'unsigned.exe'
         New-SyntheticPeFile -Path $unsignedExe -Magic 0x020B -Subsystem 3
         $t3 = Resolve-AllowedElevatedTarget -TargetPath $unsignedExe
-        if ($t3.publisher -notmatch '^(Unsigned|Untrusted signature)') { throw "Expected Unsigned/Untrusted for synthetic binary, got: $($t3.publisher)" }
-
-        $copiedWhoami = Join-Path $tempRoot 'copied_whoami.exe'
-        Copy-Item -LiteralPath "$sys32\whoami.exe" -Destination $copiedWhoami -Force
-        [System.IO.File]::AppendAllText($copiedWhoami, '0', $Utf8NoBom)
-        $t4 = Resolve-AllowedElevatedTarget -TargetPath $copiedWhoami
-        if ($t4.publisher -notmatch '^(Unsigned|Untrusted signature)' -or $t4.publisher -match 'Microsoft') {
-            throw "Tampered copy must never report Microsoft signer: $($t4.publisher)"
+        if ($t3.canonicalPath -ine $unsignedExe -or $t3.subsystem -ne 'CUI') {
+            throw "Unexpected synthetic PE resolution: $($t3 | ConvertTo-Json -Compress)"
         }
 
-        "Resolved whoami.exe ($($t1.publisher)) and regedit.exe; non-valid copy='$($t4.publisher)'"
-    }
-
-    Invoke-TestCase -Id 'A3-T1-04' -Name 'Real New-ElevatedWrapperScript generation for CUI, GUI, .msc, .cpl, and .msi targets' -Body {
-        $dummyMsi = Join-Path $tempRoot 'setup.msi'
-        [System.IO.File]::WriteAllBytes($dummyMsi, [byte[]](0xD0, 0xCF, 0x11, 0xE0))
-
-        $wCui = New-ElevatedWrapperScript -TargetMeta (Resolve-AllowedElevatedTarget -TargetPath 'sc.exe') -ArgList @('query', 'Appinfo')
-        if ($wCui -notmatch "^& '.*sc\.exe' 'query' 'Appinfo'\r?\nexit \`$LASTEXITCODE$") {
-            throw "Unexpected CUI wrapper: $wCui"
-        }
-
-        $wGui = New-ElevatedWrapperScript -TargetMeta (Resolve-AllowedElevatedTarget -TargetPath 'notepad.exe') -ArgList @('C:\temp\a.txt')
-        if ($wGui -notmatch "Start-Process -FilePath '.*notepad\.exe' -ArgumentList 'C:\\temp\\a\.txt' -Wait -PassThru\r?\nexit \`$p\.ExitCode$") {
-            throw "Unexpected GUI wrapper: $wGui"
-        }
-
-        $wMsc = New-ElevatedWrapperScript -TargetMeta (Resolve-AllowedElevatedTarget -TargetPath 'certmgr.msc')
-        if ($wMsc -notmatch "Start-Process -FilePath '.*certmgr\.msc' -Wait -PassThru\r?\nexit \`$p\.ExitCode$") {
-            throw "Unexpected MSC wrapper: $wMsc"
-        }
-
-        $wCpl = New-ElevatedWrapperScript -TargetMeta (Resolve-AllowedElevatedTarget -TargetPath 'appwiz.cpl')
-        if ($wCpl -notmatch "Start-Process -FilePath '.*appwiz\.cpl' -Wait -PassThru\r?\nexit \`$p\.ExitCode$") {
-            throw "Unexpected CPL wrapper: $wCpl"
-        }
-
-        $wMsi = New-ElevatedWrapperScript -TargetMeta (Resolve-AllowedElevatedTarget -TargetPath $dummyMsi) -ArgList @('/qn')
-        if ($wMsi -notmatch "msiexec\.exe' -ArgumentList '/i .*setup\.msi /qn' -Wait -PassThru") {
-            throw "Unexpected MSI wrapper: $wMsi"
-        }
-        'Verified real wrapper generation for CUI, GUI, MSC, CPL, and MSI'
+        "Resolved whoami.exe ($($t1.subsystem)), regedit.exe ($($t2.subsystem)), and synthetic PE ($($t3.subsystem))"
     }
 
     Invoke-TestCase -Id 'A3-T1-05' -Name 'Synthetic PE32 (0x10B) and PE32+ (0x20B) fixtures parse accurately' -Body {
@@ -324,115 +267,6 @@ try {
         'Rejected all 5 malformed/unsupported PE binaries'
     }
 
-    Invoke-TestCase -Id 'A3-T2-06' -Name 'Unicode-quote wrapper safety (PS AST single command + literal args) and ConvertTo-Win32CommandLine quoting' -Body {
-        $uQuotes = @([char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
-        $evilDir = Join-Path $tempRoot ("O'Reilly $($uQuotes[0])Dir$($uQuotes[1])")
-        New-Item -ItemType Directory -Path $evilDir -Force | Out-Null
-
-        $cuiExe = Join-Path $evilDir "cui'1$($uQuotes[1]).exe"
-        $guiExe = Join-Path $evilDir "gui'1$($uQuotes[2]).exe"
-        $msiPkg = Join-Path $evilDir "My Setup $($uQuotes[3]).msi"
-        New-SyntheticPeFile -Path $cuiExe -Magic 0x020B -Subsystem 3
-        New-SyntheticPeFile -Path $guiExe -Magic 0x020B -Subsystem 2
-        [System.IO.File]::WriteAllBytes($msiPkg, [byte[]](0xD0, 0xCF, 0x11, 0xE0))
-
-        $evilArgs = @(
-            "it's",
-            "x$($uQuotes[1]); Write-Output INJECTED; $($uQuotes[0])",
-            "a$($uQuotes[2])b$($uQuotes[3])c",
-            'C:\dir with spaces\and "quotes"\',
-            ''
-        )
-
-        $cuiMeta = Resolve-AllowedElevatedTarget -TargetPath $cuiExe
-        $cuiWrap = New-ElevatedWrapperScript -TargetMeta $cuiMeta -ArgList $evilArgs
-        $toks = $null; $errs = $null
-        $cuiAst = [System.Management.Automation.Language.Parser]::ParseInput($cuiWrap, [ref]$toks, [ref]$errs)
-        if ($errs -and $errs.Count -gt 0) { throw "CUI wrapper parse error: $($errs[0].Message)" }
-        $stmts = @($cuiAst.EndBlock.Statements)
-        if ($stmts.Count -ne 2 -or
-            -not ($stmts[0] -is [System.Management.Automation.Language.PipelineAst]) -or
-            $stmts[0].PipelineElements.Count -ne 1 -or
-            -not ($stmts[0].PipelineElements[0] -is [System.Management.Automation.Language.CommandAst]) -or
-            -not ($stmts[1] -is [System.Management.Automation.Language.ExitStatementAst])) {
-            throw "CUI wrapper AST violated single-command structure: $cuiWrap"
-        }
-        $cmdAst = $stmts[0].PipelineElements[0]
-        if ($cmdAst.CommandElements.Count -ne (1 + $evilArgs.Count)) {
-            throw "CUI CommandElements count mismatch: expected $(1 + $evilArgs.Count), got $($cmdAst.CommandElements.Count)"
-        }
-        $expectedVals = @($cuiMeta.canonicalPath) + $evilArgs
-        for ($i = 0; $i -lt $expectedVals.Count; $i++) {
-            $el = $cmdAst.CommandElements[$i]
-            if (-not ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or
-                $el.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::SingleQuoted -or
-                $el.Value -cne $expectedVals[$i]) {
-                throw "CUI AST element $i altered or injected: got $($el.Extent.Text)"
-            }
-        }
-
-        foreach ($pair in @(
-            @{ Label = 'GUI'; Meta = (Resolve-AllowedElevatedTarget -TargetPath $guiExe); ExpectedExe = $guiExe; ExpectedArgv = $evilArgs },
-            @{ Label = 'MSI'; Meta = (Resolve-AllowedElevatedTarget -TargetPath $msiPkg); ExpectedExe = (Join-Path $sys32 'msiexec.exe'); ExpectedArgv = (@('/i', $msiPkg) + $evilArgs) }
-        )) {
-            $wrap = New-ElevatedWrapperScript -TargetMeta $pair.Meta -ArgList $evilArgs
-            $t = $null; $e = $null
-            $ast = [System.Management.Automation.Language.Parser]::ParseInput($wrap, [ref]$t, [ref]$e)
-            if ($e -and $e.Count -gt 0) { throw "$($pair.Label) wrapper parse error: $($e[0].Message)" }
-            $s = @($ast.EndBlock.Statements)
-            if ($s.Count -ne 2 -or
-                -not ($s[0] -is [System.Management.Automation.Language.AssignmentStatementAst]) -or
-                -not ($s[1] -is [System.Management.Automation.Language.ExitStatementAst])) {
-                throw "$($pair.Label) wrapper AST violated single-assignment structure: $wrap"
-            }
-            $rhs = $s[0].Right
-            if (-not ($rhs -is [System.Management.Automation.Language.PipelineAst]) -or $rhs.PipelineElements.Count -ne 1 -or
-                -not ($rhs.PipelineElements[0] -is [System.Management.Automation.Language.CommandAst])) {
-                throw "$($pair.Label) RHS is not a single CommandAst: $wrap"
-            }
-            $elems = @($rhs.PipelineElements[0].CommandElements)
-            if ($elems[0].Value -ne 'Start-Process') { throw "$($pair.Label) command is not Start-Process" }
-            $argListNode = $elems[4]
-            if (-not ($argListNode -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or
-                $argListNode.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::SingleQuoted) {
-                throw "$($pair.Label) -ArgumentList must be a literal SingleQuoted string: $($argListNode.Extent.Text)"
-            }
-            $expectedCmdLine = ConvertTo-Win32CommandLine -ArgList $pair.ExpectedArgv
-            if ($argListNode.Value -cne $expectedCmdLine) {
-                throw "$($pair.Label) -ArgumentList value mismatch: expected [$expectedCmdLine] got [$($argListNode.Value)]"
-            }
-        }
-
-        $exactMap = @(
-            @{ In = @(''); Expect = '""' },
-            @{ In = @('plain', 'a b'); Expect = 'plain "a b"' },
-            @{ In = @('say "hi"'); Expect = '"say \"hi\""' },
-            @{ In = @('C:\space dir\'); Expect = '"C:\space dir\\"' },
-            @{ In = @('a\"b\'); Expect = '"a\\\"b\\"' }
-        )
-        foreach ($m in $exactMap) {
-            $got = ConvertTo-Win32CommandLine -ArgList $m.In
-            if ($got -cne $m.Expect) { throw "ConvertTo-Win32CommandLine mismatch: expected [$($m.Expect)] got [$got]" }
-        }
-
-        if (-not $bgEchoProc.WaitForExit(30000)) {
-            try { $null = & taskkill.exe /F /T /PID $bgEchoProc.Id 2>&1 } catch {}
-            throw 'Win32 argv echo child timed out'
-        }
-        $bgEchoProc.WaitForExit()
-        $echoOut = $bgEchoOutTask.Result
-        $echoErr = $bgEchoErrTask.Result
-        if ($bgEchoProc.ExitCode -ne 0) { throw "Win32 argv echo child failed ($($bgEchoProc.ExitCode)): $echoErr" }
-        $gotLines = @($echoOut -split "`r?`n" | Where-Object { $_ -like 'ARG=*' })
-        if ($gotLines.Count -ne $rtArgs.Count) { throw "Expected $($rtArgs.Count) echoed args, got $($gotLines.Count): $echoOut" }
-        for ($i = 0; $i -lt $rtArgs.Count; $i++) {
-            $actual = $gotLines[$i].Substring(4)
-            if ($actual -cne $rtArgs[$i]) { throw "Win32 argv round-trip mismatch at [$i]: expected [$($rtArgs[$i])] got [$actual]" }
-        }
-
-        'Verified Unicode-quote AST safety (CUI/GUI/MSI) and ConvertTo-Win32CommandLine Win32 round-trip'
-    }
-
     Invoke-TestCase -Id 'A3-T2-07' -Name 'Reject UNC (\\ and //), Win32 device (\\?\ and \\.\), and provider paths with INVALID_ARGS' -Body {
         $uncAndDeviceInputs = @(
             '\\127.0.0.1\c$\Windows\System32\whoami.exe',
@@ -461,18 +295,12 @@ try {
         'Extensionless names resolve only to allowlisted types; disallowed extensions and invalid names fail with INVALID_ARGS'
     }
 
-    Invoke-TestCase -Id 'A3-T2-09' -Name 'Reject -ScriptFile -Encoding oem (1206) and non-.ps1 -ScriptFile while preserving CP<OEMCP> reporting and oem child decoding' -Body {
-        $regVal = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -Name 'OEMCP').OEMCP
-        $activeOemCp = 0
-        if (-not [int]::TryParse([string]$regVal, [ref]$activeOemCp) -or $activeOemCp -le 0) {
-            throw "Failed to read valid positive OEMCP from registry, got: '$regVal'"
-        }
-
+    Invoke-TestCase -Id 'A3-T2-09' -Name 'Reject -ScriptFile -Encoding oem (1206), invalid UTF-8 bytes, and non-.ps1 -ScriptFile while retaining oem child decoding' -Body {
         $badUtf8File = Join-Path $tempRoot 'invalid_utf8_oem.ps1'
         $rawBytes = [byte[]](0xD6, 0xD0, 0x0D, 0x0A)
         [System.IO.File]::WriteAllBytes($badUtf8File, $rawBytes)
 
-        $msg = Assert-Throws { Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'auto' } -Pattern ("INVALID_ARGS \(1206\): .*invalid UTF-8 bytes.*for CP$activeOemCp\b") -Because 'invalid UTF-8 in auto mode'
+        $msg = Assert-Throws { Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'auto' } -Pattern 'INVALID_ARGS \(1206\): .*invalid UTF-8 bytes \(save the script as UTF-8 or UTF-16\)\.' -Because 'invalid UTF-8 in auto mode'
 
         $emptyAppData = Join-Path $tempRoot 'empty_appdata_oem'
         New-Item -ItemType Directory -Path $emptyAppData -Force | Out-Null
@@ -505,7 +333,7 @@ try {
             }
         }
 
-        "Rejected -ScriptFile -Encoding oem & non-.ps1 (1206); cited CP$activeOemCp ($msg); retained oem on non-ScriptFile modes"
+        "Rejected -ScriptFile -Encoding oem, non-.ps1, and invalid UTF-8 (1206: $msg); retained oem on non-ScriptFile modes"
     }
 
     Invoke-TestCase -Id 'A3-REPO-03' -Name 'Repo tools\Invoke-Elevated.ps1 rejects UNC/device paths across -FilePath, -ScriptFile, -WorkDir, and non-FileSystem CWD' -Body {
@@ -591,10 +419,6 @@ try {
     Invoke-RegisteredTestCases -Salt 'Test-CliParsingAndSubsystem'
 }
 finally {
-    if ($null -ne $bgEchoProc) {
-        try { if (-not $bgEchoProc.HasExited) { $null = & taskkill.exe /F /T /PID $bgEchoProc.Id 2>&1 } } catch {}
-        try { $bgEchoProc.Dispose() } catch {}
-    }
     Set-Location -LiteralPath $origLocation
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

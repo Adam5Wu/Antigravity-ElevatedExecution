@@ -16,6 +16,8 @@ Runtime file fields:
 | port | integer | Loopback TCP port (1 to 65535). |
 | token | string | 64-character hex Bearer token (`Authorization: Bearer <token>`). |
 | pid | integer | Broker Node.js process ID. |
+| protocolVersion | integer | Broker IPC protocol version (`2`). |
+| version | string or null | Broker sidecar semver string without `v` prefix, or `null`. |
 | startedAt | string | ISO-8601 UTC timestamp. |
 
 Consumers send `POST http://127.0.0.1:<port>/ipc/requests` with `Authorization: Bearer <token>` and UTF-8 JSON content type. Unauthenticated requests drain the body without buffering and return HTTP 401 (`{ ok: false, error: 'unauthorized' }`). Wrong methods on `/ipc/requests` return HTTP 405 (`{ ok: false, error: 'method_not_allowed' }`); unknown paths return HTTP 404 (`{ ok: false, error: 'not_found' }`).

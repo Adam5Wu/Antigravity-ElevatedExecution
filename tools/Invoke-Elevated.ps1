@@ -62,26 +62,6 @@ function Exit-WithOutcome {
     exit $ExitCode
 }
 
-function Escape-PsSingleQuoted {
-    # Doubles every quote character the PowerShell tokenizer treats as a single quote
-    # (ASCII ' plus U+2018..U+201B), so values can never terminate a '...' literal.
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Helper name preserved for backward-compatible tests')]
-    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
-    return [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value)
-}
-
-function ConvertTo-Win32CommandLine {
-    # Joins arguments into one CommandLineToArgvW-compatible string (quotes values that are
-    # empty or contain whitespace/quotes; doubles backslashes preceding a quote).
-    param([string[]]$ArgList = @())
-    $parts = foreach ($a in $ArgList) {
-        $s = [string]$a
-        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { $s }
-        else { '"' + (($s -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
-    }
-    return (@($parts) -join ' ')
-}
-
 function Get-PeSubsystemInfo {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not [System.IO.File]::Exists($Path)) {
@@ -261,83 +241,12 @@ function Resolve-AllowedElevatedTarget {
         }
     }
 
-    # Only report a signer for a cryptographically valid signature; a tampered binary
-    # (HashMismatch / NotTrusted) must never display its original publisher.
-    $publisher = 'Unsigned'
-    try {
-        $sig = Get-AuthenticodeSignature -LiteralPath $resolved
-        if ($sig.Status -eq [System.Management.Automation.SignatureStatus]::Valid -and $sig.SignerCertificate) {
-            $publisher = [string]$sig.SignerCertificate.Subject
-        }
-        elseif ($sig.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned) {
-            $publisher = "Untrusted signature ($($sig.Status))"
-        }
-    }
-    catch { }
-
     return [ordered]@{
         originalPath  = $TargetPath
         canonicalPath = $resolved
         extension     = $ext
         subsystem     = $subsystemTag
-        publisher     = $publisher
     }
-}
-function New-ElevatedWrapperScript {
-    param(
-        [Parameter(Mandatory = $true)]$TargetMeta,
-        [string[]]$ArgList = @()
-    )
-    $qPath = Escape-PsSingleQuoted $TargetMeta.canonicalPath
-    switch ($TargetMeta.subsystem) {
-        'CUI' {
-            if ($ArgList -and $ArgList.Count -gt 0) {
-                $argTokens = ($ArgList | ForEach-Object { "'" + (Escape-PsSingleQuoted $_) + "'" }) -join ' '
-                return "& '$qPath' $argTokens`r`nexit `$LASTEXITCODE"
-            }
-            return "& '$qPath'`r`nexit `$LASTEXITCODE"
-        }
-        { $_ -in @('GUI', 'MSC', 'CPL', 'MSI') } {
-            # Start-Process joins -ArgumentList items with bare spaces, so pass ONE pre-quoted
-            # Win32 command line string to preserve arguments containing spaces or quotes.
-            $exe = $TargetMeta.canonicalPath
-            $argv = @($ArgList)
-            if ($TargetMeta.subsystem -eq 'MSI') {
-                $exe = Join-Path ([System.Environment]::SystemDirectory) 'msiexec.exe'
-                $argv = @('/i', $TargetMeta.canonicalPath) + $argv
-            }
-            $qExe = Escape-PsSingleQuoted $exe
-            $cmdLine = ConvertTo-Win32CommandLine -ArgList $argv
-            if ($cmdLine.Length -gt 0) {
-                return "`$p = Start-Process -FilePath '$qExe' -ArgumentList '$(Escape-PsSingleQuoted $cmdLine)' -Wait -PassThru`r`nexit `$p.ExitCode"
-            }
-            return "`$p = Start-Process -FilePath '$qExe' -Wait -PassThru`r`nexit `$p.ExitCode"
-        }
-        default {
-            throw "INVALID_ARGS (1206): Unsupported subsystem '$($TargetMeta.subsystem)'."
-        }
-    }
-}
-
-function Get-ActiveOemCodePage {
-    $oemCp = 0
-    try {
-        $regVal = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Nls\CodePage', 'OEMCP', $null)
-        if ($null -ne $regVal) {
-            $parsed = 0
-            if ([int]::TryParse(([string]$regVal).Trim(), [ref]$parsed) -and $parsed -gt 0) {
-                $null = [System.Text.Encoding]::GetEncoding($parsed)
-                $oemCp = $parsed
-            }
-        }
-    }
-    catch {
-        $oemCp = 0
-    }
-    if ($oemCp -le 0) {
-        $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
-    }
-    return $oemCp
 }
 
 function Read-ScriptFileStrict {
@@ -362,17 +271,12 @@ function Read-ScriptFileStrict {
     elseif ($EncodingHint -eq 'utf16') {
         $text = [System.Text.Encoding]::Unicode.GetString($bytes)
     }
-    elseif ($EncodingHint -eq 'oem') {
-        $oemCp = Get-ActiveOemCodePage
-        $text = [System.Text.Encoding]::GetEncoding($oemCp).GetString($bytes)
-    }
     else {
         try {
             $text = $strictUtf8.GetString($bytes)
         }
         catch [System.Text.DecoderFallbackException] {
-            $oemCp = Get-ActiveOemCodePage
-            throw "INVALID_ARGS (1206): -ScriptFile '$resolvedPath' contains invalid UTF-8 bytes (use UTF-8 or pass -Encoding oem for CP$oemCp)."
+            throw "INVALID_ARGS (1206): -ScriptFile '$resolvedPath' contains invalid UTF-8 bytes (save the script as UTF-8 or UTF-16)."
         }
     }
 
@@ -442,37 +346,84 @@ function Get-BrokerRuntimeInfo {
         $runtimePath = Join-Path $appDataDir 'sidecar_data\elevated-exec\broker\data\runtime.json'
     }
 
+    $unavailableDiag = 'SIDECAR_UNAVAILABLE (1203): elevated-exec sidecar broker is not running or runtime.json is unavailable.'
     if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
-        return $null
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
     }
 
+    $rt = $null
     try {
         $raw = [System.IO.File]::ReadAllText($runtimePath, (New-Object System.Text.UTF8Encoding($false, $true)))
         $rt = $raw | ConvertFrom-Json
-        if (-not $rt) { return $null }
-        $port = 0
-        $brokerPid = 0
-        if (-not $rt.PSObject.Properties['port'] -or -not [int]::TryParse([string]$rt.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
-            return $null
-        }
-        if (-not $rt.PSObject.Properties['token'] -or [string]::IsNullOrWhiteSpace([string]$rt.token)) {
-            return $null
-        }
-        if (-not $rt.PSObject.Properties['pid'] -or -not [int]::TryParse([string]$rt.pid, [ref]$brokerPid) -or $brokerPid -le 0) {
-            return $null
-        }
-        $proc = Get-Process -Id $brokerPid -ErrorAction SilentlyContinue
-        if (-not $proc) {
-            return $null
-        }
-        return [pscustomobject]@{
-            Port  = $port
-            Token = [string]$rt.token
-            Pid   = $brokerPid
-        }
     }
     catch {
-        return $null
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+
+    if (-not $rt) {
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+
+    $port = 0
+    $brokerPid = 0
+    if (-not $rt.PSObject.Properties['port'] -or -not [int]::TryParse([string]$rt.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+    if (-not $rt.PSObject.Properties['token'] -or [string]::IsNullOrWhiteSpace([string]$rt.token)) {
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+    if (-not $rt.PSObject.Properties['pid'] -or -not [int]::TryParse([string]$rt.pid, [ref]$brokerPid) -or $brokerPid -le 0) {
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+    $proc = Get-Process -Id $brokerPid -ErrorAction SilentlyContinue
+    if (-not $proc) {
+        return [pscustomobject]@{ Ok = $false; Diagnostic = $unavailableDiag }
+    }
+
+    $protocolProp = $rt.PSObject.Properties['protocolVersion']
+    $protocolVersion = $null
+    if ($null -eq $protocolProp -or $null -eq $protocolProp.Value) {
+        $protocolVersion = 1
+    }
+    else {
+        $pvVal = $protocolProp.Value
+        $pvParsed = 0
+        if (($pvVal -is [int] -or $pvVal -is [long] -or $pvVal -is [decimal]) -and
+            [int]::TryParse([string]$pvVal, [ref]$pvParsed) -and
+            $pvParsed -ge 1 -and [decimal]$pvVal -eq [decimal]$pvParsed) {
+            $protocolVersion = $pvParsed
+        }
+    }
+
+    if ($null -eq $protocolVersion) {
+        return [pscustomobject]@{
+            Ok              = $false
+            ProtocolVersion = $null
+            Diagnostic      = 'SIDECAR_UNAVAILABLE (1203): elevated-exec broker reported an invalid IPC protocol version (v2 required). Update or restart the elevated-exec plugin.'
+        }
+    }
+    if ($protocolVersion -lt 2) {
+        return [pscustomobject]@{
+            Ok              = $false
+            ProtocolVersion = $protocolVersion
+            Diagnostic      = "SIDECAR_UNAVAILABLE (1203): elevated-exec broker is running an older IPC protocol (v$protocolVersion; v2 required). Update or restart the elevated-exec plugin."
+        }
+    }
+    if ($protocolVersion -gt 2) {
+        return [pscustomobject]@{
+            Ok              = $false
+            ProtocolVersion = $protocolVersion
+            Diagnostic      = "SIDECAR_UNAVAILABLE (1203): elevated-exec broker is running a newer IPC protocol (v$protocolVersion; v2 expected). Update the calling plugin."
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok              = $true
+        Port            = $port
+        Token           = [string]$rt.token
+        Pid             = $brokerPid
+        ProtocolVersion = $protocolVersion
+        Diagnostic      = ''
     }
 }
 
@@ -540,8 +491,9 @@ catch {
 
 # --- 2. Locate and verify live sidecar broker ---
 $runtime = Get-BrokerRuntimeInfo
-if ($null -eq $runtime) {
-    Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic 'SIDECAR_UNAVAILABLE (1203): elevated-exec sidecar broker is not running or runtime.json is unavailable.'
+if ($null -eq $runtime -or -not $runtime.Ok) {
+    $diag = if ($runtime -and $runtime.Diagnostic) { $runtime.Diagnostic } else { 'SIDECAR_UNAVAILABLE (1203): elevated-exec sidecar broker is not running or runtime.json is unavailable.' }
+    Exit-WithOutcome -Outcome 'SIDECAR_UNAVAILABLE' -ExitCode 1203 -Diagnostic $diag
 }
 
 # --- 3. Serialize payload & POST over .NET 4.8 HttpWebRequest ---

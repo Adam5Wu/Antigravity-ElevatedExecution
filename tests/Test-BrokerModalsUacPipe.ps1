@@ -173,10 +173,17 @@ try {
         if ($engineCs -notmatch 'Interlocked\.Exchange\s*\(\s*ref\s+_uacCompleted\s*,\s*0\s*\)') {
             throw 'BrokerEngine.cs must reset _uacCompleted to 0 in StartRequestInitialPhase'
         }
-        $closeIdx = $engineCs.IndexOf('CloseClick1FormAsync()', [System.StringComparison]::Ordinal)
+        $closeFormIdx = $engineCs.IndexOf('void CloseFormAsync(', [System.StringComparison]::Ordinal)
+        if ($closeFormIdx -lt 0) { throw 'CloseFormAsync() not found in BrokerEngine.cs' }
+        $closeFormSlice = $engineCs.Substring($closeFormIdx, [Math]::Min(400, $engineCs.Length - $closeFormIdx))
+        if ($closeFormSlice -notmatch 'beforeClose\s*\(\s*\)[\s\S]{0,200}\.Close\s*\(\s*\)') {
+            throw 'BrokerEngine.cs CloseFormAsync() must invoke beforeClose() before Close()'
+        }
+
+        $closeIdx = $engineCs.IndexOf('void CloseClick1FormAsync()', [System.StringComparison]::Ordinal)
         if ($closeIdx -lt 0) { throw 'CloseClick1FormAsync() not found in BrokerEngine.cs' }
         $closeSlice = $engineCs.Substring($closeIdx, [Math]::Min(600, $engineCs.Length - $closeIdx))
-        if ($closeSlice -notmatch '\.Hide\s*\(\s*\)' -and $engineCs -notmatch '\.Hide\s*\(\s*\)[\s\S]{0,200}\.Close\s*\(\s*\)') {
+        if ($closeSlice -notmatch 'CloseFormAsync\s*\(\s*f\s*,[\s\S]{0,400}\.Hide\s*\(\s*\)') {
             throw 'BrokerEngine.cs CloseClick1FormAsync() must call Hide() before Close()'
         }
 
@@ -202,6 +209,73 @@ try {
             throw 'Click1Dialog.cs FormClosing must guard DECISION_PROCEED with _uacCompleted == 0'
         }
         'Verified C# compilation, _uacCompleted monotonic guard, Hide()-before-Close(), and uac_approved emission'
+    }
+
+    Invoke-TestCase -Id 'A6-T2-12' -Name 'Type-4 runner_error emits no trailing exit JSONL frame and ERROR_CANCELLED emits a single uac_denied' -Body {
+        $probeScript = @'
+param(
+    [Parameter(Mandatory = $true)][string]$HelperPath,
+    [Parameter(Mandatory = $true)][string]$CacheDir
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. $HelperPath
+Initialize-BrokerHelperTypes -CacheDir $CacheDir
+
+foreach ($item in @(
+    @{ ReqId = 'req-sha'; Payload = 'SHA256_MISMATCH:tampered'; ExpectCode = 1205 },
+    @{ ReqId = 'req-run'; Payload = 'RUNNER_ERROR:boom'; ExpectCode = 1204 }
+)) {
+    $eng = New-BrokerEngine -PreflightResult ([AgentElevation.PreflightResult]::Pass('type4 JSONL check')) -UacExitCode 1223
+    try {
+        $ms = New-Object System.IO.MemoryStream
+        try {
+            $errBytes = [System.Text.Encoding]::UTF8.GetBytes($item.Payload)
+            $ms.WriteByte([byte]4)
+            $ms.Write([BitConverter]::GetBytes([uint32]$errBytes.Length), 0, 4)
+            $ms.Write($errBytes, 0, $errBytes.Length)
+            $ms.Position = 0
+            $rc = $eng.PumpPipeStreamToEof($ms, $item.ReqId, [IntPtr]::Zero)
+            if ($rc -ne $item.ExpectCode) {
+                throw "Expected exit code $($item.ExpectCode) for $($item.ReqId), got $rc"
+            }
+        } finally {
+            $ms.Dispose()
+        }
+    } finally {
+        $eng.Dispose()
+    }
+}
+[AgentElevation.HelperIo]::Flush()
+'@
+        $cacheArg = if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir)) { $ctx.EffectiveCacheDir } else { '' }
+        $res = Invoke-Child -PsText $probeScript -PsArgs @('-HelperPath', $helperPath, '-CacheDir', $cacheArg) -TimeoutMs 25000
+        if ($res.ExitCode -ne 0) {
+            throw "Type-4 JSONL child probe failed (exit=$($res.ExitCode)): $($res.Stderr) $($res.Stdout)"
+        }
+        $lines = @($res.Stdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $events = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
+        $exitEvents = @($events | Where-Object { $_.event -eq 'exit' })
+        if ($exitEvents.Count -ne 0) {
+            throw "Type-4 frame must emit zero trailing exit JSONL lines, got: $($res.Stdout)"
+        }
+        $errEvents = @($events | Where-Object { $_.event -eq 'runner_error' })
+        if ($errEvents.Count -ne 2 -or
+            $errEvents[0].requestId -ne 'req-sha' -or $errEvents[0].code -ne 'SHA256_MISMATCH' -or $errEvents[0].detail -ne 'tampered' -or
+            $errEvents[1].requestId -ne 'req-run' -or $errEvents[1].code -ne 'RUNNER_ERROR' -or $errEvents[1].detail -ne 'boom') {
+            throw "Unexpected runner_error JSONL events: $($res.Stdout)"
+        }
+
+        $uacCs = Get-CommentStrippedText -Path (Join-Path $RepoRoot 'sidecars\broker\helper\UacPipeSession.cs') -StripCComments
+        $uacDeniedMatches = [regex]::Matches($uacCs, 'Emit\s*\(\s*"uac_denied"')
+        if ($uacDeniedMatches.Count -ne 1) {
+            throw "Expected exactly one Emit(""uac_denied"", ...) in UacPipeSession.cs, found $($uacDeniedMatches.Count)"
+        }
+        if ($uacCs -notmatch 'if\s*\(\s*winErr\s*==\s*NativeMethods\.ERROR_CANCELLED\s*\)\s*\{\s*if\s*\(\s*TryClaimTerminal\s*\(\s*\)\s*\)\s*Emit\s*\(\s*"uac_denied"\s*,\s*req\.RequestId\s*\)\s*;\s*\}\s*else\s*\{\s*EmitRunnerError\s*\(') {
+            throw 'UacPipeSession.cs ERROR_CANCELLED branch must guard single uac_denied via TryClaimTerminal() and route non-cancelled errors to EmitRunnerError()'
+        }
+
+        'Verified type-4 runner_error emits zero exit JSONL lines and ERROR_CANCELLED emits single TryClaimTerminal-guarded uac_denied'
     }
 
     Invoke-RegisteredTestCases -Salt 'Test-BrokerModalsUacPipe'
