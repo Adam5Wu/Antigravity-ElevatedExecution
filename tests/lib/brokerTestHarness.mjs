@@ -7,6 +7,27 @@ import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { orderItems, resolveTestOrder } from '../../shared/test/orderGuard.mjs';
+import { buildClassicUiBundle } from '../../shared/js/classicUiBundle.mjs';
+
+const classicUiScriptCache = new Map();
+
+function getClassicUiScript(repoRoot) {
+  const resolvedRoot = path.resolve(repoRoot);
+  let script = classicUiScriptCache.get(resolvedRoot);
+  if (!script) {
+    const appJsPath = path.join(resolvedRoot, 'sidecars', 'broker', 'app.js');
+    const bundle = buildClassicUiBundle({
+      entryPath: appJsPath,
+      allowedRoots: [
+        path.join(resolvedRoot, 'sidecars', 'broker'),
+        path.join(resolvedRoot, 'shared', 'ui'),
+      ],
+    });
+    script = new vm.Script(bundle.code, { filename: appJsPath });
+    classicUiScriptCache.set(resolvedRoot, script);
+  }
+  return script;
+}
 
 export function parseSuiteArgs(argv) {
   const opts = { repoRoot: '', jsonReport: '' };
@@ -555,7 +576,6 @@ export async function createWithBroker(repoRoot) {
 }
 
 export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Timer = false }) {
-  const appJsPath = path.join(repoRoot, 'sidecars', 'broker', 'app.js');
   const elements = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
@@ -801,26 +821,9 @@ export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Time
   };
 
   const vmCtx = vm.createContext(sandbox);
-  const moduleCache = new Map();
-  const resolveModPath = (specifier, referrerPath) => {
-    if (specifier.startsWith('/')) {
-      return path.join(repoRoot, 'sidecars', 'broker', specifier.slice(1));
-    }
-    return path.resolve(path.dirname(referrerPath), specifier);
-  };
-  const loadModule = async (filePath) => {
-    const norm = path.resolve(filePath);
-    if (moduleCache.has(norm)) return moduleCache.get(norm);
-    const src = fs.readFileSync(norm, 'utf8');
-    const mod = new vm.SourceTextModule(src, { context: vmCtx, identifier: norm });
-    moduleCache.set(norm, mod);
-    await mod.link(async (specifier) => loadModule(resolveModPath(specifier, norm)));
-    await mod.evaluate();
-    return mod;
-  };
-
   const start = async () => {
-    await loadModule(appJsPath);
+    const script = getClassicUiScript(repoRoot);
+    script.runInContext(vmCtx);
     await waitStreamReady();
   };
   const pushSnap = async (snap) => {

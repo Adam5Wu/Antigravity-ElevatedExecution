@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 6 (part 1): Win32 pre-flight probing, raw-SID ACL security, hardened pipe SDDL,
-helper DLL cache build/race, tightened --preflight-only negative verdict checks, and SLAs.
+Area 6 (Pre-flight, ACLs & Pipe Security): Win32 session pre-flight probing, raw-SID ACL & path
+security, hardened pipe SDDL, broker_helper.ps1 scope hygiene, and negative runner.json scanner.
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +17,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-pf-acl-' -UseFixedTemp

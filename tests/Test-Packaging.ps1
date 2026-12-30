@@ -16,7 +16,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-pack-'
@@ -130,6 +129,13 @@ try {
         if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or -not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
             throw "Release builder did not emit expected zip or SHA256SUMS.txt in $distOut"
         }
+        $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $zipLeaf = [System.IO.Path]::GetFileName($zipPath)
+        $expectedSumLine = "$zipHash  $zipLeaf"
+        $sumLines = @([System.IO.File]::ReadAllText($sumsPath, $Utf8Strict) -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($sumLines -notcontains $expectedSumLine) {
+            throw "SHA256SUMS.txt mismatch for ${zipLeaf}: expected '$expectedSumLine', got [$($sumLines -join '; ')]"
+        }
 
         $unpackedDir = Join-Path $tempRoot 'rel_unpacked'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -143,6 +149,47 @@ try {
         }
         $pngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter '*.png' -Recurse -File)
         if ($pngs.Count -gt 0) { throw "Release zip unexpectedly included PNG screenshots: $($pngs[0].FullName)" }
+
+        if (-not $ctx.AgyNodePath -or -not (Test-Path -LiteralPath $ctx.AgyNodePath -PathType Leaf)) {
+            throw "Node/agy-node missing: $($ctx.AgyNodePath)"
+        }
+        $smokeMjs = Join-Path $tempRoot 'unpacked_smoke.mjs'
+        $smokeCode = @'
+import { pathToFileURL } from 'node:url';
+const [mainPath, bundleModPath, appJsPath, brokerDir, sharedUiDir] = process.argv.slice(2);
+const mainMod = await import(pathToFileURL(mainPath).href);
+if (typeof mainMod.startBroker !== 'function') {
+  throw new Error('Unpacked main.mjs missing startBroker export');
+}
+const { buildClassicUiBundle } = await import(pathToFileURL(bundleModPath).href);
+const bundle = buildClassicUiBundle({ entryPath: appJsPath, allowedRoots: [brokerDir, sharedUiDir] });
+if (!bundle || typeof bundle.code !== 'string' || bundle.code.length < 100 || !/^[0-9a-f]{12}$/.test(bundle.hash)) {
+  throw new Error('Classic UI bundle smoke check failed');
+}
+process.stdout.write(`UNPACKED_OK:${bundle.hash}:${bundle.files.length}`);
+'@
+        [System.IO.File]::WriteAllText($smokeMjs, $smokeCode, $Utf8NoBom)
+        $smokeArgs = @(
+            $smokeMjs,
+            (Join-Path $unpackedDir 'sidecars\broker\main.mjs'),
+            (Join-Path $unpackedDir 'shared\js\classicUiBundle.mjs'),
+            (Join-Path $unpackedDir 'sidecars\broker\app.js'),
+            (Join-Path $unpackedDir 'sidecars\broker'),
+            (Join-Path $unpackedDir 'shared\ui')
+        )
+        $nl = Resolve-NodeLaunchSpec -NodePath $ctx.AgyNodePath
+        $smokeEnv = @{}
+        foreach ($k in $nl.Env.Keys) { $smokeEnv[$k] = $nl.Env[$k] }
+        $smokeEnv['SIDECAR_SDK_LOADER'] = $null
+        $smokeEnv['NODE_OPTIONS'] = $null
+        $smokeRes = if ($nl.UseCmd) {
+            Invoke-Child -FilePath 'cmd.exe' -RawArguments ('/d /c "' + (Join-ArgLine (@($nl.CmdPath) + $smokeArgs)) + '"') -Env $smokeEnv -TimeoutMs 20000
+        } else {
+            Invoke-Child -FilePath $nl.FilePath -ArgumentList $smokeArgs -Env $smokeEnv -TimeoutMs 20000
+        }
+        if ($smokeRes.ExitCode -ne 0 -or $smokeRes.Stdout.Trim() -notmatch '^UNPACKED_OK:[0-9a-f]{12}:\d+$') {
+            throw "Unpacked main.mjs + classicUiBundle smoke check failed (exit=$($smokeRes.ExitCode)): out=$($smokeRes.Stdout) err=$($smokeRes.Stderr)"
+        }
 
         $isoRegDir = Join-Path $tempRoot 'rel_iso_registered'
         $unpackedReg = Join-Path $unpackedDir 'Register-Plugin.ps1'

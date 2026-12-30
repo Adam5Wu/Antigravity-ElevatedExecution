@@ -4,6 +4,10 @@ Shared process, junction, ACL, Node launch, and helper cache utilities for secur
 #>
 Set-StrictMode -Version Latest
 
+$script:RepoRootForHelpers = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $script:RepoRootForHelpers 'shared\test\TestCliResolvers.ps1')
+. (Join-Path $script:RepoRootForHelpers 'shared\ps\SafeDelete.ps1')
+
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:Utf8Bom = New-Object System.Text.UTF8Encoding($true)
 
@@ -68,27 +72,8 @@ function Get-NodeLaunchSpec {
     param([Parameter(Mandatory = $true)]$Context)
 
     if ($null -eq $Context.NodeLaunchSpec) {
-        $nodePath = $Context.AgyNodePath
-        if ([string]::IsNullOrWhiteSpace($nodePath)) {
-            throw 'Node executable / agy-node.cmd path is empty'
-        }
-        $ext = [System.IO.Path]::GetExtension($nodePath).ToLowerInvariant()
-        $spec = [pscustomobject]@{ FilePath = $nodePath; Env = @{} }
-        if ($ext -in @('.cmd', '.bat') -and [System.IO.File]::Exists($nodePath)) {
-            $cmdText = [System.IO.File]::ReadAllText($nodePath)
-            $envMap = @{}
-            foreach ($m in [regex]::Matches($cmdText, '(?im)^\s*set\s+([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*)')) {
-                $envMap[$m.Groups[1].Value] = $m.Groups[2].Value.Trim()
-            }
-            $exeMatch = [regex]::Match($cmdText, '(?im)^\s*(?:"([^"]+\.exe)"|([^\s"]+\.exe))\s+%\*')
-            if ($exeMatch.Success) {
-                $candidate = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
-                if ([System.IO.File]::Exists($candidate)) {
-                    $spec = [pscustomobject]@{ FilePath = $candidate; Env = $envMap }
-                }
-            }
-        }
-        $Context.NodeLaunchSpec = $spec
+        if ([string]::IsNullOrWhiteSpace($Context.AgyNodePath)) { throw 'Node executable / agy-node.cmd path is empty' }
+        $Context.NodeLaunchSpec = Resolve-NodeLaunchSpec -NodePath $Context.AgyNodePath
     }
     return $Context.NodeLaunchSpec
 }
@@ -102,7 +87,27 @@ function Invoke-NodeScript {
     )
 
     $nl = Get-NodeLaunchSpec -Context $Context
+    if ($nl.UseCmd) {
+        $rawArgs = '/d /c "' + (Join-ArgLine (@($nl.CmdPath) + $ArgumentList)) + '"'
+        return Invoke-Child -FilePath 'cmd.exe' -RawArguments $rawArgs -Env $nl.Env -TimeoutMs $TimeoutMs
+    }
     return Invoke-Child -FilePath $nl.FilePath -ArgumentList $ArgumentList -Env $nl.Env -TimeoutMs $TimeoutMs
+}
+
+function Start-BgNodeScript {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+        [int]$TimeoutMs = 45000
+    )
+
+    $nl = Get-NodeLaunchSpec -Context $Context
+    if ($nl.UseCmd) {
+        $rawArgs = '/d /c "' + (Join-ArgLine (@($nl.CmdPath) + $ArgumentList)) + '"'
+        return Start-BgChild -Context $Context -FilePath 'cmd.exe' -RawArguments $rawArgs -Env $nl.Env -TimeoutMs $TimeoutMs
+    }
+    return Start-BgChild -Context $Context -FilePath $nl.FilePath -ArgumentList $ArgumentList -Env $nl.Env -TimeoutMs $TimeoutMs
 }
 
 function Start-BgChild {
@@ -336,17 +341,16 @@ function Clear-SecurityTestContext {
         }
     }
     if ($Context.TempRoot -and (Test-Path -LiteralPath $Context.TempRoot)) {
-        if (Get-Command Remove-DirectoryTreeNoFollow -ErrorAction SilentlyContinue) {
-            Remove-DirectoryTreeNoFollow -Path $Context.TempRoot
-        }
-        Remove-Item -LiteralPath $Context.TempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-DirectoryReparseSafe -Path $Context.TempRoot
     }
 }
 
 Export-ModuleMember -Function @(
     'New-SecurityTestContext',
+    'Resolve-NodeLaunchSpec',
     'Get-NodeLaunchSpec',
     'Invoke-NodeScript',
+    'Start-BgNodeScript',
     'Start-BgChild',
     'Wait-BgChild',
     'New-TestJunction',

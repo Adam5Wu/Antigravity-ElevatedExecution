@@ -795,9 +795,12 @@ runCase('A5-UI-01', 'Side Pane UI renders neutral ScriptText callerPlugin attrib
   }
 });
 
-runCase('A5-UI-02', 'Header #panel-version renders v2.0.0 and uac_approved updates #uac-hint while preserving AWAITING_UAC and #btn-cancel', async () => {
+runCase('A5-UI-02', 'Header #panel-version renders manifest version and uac_approved updates #uac-hint while preserving AWAITING_UAC and #btn-cancel', async () => {
   const pkgVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'sidecars', 'broker', 'package.json'), 'utf8')).version;
-  assert.equal(pkgVer, '2.0.0');
+  const pluginVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'plugin.json'), 'utf8')).version;
+  assert.match(pkgVer, /^\d+\.\d+\.\d+/);
+  assert.equal(pkgVer, pluginVer);
+  const expectedVerTag = `v${pkgVer}`;
 
   // 1. Sandbox DOM: uacApproved false -> true transitions #uac-hint without altering AWAITING_UAC badge or #btn-cancel
   const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };
@@ -835,7 +838,7 @@ runCase('A5-UI-02', 'Header #panel-version renders v2.0.0 and uac_approved updat
     sb.closeLoop();
   }
 
-  // 2. Real broker: GET / injects #panel-version v2.0.0 and uac_approved helper event updates snapshot.uacApproved
+  // 2. Real broker: GET / injects #panel-version matching manifest and uac_approved helper event updates snapshot.uacApproved
   const baseTransport = createFakeHelperTransport({});
   let emitUacApproved = null;
   const wrappedTransport = {
@@ -856,7 +859,9 @@ runCase('A5-UI-02', 'Header #panel-version renders v2.0.0 and uac_approved updat
     const htmlRes = await fetch(`http://127.0.0.1:${broker.webPort}/`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.match(html, /<span\b[^>]*\bid="panel-version"[^>]*>v2\.0\.0<\/span>/);
+    assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace <!--SIDECAR_VERSION-->');
+    const escapedVer = expectedVerTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(html, new RegExp(`<span\\b[^>]*\\bid="panel-version"[^>]*>${escapedVer}<\\/span>`));
 
     const sse = await openSse('AWAIT_UAC_HANG broker uac_approved check');
     const st1 = await watchStream(0, (sr) => sr.state.activeJob?.click1Shown === true);
@@ -870,7 +875,7 @@ runCase('A5-UI-02', 'Header #panel-version renders v2.0.0 and uac_approved updat
     assert.equal(stApproved.state.activeJob.state, 'AWAITING_UAC');
     await postUi('/api/action', { action: 'cancel', requestId: rid });
     await sse.textPromise;
-    return 'Verified #panel-version v2.0.0 and uac_approved -> #uac-hint update while keeping AWAITING_UAC and #btn-cancel';
+    return `Verified #panel-version ${expectedVerTag} and uac_approved -> #uac-hint update while keeping AWAITING_UAC and #btn-cancel`;
   });
 });
 

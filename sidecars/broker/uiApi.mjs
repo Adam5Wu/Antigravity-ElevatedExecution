@@ -1,13 +1,10 @@
 import path from 'node:path';
-import { Response } from 'sidecar_sdk';
 import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
 import { HttpError, writeAtomic } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
 
 const MAX_STREAM_WAIT_MS = 15000;
 const DEFAULT_STREAM_WAIT_MS = 12000;
-
-const fail = (status, error, code = null) => jsonError(Response, error, status, { code });
 
 function serializeJob(job, { output = false, afterChunkSeq = null, includeScript = false } = {}) {
   if (!job) return null;
@@ -39,12 +36,16 @@ function serializeJob(job, { output = false, afterChunkSeq = null, includeScript
 }
 
 // Registers the SidecarApp routes: static UI, /api/state, /api/stream (long poll), /api/action.
-export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath }) {
+export function registerUiApi(app, { jobs, audit, reminder, config, configPath, bus, openArchiveDir, webRoot, logoPath, ResponseCtor }) {
+  if (typeof ResponseCtor !== 'function') {
+    throw new TypeError('registerUiApi requires a ResponseCtor constructor.');
+  }
+  const fail = (status, error, code = null) => jsonError(ResponseCtor, error, status, { code });
   const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
   registerClassicUiRoutes(app, {
     webRoot,
     sharedUiDir,
-    ResponseCtor: Response,
+    ResponseCtor,
     logoPath,
   });
 

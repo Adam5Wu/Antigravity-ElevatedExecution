@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 2 (part 2): non-elevated installer payload & helper EXE deployment, 3-way multi-file
-hash parity, Register-Plugin Mirror-PluginFiles bundling, and standalone release zip verification.
+Area 2 (Installer Deployment): non-elevated Install-RunnerPayload and Install-HelperExecutable
+deployment, precompiled DLL/EXE verification, and Register-Plugin helper/*.cs bundling.
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-pkg-'

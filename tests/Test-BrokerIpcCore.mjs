@@ -180,6 +180,9 @@ runCase('A5-T1-05', 'Real startBroker SidecarApp GET static routes + POST /api/s
       const r = await fetch(`http://127.0.0.1:${broker.webPort}${p}`);
       assert.equal(r.status, 200, `GET ${p} returned ${r.status}`);
       assert.equal((r.headers.get('content-type') || '').includes('application/json'), false, `GET ${p} must not return JSON`);
+      if (p === '/' || p === '/styles.css' || p === '/app.js') {
+        assert.equal(r.headers.get('cache-control'), 'no-store', `GET ${p} must return Cache-Control: no-store`);
+      }
       if (p === '/') {
         const html = await r.text();
         assert.match(html, /<script\b[^>]*\bsrc="\/app\.js\?v=[0-9a-f]{12}"/i, 'GET / must serve classic stamped /app.js?v=<12-hex>');

@@ -1,8 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 6 (Queue Reminder & UAC Pipe Modals): ReminderForm 96/144 DPI STA layout,
-SW_HIDE modal visibility under Node.js, Helper EXE --interactive modal visibility,
-and UacPipeSession frame / fail-closed EOF handling.
+Area 6 (Helper EXE Modal Visibility): AgentElevation.Helper.<sha16>.exe --interactive
+ReminderForm visibility under Node.js windowsHide:true.
 #>
 [CmdletBinding()]
 param(
@@ -18,7 +17,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-modals-exevis-'
@@ -112,8 +110,7 @@ child.on('close', code => {
 });
 '@
         [System.IO.File]::WriteAllText($driverMjs, $driverJs, $Utf8NoBom)
-        $nl = Get-NodeLaunchSpec -Context $ctx
-        $script:BgA6Repo08 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $helperExe, $probeWinPs, $probeWinCsFile) -Env $nl.Env -TimeoutMs 45000
+        $script:BgA6Repo08 = Start-BgNodeScript -Context $ctx -ArgumentList @($driverMjs, $helperExe, $probeWinPs, $probeWinCsFile) -TimeoutMs 45000
     }
     Start-BgA6Repo08
     Invoke-TestCase -Id 'A6-REPO-08' -Name 'Repo AgentElevation.Helper.<sha16>.exe --interactive modal visibility (WS_VISIBLE + WS_EX_TOPMOST) under Node windowsHide:true' -Body {

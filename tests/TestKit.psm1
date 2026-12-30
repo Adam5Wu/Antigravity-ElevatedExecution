@@ -9,6 +9,8 @@ runner (Invoke-Child), a loader for functions of scripts that cannot be dot-sour
 #>
 Set-StrictMode -Version Latest
 
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\test\TestCliResolvers.ps1')
+
 $script:Results = New-Object 'System.Collections.Generic.List[object]'
 $script:RegisteredCases = New-Object 'System.Collections.Generic.List[object]'
 $script:SkipMarker = '__TESTKIT_SKIP__:'
@@ -159,12 +161,7 @@ function Complete-TestModule {
 function Join-ArgLine {
     <# Quotes arguments into one CommandLineToArgvW-compatible command line. #>
     param([string[]]$ArgList = @())
-    $parts = foreach ($a in $ArgList) {
-        $s = [string]$a
-        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { $s }
-        else { '"' + (($s -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
-    }
-    return (@($parts) -join ' ')
+    return (Join-NativeCommandArgs -Arguments $ArgList)
 }
 
 function New-ChildStartInfo {

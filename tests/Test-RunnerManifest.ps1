@@ -16,7 +16,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-runner-'
@@ -64,8 +63,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
 "@
         $nodeFile = Join-Path $tempRoot 'freeze.mjs'
         [System.IO.File]::WriteAllText($nodeFile, $nodeScript, $Utf8NoBom)
-        $nl = Get-NodeLaunchSpec -Context $ctx
-        $h = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($nodeFile) -Env $nl.Env -TimeoutMs 25000
+        $h = Start-BgNodeScript -Context $ctx -ArgumentList @($nodeFile) -TimeoutMs 25000
         $script:BgA2T102 = [pscustomobject]@{ MissingNode = $false; Handle = $h; Work = $work; ManifestPath = $manifestPath }
     }
 

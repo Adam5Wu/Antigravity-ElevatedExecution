@@ -1,8 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 6 (Queue Reminder & UAC Pipe Modals): ReminderForm 96/144 DPI STA layout,
-SW_HIDE modal visibility under Node.js, Helper EXE --interactive modal visibility,
-and UacPipeSession frame / fail-closed EOF handling.
+Area 6 (UAC Pipe & Frame Modals): UacPipeSession frame / fail-closed EOF handling,
+_uacCompleted / Hide-before-Close C# contracts, and type-4 runner_error JSONL emission.
 #>
 [CmdletBinding()]
 param(
@@ -18,7 +17,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-modals-uac-'
@@ -155,7 +153,7 @@ try {
         "UacPipeSession fail-closed EOF verified ($($outcomes -join ', '))"
     }
 
-    Invoke-TestCase -Id 'A6-T2-11' -Name 'C# compilation and _uacCompleted / Hide-before-Close / uac_approved contracts' -Body {
+    Invoke-TestCase -Id 'A6-T2-13' -Name 'C# compilation and _uacCompleted / Hide-before-Close / uac_approved contracts' -Body {
         $flags = [System.Reflection.BindingFlags]'NonPublic,Instance'
         $uacCompletedField = [AgentElevation.BrokerEngine].GetField('_uacCompleted', $flags)
         if ($null -eq $uacCompletedField -or $uacCompletedField.FieldType -ne [int]) {
@@ -215,7 +213,7 @@ try {
         $probeScript = @'
 param(
     [Parameter(Mandatory = $true)][string]$HelperPath,
-    [Parameter(Mandatory = $true)][string]$CacheDir
+    [string]$CacheDir = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

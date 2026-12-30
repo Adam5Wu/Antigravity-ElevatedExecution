@@ -3,7 +3,7 @@
 Master Orchestrator for the Antigravity-ElevatedExecution Programmatic Non-Elevated Verification Suite.
 Runs focused sub-suites via shared/test/TestRunnerCore.ps1 against PowerShell 5.1 and Node ESM modules.
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RepoRoot,
     [string]$AgyNodePath = '',
@@ -30,10 +30,7 @@ if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
-. (Join-Path $RepoRoot 'shared\ps\TestRamScratch.ps1')
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
-. (Join-Path $RepoRoot 'shared\test\TestOrder.ps1')
-. (Join-Path $RepoRoot 'shared\test\TestPerfBudget.ps1')
+. (Join-Path $RepoRoot 'shared\ps\SafeDelete.ps1')
 . (Join-Path $RepoRoot 'shared\test\TestRunnerCore.ps1')
 
 function Invoke-WarmTestCache {
@@ -111,7 +108,7 @@ function Invoke-WarmTestCache {
     }
 }
 
-$prevAgyNodeCmd = [Environment]::GetEnvironmentVariable('AGY_NODE_CMD', 'Process')
+$prevAgyNodePath = [Environment]::GetEnvironmentVariable('AGY_NODE_PATH', 'Process')
 $prevTestCacheEnv = [Environment]::GetEnvironmentVariable('AE_TEST_CACHE_DIR', 'Process')
 $prevSlaMs = [Environment]::GetEnvironmentVariable('AE_EXE_PREFLIGHT_SLA_MS', 'Process')
 $prevParallelSla = [Environment]::GetEnvironmentVariable('AE_PARALLEL_SLA', 'Process')
@@ -147,13 +144,13 @@ try {
         if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
             throw "AgyNodePath file does not exist: $AgyNodePath"
         }
-        [Environment]::SetEnvironmentVariable('AGY_NODE_CMD', $AgyNodePath, 'Process')
+        [Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $AgyNodePath, 'Process')
     }
     $effAgyNodePath = Resolve-AgyNodeCommand -AllowSystemNodeFallback
 
     $suiteSpecs = @(
         @{ Name = 'Test-InstallerAndPackaging.ps1';    Group = 'packaging';   Weight = 60;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
-        @{ Name = 'Test-EncodingAndSyntax.ps1';        Group = 'lint';        Weight = 55;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
+        @{ Name = 'Test-EncodingAndSyntax.ps1';        Group = 'static';      Weight = 55;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-CliParsingAndSubsystem.ps1';   Group = 'cli';         Weight = 58;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-CliIpcInvocation.ps1';         Group = 'cli';         Weight = 54;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-CliIpcNegative.ps1';           Group = 'cli';         Weight = 46;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
@@ -172,7 +169,7 @@ try {
         @{ Name = 'Test-BrokerBootCache.mjs';          Group = 'broker';      Weight = 76;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerExeFastPath.mjs';        Group = 'broker';      Weight = 72;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerUi.mjs';                 Group = 'ui';          Weight = 30;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
-        @{ Name = 'Test-BrowserUi.mjs';                Group = 'browser';     Weight = 40;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $true;  SerialOnly = (-not $Sequential); IsolatedProcess = $false }
+        @{ Name = 'Test-BrowserUi.mjs';                Group = 'browser';     Weight = 40;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $true;  SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerIpcCore.mjs';            Group = 'ipc';         Weight = 66;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerIpcAuthAndQueue.mjs';    Group = 'ipc';         Weight = 64;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerIpcAttribution.mjs';     Group = 'ipc';         Weight = 56;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
@@ -191,16 +188,13 @@ try {
         'Test-BrokerAuditAndCache'      = @('Test-BrokerAuditAndCache.mjs', 'Test-BrokerBootCache.mjs', 'Test-BrokerExeFastPath.mjs')
         'Test-BrokerIpcCore'            = @('Test-BrokerIpcCore.mjs', 'Test-BrokerIpcAuthAndQueue.mjs')
         'Test-BrokerIpcAttribution'     = @('Test-BrokerIpcAttribution.mjs', 'Test-BrokerIpcScriptFileAttr.mjs')
+        'BrowserUi'                     = @('Test-BrowserUi.mjs')
     }
     $resolvedOnly = @()
     if ($Only -and $Only.Count -gt 0) {
         $expanded = New-Object 'System.Collections.Generic.List[string]'
         foreach ($item in $Only) {
             foreach ($tok in ($item -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-                if ($aliasMap.ContainsKey($tok)) {
-                    foreach ($at in $aliasMap[$tok]) { [void]$expanded.Add($at) }
-                    continue
-                }
                 $exactOrStem = @($suiteSpecs | Where-Object {
                     $_.Name -ieq $tok -or
                     [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -ieq $tok -or
@@ -237,10 +231,6 @@ try {
             throw "Missing test module: $fullPath"
         }
         $isMjs = $sp.Name -like '*.mjs'
-        $nodeArgs = @()
-        if ($sp.Name -eq 'Test-BrokerUi.mjs') {
-            $nodeArgs = @('--experimental-vm-modules', '--no-warnings')
-        }
         $suites.Add([pscustomobject]@{
             Name              = $sp.Name
             Path              = $fullPath
@@ -251,13 +241,13 @@ try {
             IsolatedProcess   = [bool]$sp.IsolatedProcess
             Weight            = [double]$sp.Weight
             TimeoutMs         = 240000
-            NodeArgs          = $nodeArgs
             UseSidecarLoader  = $isMjs
             OmitNodeTestFlag  = $isMjs
             RequiresBrowser   = [bool]$sp.RequiresBrowser
             ForwardCiOnly     = [bool]$sp.ForwardCiOnly
             UsesCache         = [bool]$sp.UsesCache
             UsesAgyNode       = [bool]$sp.UsesAgyNode
+            UsesNode          = [bool]$sp.UsesAgyNode
             Arguments         = @()
             ReportFile        = ''
         }) | Out-Null
@@ -313,7 +303,7 @@ try {
                 $allResults.Add($r) | Out-Null
             }
         }
-        $skippedVal = if ($modData -and $modData.summary.PSObject.Properties['skipped']) { [int]$modData.summary.skipped } else { 0 }
+        $skippedVal = if ($modData -and $modData.summary.PSObject.Properties['skipped']) { [int]$modData.summary.skipped } elseif ($null -eq $modData -and $row.Status -eq 'SKIP') { 1 } else { 0 }
         $failedVal = if ($modData) { [int]$modData.summary.failed } elseif ($row.Status -eq 'SKIP') { 0 } else { 1 }
         $passedVal = if ($modData) { [int]$modData.summary.passed } else { 0 }
         $totalVal = if ($modData) { [int]$modData.summary.total } else { 0 }
@@ -367,8 +357,8 @@ try {
     $totalTests = $allResults.Count
     $totalPassed = @($allResults | Where-Object { $_.status -eq 'PASS' }).Count
     $totalFailed = @($allResults | Where-Object { $_.status -eq 'FAIL' }).Count
-    $totalSkipped = @($allResults | Where-Object { $_.status -eq 'SKIP' }).Count
-    $badModules = @($moduleStatuses | Where-Object { $_.exitCode -ne 0 -or $_.failed -gt 0 })
+    $totalSkipped = @($allResults | Where-Object { $_.status -eq 'SKIP' }).Count + @($moduleStatuses | Where-Object { $_.status -eq 'SKIP' -and $_.total -eq 0 }).Count
+    $badModules = @($moduleStatuses | Where-Object { $_.exitCode -ne 0 -or $_.failed -gt 0 -or ($_.status -ne 'SKIP' -and $_.total -eq 0 -and $_.skipped -eq 0) })
     $perfSummary = $matrix.Summary
 
     if (-not $QuietPass -or $totalFailed -gt 0 -or $badModules.Count -gt 0) {
@@ -394,36 +384,39 @@ try {
         if ($reportDir -and -not (Test-Path -LiteralPath $reportDir)) {
             New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
         }
-        $fullReport = [pscustomobject]@{
-            repoRoot       = $RepoRoot
-            psVersion      = $PSVersionTable.PSVersion.ToString()
-            elapsedMs      = [int][Math]::Round($perfSummary.TotalElapsedSeconds * 1000.0)
-            budgetBreached = $perfSummary.BudgetBreached
-            orderMode      = $perfSummary.OrderMode
-            orderSeed      = $perfSummary.OrderSeed
-            totals         = [pscustomobject]@{ total = $totalTests; passed = $totalPassed; failed = $totalFailed; skipped = $totalSkipped }
-            byArea         = $areaSummary
-            byTier         = $tierSummary
-            modules        = $moduleStatuses
-            results        = $allResults
+        # Additive-superset JSON report (dual granularity):
+        #   - 14 suite-level keys copied from $perfSummary.JsonPayload (totalPassed/totalFailed/totalSkipped/suites, perf budget, order)
+        #   - 8 EE case-level keys appended below (repoRoot, psVersion, elapsedMs, totals, byArea, byTier, modules, results)
+        # Note: WinPS 5.1 OrderedDictionary has no .Clone(), so keys are copied explicitly into a new [ordered]@{}.
+        $fullReport = [ordered]@{}
+        foreach ($k in $perfSummary.JsonPayload.Keys) {
+            $fullReport[$k] = $perfSummary.JsonPayload[$k]
         }
+        $fullReport['repoRoot']  = $RepoRoot
+        $fullReport['psVersion'] = $PSVersionTable.PSVersion.ToString()
+        $fullReport['elapsedMs'] = [int][Math]::Round($perfSummary.TotalElapsedSeconds * 1000.0)
+        $fullReport['totals']    = [pscustomobject]@{ total = $totalTests; passed = $totalPassed; failed = $totalFailed; skipped = $totalSkipped }
+        $fullReport['byArea']    = $areaSummary
+        $fullReport['byTier']    = $tierSummary
+        $fullReport['modules']   = $moduleStatuses
+        $fullReport['results']   = $allResults
         $utf8NoBomOut = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($JsonReport, ($fullReport | ConvertTo-Json -Depth 7), $utf8NoBomOut)
         if (-not $QuietPass) { Write-Host "Wrote JSON report: $JsonReport" }
     }
 
-    if ($totalFailed -gt 0 -or $badModules.Count -gt 0 -or $totalTests -eq 0) {
+    if ($totalFailed -gt 0 -or $badModules.Count -gt 0 -or ($totalTests -eq 0 -and $totalSkipped -eq 0)) {
         exit 1
     }
     exit 0
 } finally {
-    [Environment]::SetEnvironmentVariable('AGY_NODE_CMD', $prevAgyNodeCmd, 'Process')
+    [Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $prevAgyNodePath, 'Process')
     [Environment]::SetEnvironmentVariable('AE_TEST_CACHE_DIR', $prevTestCacheEnv, 'Process')
     [Environment]::SetEnvironmentVariable('AE_EXE_PREFLIGHT_SLA_MS', $prevSlaMs, 'Process')
     [Environment]::SetEnvironmentVariable('AE_PARALLEL_SLA', $prevParallelSla, 'Process')
     foreach ($d in @($tempReportDir, $testCacheDir)) {
         if ($d -and (Test-Path -LiteralPath $d)) {
-            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+            try { Remove-DirectoryReparseSafe -Path $d } catch {}
         }
     }
 }

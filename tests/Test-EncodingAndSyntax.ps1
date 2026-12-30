@@ -6,7 +6,7 @@ plus negative fixtures proving the validator catches each class of defect.
 [CmdletBinding()]
 param(
     [string]$RepoRoot,
-    [string]$AgyNodePath = (Join-Path $env:APPDATA 'Antigravity\bin\agy-node.cmd'),
+    [string]$AgyNodePath = '',
     [string]$JsonReport
 )
 
@@ -15,72 +15,14 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 . (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
-if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
+if ([string]::IsNullOrWhiteSpace($AgyNodePath) -or -not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
     if (-not [string]::IsNullOrWhiteSpace($resolvedNode)) { $AgyNodePath = $resolvedNode }
 }
 
 $binaryExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.dll', '.exe')
-
-function Invoke-NodeCommand {
-    param(
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [string]$StdIn = $null,
-        [int]$TimeoutMs = 30000
-    )
-    $spec = Resolve-NodeLaunchSpec -NodePath $AgyNodePath
-    $invokeParams = @{
-        TimeoutMs = $TimeoutMs
-    }
-    if ($spec.Env.Count -gt 0) {
-        $invokeParams.Env = $spec.Env
-    }
-    if ($null -ne $StdIn) {
-        $invokeParams.StdIn = $StdIn
-    }
-    if ($spec.UseCmd) {
-        $invokeParams.FilePath = 'cmd.exe'
-        $invokeParams.RawArguments = '/d /c "' + (Join-ArgLine (@($spec.CmdPath) + $Arguments)) + '"'
-    } else {
-        $invokeParams.FilePath = $spec.FilePath
-        $invokeParams.ArgumentList = $Arguments
-    }
-    return Invoke-Child @invokeParams
-}
-
-function Test-FileEncodingAndSyntax {
-    <# .ps1/.psm1/.cs => UTF-8 BOM (PS files parse); other text => no BOM + strict UTF-8; .json parses; .mjs/.js node --check. #>
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [switch]$SkipNodeCheck
-    )
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $hasBom = Test-HasBom $bytes
-    $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
-    $isPs = $ext -in @('.ps1', '.psm1', '.psd1')
-    $requiresBom = $isPs -or ($ext -eq '.cs')
-    if ($requiresBom -and -not $hasBom) { throw "Missing required UTF-8 BOM (EF BB BF): $Path" }
-    if (-not $requiresBom -and $hasBom) { throw "Unexpected UTF-8 BOM (EF BB BF) found: $Path" }
-    $offset = if ($hasBom) { 3 } else { 0 }
-    try { $text = $Utf8Strict.GetString($bytes, $offset, $bytes.Length - $offset) }
-    catch { throw "Invalid UTF-8 in ${Path}: $($_.Exception.Message)" }
-
-    if ($isPs) {
-        $tokens = $null; $errs = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
-        if ($errs -and $errs.Count -gt 0) {
-            throw "PS 5.1 syntax error(s) in ${Path}: $(($errs | ForEach-Object { "L$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; ')"
-        }
-    }
-    elseif ($ext -eq '.json') {
-        try { $null = $text | ConvertFrom-Json -ErrorAction Stop }
-        catch { throw "Invalid JSON in ${Path}: $($_.Exception.Message)" }
-    }
-    elseif (-not $SkipNodeCheck -and ($ext -in @('.mjs', '.js'))) {
-        $r = Invoke-NodeCommand -Arguments @('--check', $Path) -TimeoutMs 30000
-        if ($r.ExitCode -ne 0) { throw "Node --check failed for ${Path} (exit $($r.ExitCode)): $($r.Stderr) $($r.Stdout)" }
-    }
-}
+$docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
+$docsGateEnv = if (-not [string]::IsNullOrWhiteSpace($AgyNodePath)) { @{ AGY_NODE_PATH = $AgyNodePath } } else { @{} }
 
 function Get-RepoTextFiles {
     $prevEap = $ErrorActionPreference
@@ -115,7 +57,6 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide encoding, syntax, manifest par
     $helperCsFiles = @($files | Where-Object { $_ -like (Join-Path $RepoRoot 'sidecars\broker\helper\*.cs') })
     if ($helperCsFiles.Count -lt 9) { throw "Expected all 9 helper/*.cs files in Get-RepoTextFiles, found $($helperCsFiles.Count)" }
 
-    $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
     if (-not [System.IO.File]::Exists($docsGate)) {
         throw "Required shared Invoke-RepoEncodingAndDocsCheck.ps1 not found: $docsGate"
     }
@@ -125,7 +66,7 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide encoding, syntax, manifest par
         '-ExtraBomExtensions', '.cs',
         '-RequirePluginManifest',
         '-RequireReadmeSkeleton'
-    ) -TimeoutMs 30000
+    ) -Env $docsGateEnv -TimeoutMs 30000
     if ($gateRes.ExitCode -ne 0) {
         throw "Invoke-RepoEncodingAndDocsCheck failed (exit=$($gateRes.ExitCode)): $($gateRes.Stdout) $($gateRes.Stderr)"
     }
@@ -162,25 +103,46 @@ Invoke-TestCase -Id 'A1-REPO-02' -Name 'Repo plugin.json, sidecar.json, and pack
     'Verified plugin.json, sidecar.json, and package.json schemas'
 }
 
-    Invoke-TestCase -Id 'A1-T2-01' -Name 'Validator rejects missing/unwanted BOM, PS/JSON/ESM syntax errors, and invalid UTF-8' -Body {
+    Invoke-TestCase -Id 'A1-T2-01' -Name 'Shared Invoke-RepoEncodingAndDocsCheck rejects missing/unwanted BOM, PS/JSON/ESM syntax errors, invalid UTF-8, and forbidden doc tokens' -Body {
+        if (-not [System.IO.File]::Exists($docsGate)) {
+            throw "Required shared Invoke-RepoEncodingAndDocsCheck.ps1 not found: $docsGate"
+        }
+        $badDir = Join-Path $tempRoot 'neg_fixtures'
+        New-Item -ItemType Directory -Path $badDir -Force | Out-Null
+        $forbiddenToken = 'FORBIDDEN_DOC_TOKEN_XYZ'
         $fixtures = @(
-            @{ Name = 'nobom.ps1'; Bom = $false; Text = "Write-Output 'ok'`r`n"; Expect = 'Missing required UTF-8 BOM' },
-            @{ Name = 'nobom.cs'; Bom = $false; Text = "public class C {}`r`n"; Expect = 'Missing required UTF-8 BOM' },
-            @{ Name = 'broken.ps1'; Bom = $true; Text = "function broken { if (`$true) { 'x'`r`n"; Expect = 'syntax error' },
-            @{ Name = 'bom.json'; Bom = $true; Text = '{"ok":true}'; Expect = 'Unexpected UTF-8 BOM' },
-            @{ Name = 'bom.mjs'; Bom = $true; Text = 'export const ok = true;'; Expect = 'Unexpected UTF-8 BOM' },
-            @{ Name = 'comma.json'; Bom = $false; Text = '{"a":1,}'; Expect = 'Invalid JSON' },
-            @{ Name = 'broken.mjs'; Bom = $false; Text = "export const x = ;`n"; Expect = 'Node --check failed' },
-            @{ Name = 'cp936.md'; Bytes = [byte[]](0xD6, 0xD0, 0xCE, 0xC4); Expect = 'Invalid UTF-8' },
-            @{ Name = 'utf16.css'; Bytes = [byte[]](0xFF, 0xFE, 0x41, 0x00); Expect = 'Invalid UTF-8' }
+            @{ Name = 'nobom.ps1'; Bom = $false; Text = "Write-Output 'ok'`r`n"; Expect = 'nobom\.ps1: expected UTF-8 BOM' },
+            @{ Name = 'nobom.cs'; Bom = $false; Text = "public class C {}`r`n"; Expect = 'nobom\.cs: expected UTF-8 BOM' },
+            @{ Name = 'broken.ps1'; Bom = $true; Text = "function broken { if (`$true) { 'x'`r`n"; Expect = 'broken\.ps1:1:' },
+            @{ Name = 'bom.json'; Bom = $true; Text = '{"ok":true}'; Expect = 'bom\.json: unexpected UTF-8 BOM' },
+            @{ Name = 'bom.mjs'; Bom = $true; Text = 'export const ok = true;'; Expect = 'bom\.mjs: unexpected UTF-8 BOM' },
+            @{ Name = 'comma.json'; Bom = $false; Text = '{"a":1,}'; Expect = 'comma\.json:' },
+            @{ Name = 'broken.mjs'; Bom = $false; Text = "export const x = ;`n"; Expect = 'node --check failed for .*broken\.mjs' },
+            @{ Name = 'cp936.md'; Bytes = [byte[]](0xD6, 0xD0, 0xCE, 0xC4); Expect = 'cp936\.md:' },
+            @{ Name = 'utf16.css'; Bytes = [byte[]](0xFF, 0xFE, 0x41, 0x00); Expect = 'utf16\.css:' },
+            @{ Name = 'forbidden.md'; Bom = $false; Text = "# Doc`n`nContains $forbiddenToken here.`n"; Expect = "forbidden\.md: contains forbidden token '$forbiddenToken'" }
         )
         foreach ($fx in $fixtures) {
-            $fp = Join-Path $tempRoot $fx.Name
+            $fp = Join-Path $badDir $fx.Name
             if ($fx.ContainsKey('Bytes')) { [System.IO.File]::WriteAllBytes($fp, $fx.Bytes) }
             else { [System.IO.File]::WriteAllText($fp, $fx.Text, (New-Object System.Text.UTF8Encoding($fx.Bom))) }
-            $null = Assert-Throws { Test-FileEncodingAndSyntax -Path $fp } -Pattern $fx.Expect -Because $fx.Name
         }
-        "Rejected all $($fixtures.Count) defective fixtures with the expected reason"
+        $negRes = Invoke-Child -PsFile $docsGate -PsArgs @(
+            '-RepoRoot', $badDir,
+            '-ExtraBomExtensions', '.cs',
+            '-ExtraForbiddenDocTokens', $forbiddenToken,
+            '-SkipPythonCheck'
+        ) -Env $docsGateEnv -TimeoutMs 30000
+        if ($negRes.ExitCode -eq 0) {
+            throw "Expected Invoke-RepoEncodingAndDocsCheck to fail on defective fixtures, but exit code was 0. Output: $($negRes.Stdout)"
+        }
+        $combined = "$($negRes.Stdout)`n$($negRes.Stderr)"
+        foreach ($fx in $fixtures) {
+            if ($combined -notmatch $fx.Expect) {
+                throw "Expected failure pattern /$($fx.Expect)/ for $($fx.Name) not found in output:`n$combined"
+            }
+        }
+        "Rejected all $($fixtures.Count) defective fixtures via Invoke-RepoEncodingAndDocsCheck"
     }
 
     Invoke-TestCase -Id 'A1-T2-02' -Name 'BOM-less UTF-8 .ps1 with zh-CN literals mis-parses under PS 5.1 (ACP 936), BOM copy parses' -Body {

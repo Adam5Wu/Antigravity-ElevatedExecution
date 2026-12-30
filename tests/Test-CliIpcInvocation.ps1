@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 3 (part 2): Opaque-box CLI (tools\Invoke-Elevated.ps1) IPC v2 invocations,
-negative CLI rejections, UNC/device/HKLM-CWD path rejections, and broker HTTP error mapping.
+Area 3 (CLI IPC v2 Invocations): Opaque-box tools\Invoke-Elevated.ps1 loopback
+IPC v2 SSE invocations (FilePath args, ScriptFile UTF-8 no-BOM zh-CN, rich SSE).
 #>
 [CmdletBinding()]
 param(
@@ -14,6 +14,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+. (Join-Path $PSScriptRoot 'lib\CliTestHelpers.ps1')
 . (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
@@ -21,163 +22,6 @@ if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
 }
 
 $cliPath = Join-Path $RepoRoot 'tools\Invoke-Elevated.ps1'
-
-function New-SyntheticPeFile {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [uint16]$Magic = 0x020B,
-        [uint16]$Subsystem = 3
-    )
-    $buf = New-Object byte[] 160
-    $buf[0] = 0x4D; $buf[1] = 0x5A
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([int32]0x40), 0, $buf, 0x3C, 4)
-    $buf[0x40] = 0x50; $buf[0x41] = 0x45
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$Magic), 0, $buf, 0x40 + 24, 2)
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$Subsystem), 0, $buf, 0x40 + 92, 2)
-    [System.IO.File]::WriteAllBytes($Path, $buf)
-}
-
-function Invoke-CliInProcess {
-    param(
-        [Parameter(Mandatory = $true)][hashtable]$Params,
-        [hashtable]$Env,
-        [string]$Location
-    )
-    $savedEncoding = [Console]::OutputEncoding
-    if ($savedEncoding.CodePage -ne 65001) {
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-    }
-
-    $savedOut = [Console]::Out
-    $savedErr = [Console]::Error
-    $lastExitVar = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-    $hasSavedLastExit = ($null -ne $lastExitVar)
-    $savedLastExitCode = if ($hasSavedLastExit) { $lastExitVar.Value } else { $null }
-    $savedLoc = Get-Location
-    $savedEnv = @{}
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-        }
-    }
-
-    $swOut = New-Object System.IO.StringWriter
-    $swErr = New-Object System.IO.StringWriter
-    try {
-        [Console]::SetOut($swOut)
-        [Console]::SetError($swErr)
-        if ($Env) {
-            foreach ($k in $Env.Keys) {
-                $val = if ($null -eq $Env[$k]) { $null } else { [string]$Env[$k] }
-                [Environment]::SetEnvironmentVariable($k, $val, 'Process')
-            }
-        }
-        if ($Location) {
-            Set-Location -LiteralPath $Location
-        }
-        $global:LASTEXITCODE = 0
-        $null = & $cliPath @Params
-        $afterExitVar = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-        $exitCode = if ($null -ne $afterExitVar -and $null -ne $afterExitVar.Value) { [int]$afterExitVar.Value } else { 0 }
-        return [pscustomobject]@{
-            ExitCode = $exitCode
-            Stdout   = $swOut.ToString()
-            Stderr   = $swErr.ToString()
-        }
-    }
-    finally {
-        [Console]::SetOut($savedOut)
-        [Console]::SetError($savedErr)
-        $swOut.Dispose()
-        $swErr.Dispose()
-        foreach ($k in $savedEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
-        }
-        if ($hasSavedLastExit) {
-            $global:LASTEXITCODE = $savedLastExitCode
-        }
-        else {
-            Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-        }
-        Set-Location -LiteralPath $savedLoc.Path
-        [Console]::OutputEncoding = $savedEncoding
-    }
-}
-
-function Start-BgChild {
-    param(
-        [string]$FilePath,
-        [string[]]$ArgumentList = @(),
-        [string]$RawArguments,
-        [string]$PsFile,
-        [string[]]$PsArgs = @(),
-        [hashtable]$Env,
-        [System.Collections.Generic.List[object]]$TrackList
-    )
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    if ($PsFile) {
-        $psi.FileName = 'powershell.exe'
-        $psi.Arguments = Join-ArgLine (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $PsFile) + @($PsArgs))
-    }
-    else {
-        $psi.FileName = $FilePath
-        $psi.Arguments = if ($PSBoundParameters.ContainsKey('RawArguments')) { $RawArguments } else { Join-ArgLine $ArgumentList }
-    }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            if ($null -eq $Env[$k]) { $psi.EnvironmentVariables.Remove($k) }
-            else { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
-        }
-    }
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $handle = [pscustomobject]@{
-        Process   = $p
-        OutTask   = $p.StandardOutput.ReadToEndAsync()
-        ErrTask   = $p.StandardError.ReadToEndAsync()
-        Psi       = $psi
-        Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Collected = $false
-    }
-    if ($null -ne $TrackList) {
-        $TrackList.Add($handle) | Out-Null
-    }
-    return $handle
-}
-
-function Wait-BgChild {
-    param(
-        [Parameter(Mandatory = $true)]$Handle,
-        [int]$TimeoutMs = 30000
-    )
-    $p = $Handle.Process
-    $remainingMs = [Math]::Max(5000, $TimeoutMs - [int]$Handle.Stopwatch.ElapsedMilliseconds)
-    if (-not $p.WaitForExit($remainingMs)) {
-        try { $null = & taskkill.exe /F /T /PID $p.Id 2>&1 } catch {}
-        try { $p.Kill() } catch {}
-        try { $null = $p.WaitForExit(5000) } catch {}
-        $partial = if ($Handle.OutTask.Wait(2000)) { $Handle.OutTask.Result } else { '' }
-        throw ("Background child timed out after {0} ms: {1} {2}`nstdout: {3}" -f $TimeoutMs, $Handle.Psi.FileName, $Handle.Psi.Arguments, $partial)
-    }
-    $p.WaitForExit()
-    $Handle.Stopwatch.Stop()
-    $exitCode = $p.ExitCode
-    $stdout = $Handle.OutTask.Result
-    $stderr = $Handle.ErrTask.Result
-    $Handle.Collected = $true
-    $p.Dispose()
-    return [pscustomobject]@{
-        ExitCode  = $exitCode
-        Stdout    = $stdout
-        Stderr    = $stderr
-        ElapsedMs = $Handle.Stopwatch.ElapsedMilliseconds
-    }
-}
 
 $tempRoot = Join-Path $env:TEMP ('ae-area3-ipc-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -312,7 +156,7 @@ server.listen(0, '127.0.0.1', () => {
             )
 
             foreach ($cliParams in $invocations) {
-                $r = Invoke-CliInProcess -Params $cliParams -Env $envMap
+                $r = Invoke-CliInProcess -CliPath $cliPath -Params $cliParams -Env $envMap
                 if ($r.ExitCode -ne 0 -or $r.Stdout -notmatch 'ELEVATION_PENDING:' -or $r.Stdout -notmatch '\[elevated-exec\] OUTCOME=COMPLETED EXIT=0') {
                     throw "CLI failed for [$($cliParams.Reason)]: exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
                 }

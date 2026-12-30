@@ -8,7 +8,6 @@ import path from 'node:path';
 import {
   launchBrowser,
   resolveChromiumExecutable,
-  runWithFailureArtifacts,
   shouldFailOnMissingBrowser,
 } from '../shared/test/headlessBrowser.mjs';
 import {
@@ -66,11 +65,9 @@ async function withBrokerPage(artifactName, brokerOverrides, fn) {
     },
     async (ctx) => {
       const baseUrl = `http://127.0.0.1:${ctx.broker.webPort}/?token=${encodeURIComponent(ctx.uiToken)}`;
-      const page = await browser.newPage();
       try {
-        await runWithFailureArtifacts(page, artifactName, () => fn(page, ctx, baseUrl, openArchiveCalls));
+        await browser.withPage(artifactName, (page) => fn(page, ctx, baseUrl, openArchiveCalls));
       } finally {
-        await page.close();
         ctx.broker.webServer?.closeAllConnections?.();
         ctx.broker.ipcServer?.closeAllConnections?.();
       }
@@ -101,15 +98,30 @@ async function openAndDenyRequest(page, ctx, reason, callerPlugin = 'test-plugin
   await sse.textPromise;
 }
 
-runCase('A5-BROWSER-01', 'Idle state, #panel-version v2.0.0, theme & POST auth, Settings presets, reload & validation', async () => {
+runCase('A5-BROWSER-01', 'Idle state, #panel-version manifest check, narrow viewport, theme & POST auth, Settings presets, reload & validation', async () => {
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'sidecars', 'broker', 'package.json'), 'utf8')).version;
+  const pluginVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'plugin.json'), 'utf8')).version;
+  assert.match(pkgVer, /^\d+\.\d+\.\d+/);
+  assert.equal(pkgVer, pluginVer);
+  const expectedVerTag = `v${pkgVer}`;
+
   await withBrokerPage('ee-browser-ui-idle-settings', {}, async (page, ctx, baseUrl) => {
     await page.goto(baseUrl);
     await page.waitForText('#summary-badge', 'Idle');
     assert.equal(await page.isVisible('#panel-version'), true);
-    assert.equal(await page.getText('#panel-version'), 'v2.0.0');
+    assert.equal(await page.getText('#panel-version'), expectedVerTag);
     assert.equal(await page.isVisible('#empty-state'), true);
     assert.equal(await page.isVisible('#active-card'), false);
     await page.assertNoHorizontalOverflow();
+
+    await page.setViewport(280, 800);
+    assert.equal(await page.isVisible('#panel-version'), true);
+    const verRect = await page.getRect('#panel-version');
+    assert.ok(verRect && verRect.width > 0 && verRect.height > 0, '#panel-version must have non-zero bounding box at 280px');
+    assert.ok(verRect.left >= 0 && verRect.right <= 280, `#panel-version must fit within 280px viewport (left=${verRect.left}, right=${verRect.right})`);
+    await page.assertNoHorizontalOverflow();
+    await page.setViewport(420, 800);
+
     await page.assertThemeAndApiContract({ token: ctx.uiToken });
 
     await page.click('#btn-settings');

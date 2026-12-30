@@ -14,6 +14,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
+. (Join-Path $PSScriptRoot 'lib\CliTestHelpers.ps1')
 . (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 if (-not (Test-Path -LiteralPath $AgyNodePath -PathType Leaf)) {
     $resolvedNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
@@ -29,88 +30,6 @@ Import-ScriptFunctions -Path $cliPath -Name @(
     'Read-ScriptFileStrict',
     'Get-SanitizedSourceMetadata'
 )
-
-function New-SyntheticPeFile {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [uint16]$Magic = 0x020B,
-        [uint16]$Subsystem = 3
-    )
-    $buf = New-Object byte[] 160
-    $buf[0] = 0x4D; $buf[1] = 0x5A
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([int32]0x40), 0, $buf, 0x3C, 4)
-    $buf[0x40] = 0x50; $buf[0x41] = 0x45
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$Magic), 0, $buf, 0x40 + 24, 2)
-    [System.Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$Subsystem), 0, $buf, 0x40 + 92, 2)
-    [System.IO.File]::WriteAllBytes($Path, $buf)
-}
-
-function Invoke-CliInProcess {
-    param(
-        [Parameter(Mandatory = $true)][hashtable]$Params,
-        [hashtable]$Env,
-        [string]$Location
-    )
-    $savedEncoding = [Console]::OutputEncoding
-    if ($savedEncoding.CodePage -ne 65001) {
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-    }
-
-    $savedOut = [Console]::Out
-    $savedErr = [Console]::Error
-    $lastExitVar = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-    $hasSavedLastExit = ($null -ne $lastExitVar)
-    $savedLastExitCode = if ($hasSavedLastExit) { $lastExitVar.Value } else { $null }
-    $savedLoc = Get-Location
-    $savedEnv = @{}
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-        }
-    }
-
-    $swOut = New-Object System.IO.StringWriter
-    $swErr = New-Object System.IO.StringWriter
-    try {
-        [Console]::SetOut($swOut)
-        [Console]::SetError($swErr)
-        if ($Env) {
-            foreach ($k in $Env.Keys) {
-                $val = if ($null -eq $Env[$k]) { $null } else { [string]$Env[$k] }
-                [Environment]::SetEnvironmentVariable($k, $val, 'Process')
-            }
-        }
-        if ($Location) {
-            Set-Location -LiteralPath $Location
-        }
-        $global:LASTEXITCODE = 0
-        $null = & $cliPath @Params
-        $afterExitVar = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-        $exitCode = if ($null -ne $afterExitVar -and $null -ne $afterExitVar.Value) { [int]$afterExitVar.Value } else { 0 }
-        return [pscustomobject]@{
-            ExitCode = $exitCode
-            Stdout   = $swOut.ToString()
-            Stderr   = $swErr.ToString()
-        }
-    }
-    finally {
-        [Console]::SetOut($savedOut)
-        [Console]::SetError($savedErr)
-        $swOut.Dispose()
-        $swErr.Dispose()
-        foreach ($k in $savedEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
-        }
-        if ($hasSavedLastExit) {
-            $global:LASTEXITCODE = $savedLastExitCode
-        }
-        else {
-            Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
-        }
-        Set-Location -LiteralPath $savedLoc.Path
-        [Console]::OutputEncoding = $savedEncoding
-    }
-}
 
 $tempRoot = Join-Path $env:TEMP ('ae-area3-parse-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -308,14 +227,14 @@ try {
 
         $validPs1 = Join-Path $tempRoot 'valid_utf8.ps1'
         [System.IO.File]::WriteAllText($validPs1, "Write-Output 'ok'`r`n", $Utf8NoBom)
-        $rOemReject = Invoke-CliInProcess -Params @{ ScriptFile = $validPs1; Encoding = 'oem'; Reason = 'reject scriptfile oem' } -Env $noSidecarEnv
+        $rOemReject = Invoke-CliInProcess -CliPath $cliPath -Params @{ ScriptFile = $validPs1; Encoding = 'oem'; Reason = 'reject scriptfile oem' } -Env $noSidecarEnv
         if ($rOemReject.ExitCode -ne 1206 -or ($rOemReject.Stdout + $rOemReject.Stderr) -notmatch 'INVALID_ARGS') {
             throw "Expected INVALID_ARGS (1206) on -ScriptFile -Encoding oem, got exit=$($rOemReject.ExitCode) out=$($rOemReject.Stdout) err=$($rOemReject.Stderr)"
         }
 
         $badExt = Join-Path $tempRoot 'not_ps1.txt'
         [System.IO.File]::WriteAllText($badExt, "Write-Output 'ok'`r`n", $Utf8NoBom)
-        $rExtReject = Invoke-CliInProcess -Params @{ ScriptFile = $badExt; Reason = 'reject non-ps1 scriptfile' } -Env $noSidecarEnv
+        $rExtReject = Invoke-CliInProcess -CliPath $cliPath -Params @{ ScriptFile = $badExt; Reason = 'reject non-ps1 scriptfile' } -Env $noSidecarEnv
         if ($rExtReject.ExitCode -ne 1206 -or ($rExtReject.Stdout + $rExtReject.Stderr) -notmatch 'INVALID_ARGS') {
             throw "Expected INVALID_ARGS (1206) on non-.ps1 -ScriptFile, got exit=$($rExtReject.ExitCode) out=$($rExtReject.Stdout) err=$($rExtReject.Stderr)"
         }
@@ -327,7 +246,7 @@ try {
             @{ ScriptText = 'Write-Output 1'; Encoding = 'oem'; Reason = 'scripttext oem ok' },
             @{ FilePath = "$sys32\whoami.exe"; Encoding = 'oem'; Reason = 'filepath oem ok' }
         )) {
-            $rMode = Invoke-CliInProcess -Params $modeParams -Env $noSidecarEnv
+            $rMode = Invoke-CliInProcess -CliPath $cliPath -Params $modeParams -Env $noSidecarEnv
             if ($rMode.ExitCode -ne 1203) {
                 throw "Non-ScriptFile mode with -Encoding oem should pass validation and fail at missing sidecar (1203), got $($rMode.ExitCode): $($rMode.Stderr)"
             }
@@ -362,7 +281,7 @@ try {
 
         foreach ($pr in $probes) {
             $loc = if ($pr.ContainsKey('Location')) { $pr.Location } else { '' }
-            $res = Invoke-CliInProcess -Params $pr.Params -Env $envMap -Location $loc
+            $res = Invoke-CliInProcess -CliPath $cliPath -Params $pr.Params -Env $envMap -Location $loc
             if ($res.ExitCode -ne 1206 -or $res.Stdout -notmatch '\[elevated-exec\] OUTCOME=INVALID_ARGS EXIT=1206') {
                 throw "Probe '$($pr.Label)' expected ExitCode=1206 and OUTCOME=INVALID_ARGS EXIT=1206, got exit=$($res.ExitCode) out=$($res.Stdout) err=$($res.Stderr)"
             }
@@ -400,7 +319,7 @@ try {
         )
 
         foreach ($p in $probes) {
-            $r = Invoke-CliInProcess -Params $p.Params -Env $envMap
+            $r = Invoke-CliInProcess -CliPath $cliPath -Params $p.Params -Env $envMap
             $combined = $r.Stdout + "`n" + $r.Stderr
             if ($r.ExitCode -ne 1206 -or $combined -notmatch 'INVALID_ARGS') {
                 throw "Expected 1206 INVALID_ARGS for $($p.Label), got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
@@ -410,7 +329,7 @@ try {
             }
         }
 
-        $rNoSidecar = Invoke-CliInProcess -Params @{ ScriptText = 'Write-Output 1'; Reason = 'test no sidecar' } -Env $envMap
+        $rNoSidecar = Invoke-CliInProcess -CliPath $cliPath -Params @{ ScriptText = 'Write-Output 1'; Reason = 'test no sidecar' } -Env $envMap
         if ($rNoSidecar.ExitCode -ne 1203 -or $rNoSidecar.Stdout -notmatch 'OUTCOME=SIDECAR_UNAVAILABLE EXIT=1203') {
             throw "Expected 1203 SIDECAR_UNAVAILABLE, got exit=$($rNoSidecar.ExitCode) out=$($rNoSidecar.Stdout) err=$($rNoSidecar.Stderr)"
         }

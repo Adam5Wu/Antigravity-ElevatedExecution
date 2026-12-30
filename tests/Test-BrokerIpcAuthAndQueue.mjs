@@ -16,6 +16,7 @@ import {
   watchStreamUntil,
   createWithBroker,
 } from './lib/brokerTestHarness.mjs';
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 
 const opts = parseSuiteArgs(process.argv.slice(2));
 const { runCase, runAndFinish } = createSuiteRunner('Test-BrokerIpcAuthAndQueue.mjs');
@@ -64,8 +65,7 @@ runCase('A5-T2-02', 'Real startBroker SidecarApp enforces 401, 405, 400 (bad con
 });
 
 runCase('A5-T2-03', 'Real startBroker strips argumentsJson from source metadata & falls back to workDir when agentapi missing', async () => {
-  const prevMeta = process.env.ANTIGRAVITY_SOURCE_METADATA;
-  const prevExe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+  const envGuard = createEnvGuard(['ANTIGRAVITY_SOURCE_METADATA', 'ANTIGRAVITY_AGENTAPI_EXE']);
   try {
     process.env.ANTIGRAVITY_SOURCE_METADATA = JSON.stringify({
       tool: {
@@ -106,10 +106,7 @@ runCase('A5-T2-03', 'Real startBroker strips argumentsJson from source metadata 
       return 'Real broker stripped argumentsJson and fell back to workDir cleanly';
     });
   } finally {
-    if (prevMeta === undefined) delete process.env.ANTIGRAVITY_SOURCE_METADATA;
-    else process.env.ANTIGRAVITY_SOURCE_METADATA = prevMeta;
-    if (prevExe === undefined) delete process.env.ANTIGRAVITY_AGENTAPI_EXE;
-    else process.env.ANTIGRAVITY_AGENTAPI_EXE = prevExe;
+    envGuard.restore();
   }
 }, { serial: true });
 

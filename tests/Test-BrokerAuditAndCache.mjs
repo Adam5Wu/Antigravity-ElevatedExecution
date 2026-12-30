@@ -14,6 +14,7 @@ import {
   watchStreamUntil,
   createWithBroker,
 } from './lib/brokerTestHarness.mjs';
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 
 const opts = parseSuiteArgs(process.argv.slice(2));
 const { runCase, runAndFinish } = createSuiteRunner('Test-BrokerAuditAndCache.mjs');
@@ -337,8 +338,7 @@ runCase('A5-REPO-11', 'Anti-gzip-bomb (maxOutputLength 16 MiB, 413) and corrupt/
 });
 
 runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env & options), Live reset, SSE stream, gzip content, and restart persistence', async () => {
-  const prevEnvLines = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
-  const prevEnvBytes = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
+  const envGuard = createEnvGuard(['ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES', 'ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES']);
   try {
     process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = '3';
     delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
@@ -429,16 +429,12 @@ runCase('A5-REPO-12', 'Unified line-threshold auto-archive rotation (env & optio
     });
     return 'Verified line-threshold auto-archive rotation (env + options), SSE stream, gzip content, and restart persistence';
   } finally {
-    if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
-    else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
-    if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
-    else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
+    envGuard.restore();
   }
 }, { serial: true });
 
 runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, and invalid threshold fallback (200 / 5 MiB)', async () => {
-  const prevEnvLines = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
-  const prevEnvBytes = process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
+  const envGuard = createEnvGuard(['ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES', 'ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES']);
   try {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-rot-bytes-'));
     const openBrokers = [];
@@ -508,10 +504,7 @@ runCase('A5-REPO-13', 'Byte-threshold auto-archive rotation below line limit, an
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   } finally {
-    if (prevEnvLines === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES;
-    else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_LINES = prevEnvLines;
-    if (prevEnvBytes === undefined) delete process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES;
-    else process.env.ELEVATED_EXEC_AUDIT_ROTATE_MAX_BYTES = prevEnvBytes;
+    envGuard.restore();
   }
 }, { serial: true });
 

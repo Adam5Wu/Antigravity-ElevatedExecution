@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 6 (Click-1 Modals): Click1Form 96/144 DPI STA layout, UTC countdown,
-DialogTheme Dark/Light/HighContrast styling, and Click-1 target attribution badges.
+Area 6 (Click-1 Modals, DPI-aware): Click1Form DPI-aware (144 DPI) STA layout
+and click1DeadlineAt UTC deadline countdown.
 #>
 [CmdletBinding()]
 param(
@@ -17,8 +17,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
+$modalHelpersPath = Join-Path $PSScriptRoot 'lib\ModalTestHelpers.ps1'
+. $modalHelpersPath
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-modals-c1dpi-'
 $tempRoot = $ctx.TempRoot
@@ -35,8 +36,9 @@ try {
     $staProbeCode = @'
 param(
     [Parameter(Mandatory = $true)][string]$HelperPath,
+    [Parameter(Mandatory = $true)][string]$ModalHelpersPath,
     [Parameter(Mandatory = $true)][string]$OutJsonPath,
-    [int]$DpiAware = 0,
+    [int]$DpiAware = 1,
     [string]$CacheDir = ''
 )
 Set-StrictMode -Version Latest
@@ -44,6 +46,7 @@ $ErrorActionPreference = 'Stop'
 
 . $HelperPath
 Initialize-BrokerHelperTypes -CacheDir $CacheDir
+. $ModalHelpersPath
 if ($DpiAware -ne 0) {
     [AgentElevation.BrokerEngine]::EnsureDpiAwareness()
 }
@@ -51,300 +54,44 @@ if ($DpiAware -ne 0) {
 $dpiScale = [double][AgentElevation.BrokerEngine]::GetSystemDpiScale()
 $minPreviewScaled = [int][Math]::Ceiling(140 * $dpiScale)
 
-function New-StubEngine {
-    New-BrokerEngine `
-        -PreflightResult ([AgentElevation.PreflightResult]::Pass('STA probe')) `
-        -UacExitCode 1223
-}
-
-function Get-AllDescendants([System.Windows.Forms.Control]$Root) {
-    $list = New-Object 'System.Collections.Generic.List[System.Windows.Forms.Control]'
-    foreach ($ch in $Root.Controls) {
-        $list.Add($ch)
-        foreach ($sub in (Get-AllDescendants $ch)) { $list.Add($sub) }
-    }
-    return $list
-}
-
-function Get-ClientBoundsInForm([System.Windows.Forms.Form]$Form, [System.Windows.Forms.Control]$Ctrl) {
-    $scr = $Ctrl.Parent.RectangleToScreen($Ctrl.Bounds)
-    $cli = $Form.RectangleToClient($scr)
-    [ordered]@{ x = $cli.X; y = $cli.Y; w = $cli.Width; h = $cli.Height; top = $cli.Top; bottom = $cli.Bottom; right = $cli.Right }
-}
-
-function Assert-ColorHex([System.Drawing.Color]$Actual, [string]$ExpectedHex, [string]$Label, [bool]$CheckAlpha = $true) {
-    $hex = ('#{0:X2}{1:X2}{2:X2}' -f $Actual.R, $Actual.G, $Actual.B)
-    if ($hex -ne $ExpectedHex) { throw "${Label}: expected $ExpectedHex, got $hex" }
-    if ($CheckAlpha -and $Actual.A -ne 255) { throw "${Label}: expected alpha 255, got $($Actual.A)" }
-}
-
-function Assert-ColorEq([System.Drawing.Color]$Actual, [System.Drawing.Color]$Expected, [string]$Label) {
-    if ($Actual.ToArgb() -ne $Expected.ToArgb()) {
-        throw "${Label}: expected $($Expected.Name), got $($Actual.Name)"
-    }
-}
-
-function Invoke-ModalShown([System.Windows.Forms.Form]$Form, [int]$TimeoutMs, [scriptblock]$OnShown, [bool]$AutoClose = $true) {
-    $Form.Opacity = 0.0
-    $Form.ShowInTaskbar = $false
-    $script:modalErr = $null
-    $script:modalTimedOut = $false
-    $timer = New-Object System.Windows.Forms.Timer
-    $timer.Interval = $TimeoutMs
-    $timer.Add_Tick({ $script:modalTimedOut = $true; $timer.Stop(); try { $Form.Close() } catch {} })
-    $Form.Add_Shown({
-        try { & $OnShown }
-        catch { $script:modalErr = $_.Exception.ToString() }
-        finally {
-            if ($AutoClose -or $null -ne $script:modalErr) {
-                $timer.Stop()
-                $null = $Form.BeginInvoke([System.Action]{ $Form.Close() })
-            }
-        }
-    })
-    $timer.Start()
-    [System.Windows.Forms.Application]::Run($Form)
-    $timer.Dispose()
-    $Form.Dispose()
-    if ($null -ne $script:modalErr) { throw $script:modalErr }
-    if ($script:modalTimedOut) { throw "Modal timed out (>${TimeoutMs}ms)" }
-}
-
 $subResults = [ordered]@{ dpiAware = ($DpiAware -ne 0); dpiScale = $dpiScale }
 
-function Run-SubCase([string]$Key, [scriptblock]$Body) {
-    try {
-        $data = & $Body
-        $subResults[$Key] = [ordered]@{ ok = $true; data = $data }
-    } catch {
-        $subResults[$Key] = [ordered]@{ ok = $false; error = $_.Exception.Message }
-    }
+Invoke-StaSubCase $subResults 'click1Layout' {
+    Get-Click1LayoutSnapshots -DpiScale $dpiScale -MinPreviewScaled $minPreviewScaled
 }
 
-Run-SubCase 'click1Layout' {
-    $parsedDict = New-Object 'System.Collections.Generic.Dictionary[string,object]'
-    $parsedDict['requestId'] = 'req-parse-check'; $parsedDict['reason'] = 'Parsed reason check'
-    $parsedCheck = [AgentElevation.BrokerEngine]::ParseRequestData($parsedDict)
-    if ($parsedCheck.Reason -ne 'Parsed reason check') { throw "ParseRequestData failed: $($parsedCheck.Reason)" }
+Invoke-StaSubCase $subResults 'click1Countdown' {
+    $engine0 = New-ModalStubEngine
+    $req0 = New-Object AgentElevation.BrokerRequestData
+    $req0.RequestId = 'req-countdown-0'; $req0.Reason = 'Zero timeout check'; $req0.WorkDir = 'C:\Windows'
+    $req0.ManifestSha256 = '0123456789abcdef' * 4; $req0.Click1TimeoutSeconds = 0; $req0.ScriptPreview = 'Write-Output 0'
+    $form0 = $engine0.BuildClick1Form($req0)
+    $lblCd0 = @((Get-ControlDescendants $form0) | Where-Object { $_.Name -eq 'lblCountdown' })[0]
+    $initCd0 = $lblCd0.Text
+    $script:shownCd0 = $null
+    Invoke-ModalShown $form0 12000 { $script:shownCd0 = $lblCd0.Text }
 
-    $newReq = {
-        param($id, $reason, $preview, $trunc)
-        $r = New-Object AgentElevation.BrokerRequestData
-        $r.RequestId = $id; $r.Reason = $reason; $r.WorkDir = 'C:\Workspace\Antigravity-ElevatedExecution'
-        $r.Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass'); $r.HasTargetMeta = $true
-        $r.TargetPath = 'C:\Windows\System32\cmd.exe'; $r.TargetSubsystem = 'CUI'; $r.TargetPublisher = 'Microsoft Windows'
-        $r.ManifestSha256 = '0123456789abcdef' * 4; $r.Click1TimeoutSeconds = 0; $r.ScriptTruncated = $trunc; $r.ScriptPreview = $preview
-        $r
-    }
-    $extremeReason = (1..30 | ForEach-Object { "Reason line $_`: Testing topScrollHost overflow containment while preserving preview >= S(140)." }) -join "`n"
-    $cases = @(
-        @{ Name = 'short'; Req = (& $newReq 'req-s' 'Short elevation reason' 'Write-Output "short"' $false) },
-        @{ Name = 'long_multiline'; Req = (& $newReq 'req-l' "Multi-line -Reason banner at 144 DPI.`nLine 2: C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1" ("1..40 | % { `"Line `$_`" }") $true) },
-        @{ Name = 'extreme_scroll'; Req = (& $newReq 'req-e' $extremeReason 'Write-Output "extreme"' $false) }
-    )
-    $lightTheme = [AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::Light)
-    $records = @()
-    foreach ($c in $cases) {
-        $engine = New-StubEngine
-        $form = $engine.BuildClick1Form($c.Req, $lightTheme)
-        $handleBeforeShow = $form.IsHandleCreated
-        $measure = {
-            param([string]$Phase)
-            $form.PerformLayout(); [System.Windows.Forms.Application]::DoEvents()
-            $all = Get-AllDescendants $form
-            $topHost = @($all | Where-Object { $_.Name -eq 'topScrollHost' })[0]
-            $banner = @($all | Where-Object { $_.Name -eq 'reasonBanner' })[0]
-            $accent = @($all | Where-Object { $_.Name -eq 'reasonAccent' })[0]
-            $content = @($all | Where-Object { $_.Name -eq 'reasonContent' })[0]
-            $lblReason = @($all | Where-Object { $_.Name -eq 'lblReason' -and $_.Text -eq $c.Req.Reason })[0]
-            $metaPanel = @($all | Where-Object { $_.Name -eq 'metaPanel' })[0]
-            $lblPreviewHdr = @($all | Where-Object { $_.Name -eq 'lblPreviewHdr' })[0]
-            $txtPreview = @($all | Where-Object { $_.Name -eq 'txtPreview' })[0]
-            $btnDeny = @($all | Where-Object { $_.Name -eq 'btnDeny' })[0]
-            $btnProceed = @($all | Where-Object { $_.Name -eq 'btnProceed' })[0]
-            $reasonPref = $lblReason.GetPreferredSize((New-Object System.Drawing.Size($lblReason.MaximumSize.Width, 0)))
-            $hdrConstraintW = if ($lblPreviewHdr.MaximumSize.Width -gt 0) { $lblPreviewHdr.MaximumSize.Width } else { 0 }
-            $previewHdrPref = $lblPreviewHdr.GetPreferredSize((New-Object System.Drawing.Size($hdrConstraintW, 0)))
-            [ordered]@{
-                phase = $Phase; clientSize = @{ w = $form.ClientSize.Width; h = $form.ClientSize.Height }
-                topScrollAutoScroll = $topHost.AutoScroll; reasonMaxW = $lblReason.MaximumSize.Width
-                reasonBold = $lblReason.Font.Bold; reasonPt = [double]$lblReason.Font.SizeInPoints
-                reasonHeight = $lblReason.Height; reasonPrefHeight = $reasonPref.Height
-                previewHdrText = $lblPreviewHdr.Text; previewHdrMaxW = $lblPreviewHdr.MaximumSize.Width
-                previewHdrHeight = $lblPreviewHdr.Height; previewHdrPrefHeight = $previewHdrPref.Height
-                previewHdrRect = Get-ClientBoundsInForm $form $lblPreviewHdr
-                accentColorHex = ('#{0:X2}{1:X2}{2:X2}' -f $accent.BackColor.R, $accent.BackColor.G, $accent.BackColor.B)
-                contentBgHex = ('#{0:X2}{1:X2}{2:X2}' -f $content.BackColor.R, $content.BackColor.G, $content.BackColor.B)
-                hasLegacyReasonRow = (@($metaPanel.Controls | Where-Object { $_ -is [System.Windows.Forms.Label] -and $_.Text -eq 'Reason:' }).Count -gt 0)
-                topHostRect = Get-ClientBoundsInForm $form $topHost; bannerRect = Get-ClientBoundsInForm $form $banner
-                metaRect = Get-ClientBoundsInForm $form $metaPanel; previewRect = Get-ClientBoundsInForm $form $txtPreview
-                denyRect = Get-ClientBoundsInForm $form $btnDeny; proceedRect = Get-ClientBoundsInForm $form $btnProceed
-            }
-        }
-        $script:initSnap = $null; $script:minSnap = $null
-        Invoke-ModalShown $form 20000 {
-            $script:initSnap = & $measure 'initial'
-            $form.Size = $form.MinimumSize
-            $script:minSnap = & $measure 'resized_min'
-        }
-        $records += [ordered]@{
-            caseName = $c.Name; dpiScale = $dpiScale; minPreviewScaled = $minPreviewScaled
-            handleBeforeShow = $handleBeforeShow; autoScaleMode = $form.AutoScaleMode.ToString()
-            initial = $script:initSnap; resized = $script:minSnap
-        }
-    }
-    $records
-}
+    $engine2 = New-ModalStubEngine
+    $req2 = New-Object AgentElevation.BrokerRequestData
+    $req2.RequestId = 'req-countdown-2s'; $req2.Reason = '2s UTC countdown check'; $req2.WorkDir = 'C:\Windows'
+    $req2.ManifestSha256 = 'fedcba9876543210' * 4; $req2.Click1TimeoutSeconds = 2; $req2.ScriptPreview = 'Write-Output 2'
+    $form2 = $engine2.BuildClick1Form($req2)
+    $lblCd2 = @((Get-ControlDescendants $form2) | Where-Object { $_.Name -eq 'lblCountdown' })[0]
+    $initCd2 = $lblCd2.Text
+    $texts = New-Object 'System.Collections.Generic.List[string]'
+    $texts.Add($initCd2) | Out-Null
+    $lblCd2.Add_TextChanged({ $texts.Add($lblCd2.Text) | Out-Null })
 
-if ($DpiAware -eq 0) {
-    Run-SubCase 'themeForms' {
-        $engine = New-StubEngine
-        $reqSigned = New-Object AgentElevation.BrokerRequestData
-        $reqSigned.RequestId = 'req-theme-s'; $reqSigned.Reason = 'Verify modal styling'; $reqSigned.WorkDir = 'C:\Windows\System32'
-        $reqSigned.Args = @('-NoProfile'); $reqSigned.HasTargetMeta = $true; $reqSigned.TargetPath = 'C:\Windows\System32\cmd.exe'
-        $reqSigned.TargetSubsystem = 'CUI'; $reqSigned.TargetPublisher = 'Microsoft Windows'; $reqSigned.ManifestSha256 = '0123456789abcdef' * 4
-        $reqSigned.Click1TimeoutSeconds = 0; $reqSigned.ScriptPreview = "Write-Output 'hello'"
+    Start-Sleep -Milliseconds 1200
+    $script:afterShownUtcMs = 0L
+    $beforeShowUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs()
+    Invoke-ModalShown $form2 12000 { $script:afterShownUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs() } -AutoClose:$false
+    $afterTimeoutUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs()
 
-        $reqUnsigned = New-Object AgentElevation.BrokerRequestData
-        $reqUnsigned.RequestId = 'req-theme-u'; $reqUnsigned.Reason = 'Unsigned test'; $reqUnsigned.WorkDir = 'C:\Windows\System32'
-        $reqUnsigned.HasTargetMeta = $true; $reqUnsigned.TargetPath = 'C:\Tools\unsigned.exe'; $reqUnsigned.TargetSubsystem = 'CUI'
-        $reqUnsigned.TargetPublisher = ''; $reqUnsigned.ManifestSha256 = 'fedcba9876543210' * 4; $reqUnsigned.Click1TimeoutSeconds = 0; $reqUnsigned.ScriptPreview = '1'
-
-        $themeSpecs = @(
-            @{ Name = 'DarkFallback'; Theme = ([AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::Dark)); ExpectedAccent = '#4CC2FF' },
-            @{ Name = 'DarkCustom'; Theme = ([AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::Dark, [System.Drawing.Color]::FromArgb(0, 120, 212))); ExpectedAccent = '#0078D4' },
-            @{ Name = 'Light'; Theme = ([AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::Light)); ExpectedAccent = '#007ACC' },
-            @{ Name = 'HighContrast'; Theme = ([AgentElevation.DialogTheme]::Create([AgentElevation.DialogThemeMode]::HighContrast)); ExpectedAccent = '' }
-        )
-        foreach ($spec in $themeSpecs) {
-            $t = $spec.Theme
-            $f1 = $engine.BuildClick1Form($reqSigned, $t)
-            try {
-                if ($f1.IsHandleCreated) { throw "$($spec.Name) Click1Form created handle prematurely" }
-                $all1 = Get-AllDescendants $f1
-                $topHost = @($all1 | Where-Object { $_.Name -eq 'topScrollHost' })[0]
-                $reasonAccent = @($all1 | Where-Object { $_.Name -eq 'reasonAccent' })[0]
-                $reasonContent = @($all1 | Where-Object { $_.Name -eq 'reasonContent' })[0]
-                $lblCaption = @($all1 | Where-Object { $_.Name -eq 'lblReasonCaption' })[0]
-                $previewWrapper = @($all1 | Where-Object { $_.Name -eq 'previewWrapper' })[0]
-                $txtPreview = @($all1 | Where-Object { $_.Name -eq 'txtPreview' })[0]
-                $lblBadge = @($all1 | Where-Object { $_.Name -eq 'metaVal_2' })[0]
-                $btnDeny = @($all1 | Where-Object { $_.Name -eq 'btnDeny' })[0]
-                $btnProceed = @($all1 | Where-Object { $_.Name -eq 'btnProceed' })[0]
-
-                if ($txtPreview.Parent -ne $previewWrapper -or $previewWrapper.Padding.Left -ne 1 -or $txtPreview.BorderStyle -ne [System.Windows.Forms.BorderStyle]::None) {
-                    throw "$($spec.Name): 1px previewWrapper contract violated"
-                }
-                if ($t.IsDark) {
-                    Assert-ColorHex $f1.BackColor '#202020' "$($spec.Name) BackColor" $false
-                    Assert-ColorHex $txtPreview.BackColor '#1A1A1A' "$($spec.Name) txtPreview BackColor" $false
-                    Assert-ColorHex $previewWrapper.BackColor '#3F3F46' "$($spec.Name) previewWrapper" $false
-                    Assert-ColorHex $reasonAccent.BackColor $spec.ExpectedAccent "$($spec.Name) reasonAccent" $false
-                    Assert-ColorHex $reasonContent.BackColor '#1D2733' "$($spec.Name) reasonContent" $false
-                    Assert-ColorHex $lblCaption.ForeColor '#60CDFF' "$($spec.Name) lblReasonCaption" $false
-                    Assert-ColorHex $lblBadge.ForeColor '#4ADE80' "$($spec.Name) signed badge" $false
-                    foreach ($b in @($btnDeny, $btnProceed)) {
-                        if ($b.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Flat -or $b.UseVisualStyleBackColor -or $b.FlatAppearance.BorderSize -ne 1) {
-                            throw "$($spec.Name) $($b.Name) Flat button contract violated"
-                        }
-                        Assert-ColorHex $b.BackColor '#2D2D30' "$($spec.Name) $($b.Name) BackColor" $false
-                        Assert-ColorHex $b.FlatAppearance.BorderColor '#48484D' "$($spec.Name) $($b.Name) BorderColor" $false
-                        Assert-ColorHex $b.FlatAppearance.MouseOverBackColor '#3E3E42' "$($spec.Name) $($b.Name) Hover" $false
-                        Assert-ColorHex $b.FlatAppearance.MouseDownBackColor '#505055' "$($spec.Name) $($b.Name) Down" $false
-                    }
-                    $f1.CreateControl()
-                    $bmp = New-Object System.Drawing.Bitmap($btnProceed.Width, $btnProceed.Height)
-                    try {
-                        $btnProceed.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $btnProceed.Width, $btnProceed.Height)))
-                        $maxLum = 0
-                        for ($y = 2; $y -lt ($bmp.Height - 2); $y++) {
-                            for ($x = 2; $x -lt ($bmp.Width - 2); $x++) {
-                                $px = $bmp.GetPixel($x, $y)
-                                $lum = [Math]::Max($px.R, [Math]::Max($px.G, $px.B))
-                                if ($lum -gt $maxLum) { $maxLum = $lum }
-                            }
-                        }
-                        if ($maxLum -lt 120) { throw "$($spec.Name): disabled btnProceed unreadable ($maxLum < 120)" }
-                    } finally { $bmp.Dispose() }
-                } elseif ($t.IsHighContrast) {
-                    Assert-ColorEq $f1.BackColor ([System.Drawing.SystemColors]::Control) 'HC BackColor'
-                    Assert-ColorEq $txtPreview.BackColor ([System.Drawing.SystemColors]::Window) 'HC txtPreview'
-                    Assert-ColorEq $reasonAccent.BackColor ([System.Drawing.SystemColors]::Highlight) 'HC accent'
-                    Assert-ColorEq $lblBadge.ForeColor ([System.Drawing.SystemColors]::ControlText) 'HC badge'
-                    foreach ($b in @($btnDeny, $btnProceed)) { if ($b.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Standard) { throw 'HC button must stay Standard' } }
-                } else {
-                    Assert-ColorHex $reasonAccent.BackColor '#007ACC' 'Light accent' $false
-                    Assert-ColorHex $reasonContent.BackColor '#F0F6FC' 'Light content' $false
-                    Assert-ColorEq $lblBadge.ForeColor ([System.Drawing.Color]::DarkGreen) 'Light signed badge'
-                    foreach ($b in @($btnDeny, $btnProceed)) { if ($b.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Standard) { throw 'Light button must stay Standard' } }
-                }
-                $f1.CreateControl(); $null = $f1.Handle; $null = $topHost.Handle; $null = $txtPreview.Handle
-                if (-not $f1.IsHandleCreated -or -not $topHost.IsHandleCreated -or -not $txtPreview.IsHandleCreated) { throw "$($spec.Name) handles not created" }
-            } finally { $f1.Dispose() }
-
-            $fUns = $engine.BuildClick1Form($reqUnsigned, $t)
-            try {
-                $lblBadgeU = @((Get-AllDescendants $fUns) | Where-Object { $_.Name -eq 'metaVal_2' })[0]
-                if ($t.IsDark) { Assert-ColorHex $lblBadgeU.ForeColor '#FBBF24' "$($spec.Name) unsigned badge" $false }
-                elseif ($t.IsHighContrast) { Assert-ColorEq $lblBadgeU.ForeColor ([System.Drawing.SystemColors]::ControlText) 'HC unsigned badge' }
-                else { Assert-ColorEq $lblBadgeU.ForeColor ([System.Drawing.Color]::DarkGoldenrod) 'Light unsigned badge' }
-            } finally { $fUns.Dispose() }
-
-            $rf = $engine.BuildReminderForm('Active task summary', 2, $t)
-            try {
-                if ($rf.IsHandleCreated) { throw "$($spec.Name) ReminderForm created handle prematurely" }
-                $allR = Get-AllDescendants $rf
-                $scrollHost = @($allR | Where-Object { $_.Name -eq 'scrollHost' })[0]
-                $btnDismiss = @($allR | Where-Object { $_.Name -eq 'btnDismiss' })[0]
-                if ($t.IsDark) {
-                    Assert-ColorHex $rf.BackColor '#202020' "$($spec.Name) Reminder BackColor" $false
-                    if ($btnDismiss.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Flat) { throw "$($spec.Name) btnDismiss expected Flat" }
-                } elseif ($t.IsHighContrast) {
-                    Assert-ColorEq $rf.BackColor ([System.Drawing.SystemColors]::Control) 'HC Reminder BackColor'
-                    if ($btnDismiss.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Standard) { throw 'HC btnDismiss expected Standard' }
-                } else {
-                    if ($btnDismiss.FlatStyle -ne [System.Windows.Forms.FlatStyle]::Standard) { throw 'Light btnDismiss expected Standard' }
-                }
-                $rf.CreateControl(); $null = $rf.Handle; $null = $scrollHost.Handle
-                if (-not $rf.IsHandleCreated -or -not $scrollHost.IsHandleCreated) { throw "$($spec.Name) ReminderForm handles not created" }
-            } finally { $rf.Dispose() }
-        }
-        'THEME_FORMS_OK'
-    }
-} else {
-    Run-SubCase 'click1Countdown' {
-        $engine0 = New-StubEngine
-        $req0 = New-Object AgentElevation.BrokerRequestData
-        $req0.RequestId = 'req-countdown-0'; $req0.Reason = 'Zero timeout check'; $req0.WorkDir = 'C:\Windows'
-        $req0.ManifestSha256 = '0123456789abcdef' * 4; $req0.Click1TimeoutSeconds = 0; $req0.ScriptPreview = 'Write-Output 0'
-        $form0 = $engine0.BuildClick1Form($req0)
-        $lblCd0 = @((Get-AllDescendants $form0) | Where-Object { $_.Name -eq 'lblCountdown' })[0]
-        $initCd0 = $lblCd0.Text
-        $script:shownCd0 = $null
-        Invoke-ModalShown $form0 12000 { $script:shownCd0 = $lblCd0.Text }
-
-        $engine2 = New-StubEngine
-        $req2 = New-Object AgentElevation.BrokerRequestData
-        $req2.RequestId = 'req-countdown-2s'; $req2.Reason = '2s UTC countdown check'; $req2.WorkDir = 'C:\Windows'
-        $req2.ManifestSha256 = 'fedcba9876543210' * 4; $req2.Click1TimeoutSeconds = 2; $req2.ScriptPreview = 'Write-Output 2'
-        $form2 = $engine2.BuildClick1Form($req2)
-        $lblCd2 = @((Get-AllDescendants $form2) | Where-Object { $_.Name -eq 'lblCountdown' })[0]
-        $initCd2 = $lblCd2.Text
-        $texts = New-Object 'System.Collections.Generic.List[string]'
-        $texts.Add($initCd2) | Out-Null
-        $lblCd2.Add_TextChanged({ $texts.Add($lblCd2.Text) | Out-Null })
-
-        Start-Sleep -Milliseconds 1200
-        $script:afterShownUtcMs = 0L
-        $beforeShowUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs()
-        Invoke-ModalShown $form2 12000 { $script:afterShownUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs() } -AutoClose:$false
-        $afterTimeoutUtcMs = [AgentElevation.BrokerEngine]::GetUtcNowMs()
-
-        [ordered]@{
-            initCd0 = $initCd0; shownCd0 = $script:shownCd0; initCd2 = $initCd2
-            beforeShowUtcMs = $beforeShowUtcMs; afterShownUtcMs = $script:afterShownUtcMs
-            afterTimeoutUtcMs = $afterTimeoutUtcMs; countdownTexts = @($texts)
-        }
+    [ordered]@{
+        initCd0 = $initCd0; shownCd0 = $script:shownCd0; initCd2 = $initCd2
+        beforeShowUtcMs = $beforeShowUtcMs; afterShownUtcMs = $script:afterShownUtcMs
+        afterTimeoutUtcMs = $afterTimeoutUtcMs; countdownTexts = @($texts)
     }
 }
 
@@ -353,88 +100,29 @@ if ($DpiAware -eq 0) {
 
     function Start-StaProbesAsync {
         if ($null -ne $script:BgStaProbes -or $script:StaProbes.Count -eq 1) { return }
-        if (-not (Test-Path -LiteralPath $staProbePs1 -PathType Leaf)) {
-            [System.IO.File]::WriteAllText($staProbePs1, $staProbeCode, $Utf8Bom)
-        }
-        $staCache = Get-SharedHelperCacheDir -Context $ctx
-        $out1 = Join-Path $tempRoot 'sta_c1_probe_1.json'
-        $h1 = Start-BgChild -Context $ctx -PsFile $staProbePs1 -PsArgs @('-HelperPath', $helperPath, '-OutJsonPath', $out1, '-DpiAware', '1', '-CacheDir', $staCache) -Sta -TimeoutMs 60000
-        $script:BgStaProbes = @(
-            [pscustomobject]@{ Flag = 1; OutJson = $out1; Handle = $h1 }
-        )
-    }
-
-    function Confirm-StaProbesReady {
-        if ($script:StaProbes.Count -eq 1) { return }
-        Start-StaProbesAsync
-        foreach ($item in $script:BgStaProbes) {
-            $r = Wait-BgChild -Context $ctx -Handle $item.Handle
-            $flag = $item.Flag
-            $outJson = $item.OutJson
-            if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $outJson -PathType Leaf)) {
-                throw "Consolidated Click1 STA probe (DpiAware=$flag) failed (exit=$($r.ExitCode)): out=$($r.Stdout) err=$($r.Stderr)"
-            }
-            $data = (Get-Content -LiteralPath $outJson -Raw -Encoding UTF8) | ConvertFrom-Json
-            $script:StaProbes[$flag] = [pscustomobject]@{ Data = $data; Stdout = $r.Stdout }
-        }
+        $script:BgStaProbes = Start-ModalStaProbeBatch -Context $ctx -ProbeScriptPath $staProbePs1 -ProbeScriptCode $staProbeCode `
+            -HelperPath $helperPath -ModalHelpersPath $modalHelpersPath -TempRoot $tempRoot -OutPrefix 'sta_c1_probe' -DpiFlags @(1)
     }
 
     function Get-StaProbeResult([int]$DpiFlag) {
-        Confirm-StaProbesReady
+        Start-StaProbesAsync
+        Wait-ModalStaProbesReady -Context $ctx -BgProbes $script:BgStaProbes -StaProbes $script:StaProbes -ProbeLabel 'Click1'
         return $script:StaProbes[$DpiFlag]
-    }
-
-    function Confirm-SubCaseOk($ProbeObj, [string]$Key) {
-        $sc = $ProbeObj.Data.$Key
-        if (-not $sc) { throw "Missing subcase '$Key' in STA probe output" }
-        if (-not $sc.ok) { throw "STA subcase '$Key' failed: $($sc.error)" }
-        return $sc.data
     }
 
     Start-StaProbesAsync
 
-    Invoke-TestCase -Id 'A6-REPO-04B' -Name 'Repo BrokerEngine BuildClick1Form prominent -Reason banner, 96/144 DPI zero overlap, preview >= S(140), and resize' -Body {
+    Invoke-TestCase -Id 'A6-REPO-04B' -Name 'Repo BrokerEngine BuildClick1Form prominent -Reason banner (DPI-aware / DpiAware=1), zero overlap, preview >= S(140), and resize' -Body {
         $allSummaries = @()
         foreach ($dpiFlag in @(1)) {
-            $probe = Get-StaProbeResult $dpiFlag
-            $recs = @(Confirm-SubCaseOk $probe 'click1Layout')
-            if ($recs.Count -ne 3) { throw "Expected 3 Click1Form records (dpiFlag=$dpiFlag), got $($recs.Count)" }
-            foreach ($r in $recs) {
-                $tag = "dpi=$($r.dpiScale)/$($r.caseName)"
-                if ($r.handleBeforeShow -or $r.autoScaleMode -ne 'None') { throw "${tag}: handle/AutoScaleMode violation" }
-                if ($r.caseName -eq 'extreme_scroll' -and -not $r.initial.topScrollAutoScroll) { throw "${tag}: expected topScrollHost.AutoScroll=True" }
-                foreach ($snap in @($r.initial, $r.resized)) {
-                    $stag = "${tag}/$($snap.phase)"
-                    if ($snap.hasLegacyReasonRow) { throw "${stag}: metaPanel still has legacy Reason row" }
-                    if ($snap.accentColorHex -ne '#007ACC' -or $snap.contentBgHex -ne '#F0F6FC') { throw "${stag}: unexpected reasonBanner colors" }
-                    if (-not $snap.reasonBold -or $snap.reasonPt -lt 10.0) { throw "${stag}: reason font must be bold >= 10pt" }
-                    if ($snap.reasonHeight -lt $snap.reasonPrefHeight) { throw "${stag}: reason label cropped" }
-                    if ($snap.bannerRect.bottom -gt $snap.metaRect.top -or $snap.topHostRect.bottom -gt $snap.previewRect.top) { throw "${stag}: vertical overlap" }
-                    if ($snap.previewHdrMaxW -le 0 -or $snap.previewHdrHeight -lt $snap.previewHdrPrefHeight -or $snap.previewHdrRect.right -gt $snap.clientSize.w) { throw "${stag}: lblPreviewHdr layout violation" }
-                    if ($r.caseName -eq 'long_multiline' -and $snap.previewHdrText -notmatch 'truncated above 64 KB') { throw "${stag}: expected truncated header" }
-                    if ($r.caseName -eq 'short' -and $snap.previewHdrText -notmatch 'verbatim UTF-8') { throw "${stag}: expected verbatim header" }
-                    if ($snap.topHostRect.bottom -gt $snap.previewHdrRect.top -or $snap.previewHdrRect.bottom -gt $snap.previewRect.top) { throw "${stag}: preview header overlap" }
-                    if (-not $snap.topScrollAutoScroll -and $snap.metaRect.bottom -gt $snap.previewRect.top) { throw "${stag}: metaPanel overlaps txtPreview" }
-                    if ($snap.previewRect.h -lt $r.minPreviewScaled) { throw "${stag}: txtPreview.Height < S(140)" }
-                    foreach ($btnName in @('denyRect', 'proceedRect')) {
-                        $b = $snap.$btnName
-                        if ($b.top -lt $snap.previewRect.bottom -or $b.bottom -gt $snap.clientSize.h -or $b.right -gt $snap.clientSize.w -or $b.x -lt 0) {
-                            throw "${stag}: $btnName out of bounds"
-                        }
-                    }
-                }
-                if ($r.resized.clientSize.w -lt $r.initial.clientSize.w -and ($r.resized.reasonMaxW -ge $r.initial.reasonMaxW -or $r.resized.previewHdrMaxW -ge $r.initial.previewHdrMaxW)) {
-                    throw "${tag}: resize did not shrink wrap widths"
-                }
-            }
-            $allSummaries += ("dpi=$dpiFlag(scale=$($recs[0].dpiScale))")
+            $allSummaries += (Assert-Click1LayoutProbe -ProbeObj (Get-StaProbeResult $dpiFlag) -DpiFlag $dpiFlag)
         }
         "Verified BuildClick1Form prominent -Reason banner across $($allSummaries -join ', ')"
     }
 
     Invoke-TestCase -Id 'A6-REPO-05' -Name 'Repo BrokerEngine Click1Form click1DeadlineAt on click1_shown and UTC deadline countdown' -Body {
         $probe = Get-StaProbeResult 1
-        $res = Confirm-SubCaseOk $probe 'click1Countdown'
+        $res = Confirm-StaSubCaseOk -ProbeObj $probe -Key 'click1Countdown'
         if ($res.initCd0 -ne 'No timeout' -or $res.shownCd0 -ne 'No timeout') { throw "Case0 expected 'No timeout', got $($res.initCd0)/$($res.shownCd0)" }
         if ($res.initCd2 -ne 'Auto-cancels in 00:02') { throw "Case2 expected initial 'Auto-cancels in 00:02', got $($res.initCd2)" }
 

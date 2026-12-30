@@ -1,8 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Area 6 (Queue Reminder & UAC Pipe Modals): ReminderForm 96/144 DPI STA layout,
-SW_HIDE modal visibility under Node.js, Helper EXE --interactive modal visibility,
-and UacPipeSession frame / fail-closed EOF handling.
+Area 6 (Queue Reminder Modals): Click1Form & ReminderForm SW_HIDE modal visibility
+under Node.js and ReminderForm 96/144 DPI STA layout.
 #>
 [CmdletBinding()]
 param(
@@ -18,8 +17,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
-. (Join-Path $RepoRoot 'shared\test\TestCliResolvers.ps1')
 Import-Module (Join-Path $PSScriptRoot 'lib\SecurityTestHelpers.psm1') -Force
+$modalHelpersPath = Join-Path $PSScriptRoot 'lib\ModalTestHelpers.ps1'
+. $modalHelpersPath
 
 $ctx = New-SecurityTestContext -RepoRoot $RepoRoot -AgyNodePath $AgyNodePath -CacheDir $CacheDir -TempPrefix 'ae-modals-rem-'
 $tempRoot = $ctx.TempRoot
@@ -37,6 +37,7 @@ try {
     $staProbeCode = @'
 param(
     [Parameter(Mandatory = $true)][string]$HelperPath,
+    [Parameter(Mandatory = $true)][string]$ModalHelpersPath,
     [Parameter(Mandatory = $true)][string]$OutJsonPath,
     [int]$DpiAware = 0,
     [string]$CacheDir = ''
@@ -46,57 +47,16 @@ $ErrorActionPreference = 'Stop'
 
 . $HelperPath
 Initialize-BrokerHelperTypes -CacheDir $CacheDir
+. $ModalHelpersPath
 if ($DpiAware -ne 0) {
     [AgentElevation.BrokerEngine]::EnsureDpiAwareness()
 }
 
 $dpiScale = [double][AgentElevation.BrokerEngine]::GetSystemDpiScale()
-
-function New-StubEngine {
-    New-BrokerEngine `
-        -PreflightResult ([AgentElevation.PreflightResult]::Pass('STA probe')) `
-        -UacExitCode 1223
-}
-
-function Invoke-ModalShown([System.Windows.Forms.Form]$Form, [int]$TimeoutMs, [scriptblock]$OnShown, [bool]$AutoClose = $true) {
-    $Form.Opacity = 0.0
-    $Form.ShowInTaskbar = $false
-    $script:modalErr = $null
-    $script:modalTimedOut = $false
-    $timer = New-Object System.Windows.Forms.Timer
-    $timer.Interval = $TimeoutMs
-    $timer.Add_Tick({ $script:modalTimedOut = $true; $timer.Stop(); try { $Form.Close() } catch {} })
-    $Form.Add_Shown({
-        try { & $OnShown }
-        catch { $script:modalErr = $_.Exception.ToString() }
-        finally {
-            if ($AutoClose -or $null -ne $script:modalErr) {
-                $timer.Stop()
-                $null = $Form.BeginInvoke([System.Action]{ $Form.Close() })
-            }
-        }
-    })
-    $timer.Start()
-    [System.Windows.Forms.Application]::Run($Form)
-    $timer.Dispose()
-    $Form.Dispose()
-    if ($null -ne $script:modalErr) { throw $script:modalErr }
-    if ($script:modalTimedOut) { throw "Modal timed out (>${TimeoutMs}ms)" }
-}
-
 $subResults = [ordered]@{ dpiAware = ($DpiAware -ne 0); dpiScale = $dpiScale }
 
-function Run-SubCase([string]$Key, [scriptblock]$Body) {
-    try {
-        $data = & $Body
-        $subResults[$Key] = [ordered]@{ ok = $true; data = $data }
-    } catch {
-        $subResults[$Key] = [ordered]@{ ok = $false; error = $_.Exception.Message }
-    }
-}
-
-Run-SubCase 'reminderLayout' {
-    $engine = New-StubEngine
+Invoke-StaSubCase $subResults 'reminderLayout' {
+    $engine = New-ModalStubEngine
     $extremeLines = 1..45 | ForEach-Object { "Line $_`: Verify extreme multi-line active task summary clamps at 75% working area height with AutoScroll enabled and zero button explosion" }
     $cases = @(
         @{ Name = 'short'; Summary = 'Short task (req-short001)'; QueueCount = 1 },
@@ -166,18 +126,8 @@ Run-SubCase 'reminderLayout' {
 
     function Start-StaProbesAsync {
         if ($null -ne $script:BgStaProbes -or $script:StaProbes.Count -eq 2) { return }
-        if (-not (Test-Path -LiteralPath $staProbePs1 -PathType Leaf)) {
-            [System.IO.File]::WriteAllText($staProbePs1, $staProbeCode, $Utf8Bom)
-        }
-        $staCache = Get-SharedHelperCacheDir -Context $ctx
-        $out0 = Join-Path $tempRoot 'sta_rem_probe_0.json'
-        $out1 = Join-Path $tempRoot 'sta_rem_probe_1.json'
-        $h0 = Start-BgChild -Context $ctx -PsFile $staProbePs1 -PsArgs @('-HelperPath', $helperPath, '-OutJsonPath', $out0, '-DpiAware', '0', '-CacheDir', $staCache) -Sta -TimeoutMs 60000
-        $h1 = Start-BgChild -Context $ctx -PsFile $staProbePs1 -PsArgs @('-HelperPath', $helperPath, '-OutJsonPath', $out1, '-DpiAware', '1', '-CacheDir', $staCache) -Sta -TimeoutMs 60000
-        $script:BgStaProbes = @(
-            [pscustomobject]@{ Flag = 0; OutJson = $out0; Handle = $h0 },
-            [pscustomobject]@{ Flag = 1; OutJson = $out1; Handle = $h1 }
-        )
+        $script:BgStaProbes = Start-ModalStaProbeBatch -Context $ctx -ProbeScriptPath $staProbePs1 -ProbeScriptCode $staProbeCode `
+            -HelperPath $helperPath -ModalHelpersPath $modalHelpersPath -TempRoot $tempRoot -OutPrefix 'sta_rem_probe' -DpiFlags @(0, 1)
     }
 
     function Start-BgA6Repo02 {
@@ -400,34 +350,13 @@ Promise.all([runProbe('click1'), runProbe('reminder')])
         [System.IO.File]::WriteAllText($probePs1, $probeCode, $Utf8Bom)
         [System.IO.File]::WriteAllText($driverMjs, $driverCode, $Utf8NoBom)
         $visCache = Get-SharedHelperCacheDir -Context $ctx
-        $nl = Get-NodeLaunchSpec -Context $ctx
-        $script:BgA6Repo02 = Start-BgChild -Context $ctx -FilePath $nl.FilePath -ArgumentList @($driverMjs, $probePs1, $helperPath, $probeCsFile, $visCache) -Env $nl.Env -TimeoutMs 45000
-    }
-    function Confirm-StaProbesReady {
-        if ($script:StaProbes.Count -eq 2) { return }
-        Start-StaProbesAsync
-        foreach ($item in $script:BgStaProbes) {
-            $r = Wait-BgChild -Context $ctx -Handle $item.Handle
-            $flag = $item.Flag
-            $outJson = $item.OutJson
-            if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $outJson -PathType Leaf)) {
-                throw "Consolidated Reminder STA probe (DpiAware=$flag) failed (exit=$($r.ExitCode)): out=$($r.Stdout) err=$($r.Stderr)"
-            }
-            $data = (Get-Content -LiteralPath $outJson -Raw -Encoding UTF8) | ConvertFrom-Json
-            $script:StaProbes[$flag] = [pscustomobject]@{ Data = $data; Stdout = $r.Stdout }
-        }
+        $script:BgA6Repo02 = Start-BgNodeScript -Context $ctx -ArgumentList @($driverMjs, $probePs1, $helperPath, $probeCsFile, $visCache) -TimeoutMs 45000
     }
 
     function Get-StaProbeResult([int]$DpiFlag) {
-        Confirm-StaProbesReady
+        Start-StaProbesAsync
+        Wait-ModalStaProbesReady -Context $ctx -BgProbes $script:BgStaProbes -StaProbes $script:StaProbes -ProbeLabel 'Reminder'
         return $script:StaProbes[$DpiFlag]
-    }
-
-    function Confirm-SubCaseOk($ProbeObj, [string]$Key) {
-        $sc = $ProbeObj.Data.$Key
-        if (-not $sc) { throw "Missing subcase '$Key' in STA probe output" }
-        if (-not $sc.ok) { throw "STA subcase '$Key' failed: $($sc.error)" }
-        return $sc.data
     }
 
     Start-StaProbesAsync
@@ -471,7 +400,7 @@ Promise.all([runProbe('click1'), runProbe('reminder')])
         $allSummaries = @()
         foreach ($dpiFlag in @(0, 1)) {
             $probe = Get-StaProbeResult $dpiFlag
-            $recs = @(Confirm-SubCaseOk $probe 'reminderLayout')
+            $recs = @(Confirm-StaSubCaseOk -ProbeObj $probe -Key 'reminderLayout')
             if ($recs.Count -ne 3) { throw "Expected 3 ReminderForm records (dpiFlag=$dpiFlag), got $($recs.Count)" }
             if ($dpiFlag -eq 0 -and [Math]::Abs([double]$recs[0].dpiScale - 1.0) -gt 0.01) { throw "Expected 96 DPI (1.0), got $($recs[0].dpiScale)" }
             if ($dpiFlag -eq 1 -and [double]$recs[0].dpiScale -lt 1.0) { throw "Expected dpiScale >= 1.0, got $($recs[0].dpiScale)" }

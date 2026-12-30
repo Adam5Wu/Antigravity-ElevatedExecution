@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
-import { constructSidecarApp, createSidecarApp, isEntrypoint, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { constructSidecarApp, createSidecarApp, isEntrypoint, loadSidecarSdk, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
 import { createHelperTransport, PREFLIGHT_TIMEOUT_MS } from './helperProc.mjs';
@@ -202,8 +202,10 @@ export async function startBroker(options = {}) {
     process.on('exit', onExit);
   }
 
+  const { SidecarApp, Response: ResponseCtor } = await loadSidecarSdk();
+
   const sidecarLifecycle = createSidecarApp({
-    createApp: (opts) => constructSidecarApp({ webPort: opts.webPort, uiToken: opts.uiToken }),
+    createApp: (opts) => constructSidecarApp({ SidecarApp, webPort: opts.webPort, uiToken: opts.uiToken }),
     registerRoutes: (app) => {
       registerUiApi(app, {
         jobs,
@@ -215,6 +217,7 @@ export async function startBroker(options = {}) {
         openArchiveDir,
         webRoot: __dirname,
         logoPath: path.resolve(__dirname, '..', '..', 'assets', 'logo.svg'),
+        ResponseCtor,
       });
     },
     onServer: (server) => {
