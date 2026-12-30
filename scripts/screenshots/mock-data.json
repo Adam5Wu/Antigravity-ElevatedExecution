@@ -1,0 +1,95 @@
+{
+  "config": {
+    "click1TimeoutSeconds": 300,
+    "reminderIntervalSeconds": 300
+  },
+  "activeRequest": {
+    "protocolVersion": 2,
+    "mode": "FilePath",
+    "reason": "Inspect Windows Defender Firewall profile states",
+    "args": [
+      "advfirewall",
+      "show",
+      "allprofiles",
+      "state"
+    ],
+    "workDir": "C:\\Projects\\network-diagnostics",
+    "encoding": "auto",
+    "callerPlugin": "elevated-exec",
+    "targetMeta": {
+      "originalPath": "C:\\Windows\\System32\\netsh.exe",
+      "canonicalPath": "C:\\Windows\\System32\\netsh.exe"
+    },
+    "sourceMeta": {
+      "conversationId": "a1b2c3d4e5f60000",
+      "stepIndex": 12
+    },
+    "click1RemainingSeconds": 283
+  },
+  "queuedRequest": {
+    "protocolVersion": 2,
+    "mode": "ScriptText",
+    "reason": "Query AppInfo service status",
+    "script": "Get-Service -Name Appinfo | Format-Table -AutoSize\n",
+    "args": [],
+    "workDir": "C:\\Projects\\network-diagnostics",
+    "encoding": "auto",
+    "callerPlugin": "elevated-exec"
+  },
+  "audit": [
+    {
+      "requestId": "req-1a60c93f2e81",
+      "createdAt": "2026-11-24T22:10:05.000Z",
+      "startedAt": "2026-11-24T22:10:05.000Z",
+      "finishedAt": "2026-11-24T22:11:09.000Z",
+      "mode": "ScriptText",
+      "reason": "Restart Windows Print Spooler service",
+      "workDir": "C:\\Projects\\network-diagnostics",
+      "args": [],
+      "encoding": "auto",
+      "normalWindow": false,
+      "targetMeta": null,
+      "attribution": {
+        "workspace": "network-diagnostics",
+        "agentLabel": "Main Agent"
+      },
+      "manifestSha256": "8c14b2f0e93a4d715c68a20b9f3e71d46a20c8b5e19f47d23a6c08e51b9d42f0",
+      "outcome": "DENIED_CLICK1",
+      "exitCode": 1223,
+      "message": "Denied by user in Click-1 confirmation",
+      "scriptPreview": "Restart-Service -Name Spooler -Force\n",
+      "outputTail": ""
+    },
+    {
+      "requestId": "req-4d82b19e7a03",
+      "createdAt": "2026-11-24T22:18:10.000Z",
+      "startedAt": "2026-11-24T22:18:10.000Z",
+      "finishedAt": "2026-11-24T22:18:42.000Z",
+      "mode": "FilePath",
+      "reason": "Verify High-IL token groups (whoami.exe /groups)",
+      "workDir": "C:\\Projects\\network-diagnostics",
+      "args": [
+        "/groups"
+      ],
+      "encoding": "auto",
+      "normalWindow": false,
+      "targetMeta": {
+        "originalPath": "C:\\Windows\\System32\\whoami.exe",
+        "canonicalPath": "C:\\Windows\\System32\\whoami.exe",
+        "extension": ".exe",
+        "subsystem": "CUI",
+        "publisher": "Microsoft Windows"
+      },
+      "attribution": {
+        "workspace": "network-diagnostics",
+        "agentLabel": "Main Agent"
+      },
+      "manifestSha256": "5f92c1d84e0a3b6791d2e84c50a7b31f68d02e9c4a17b5830f6d2c9a81e4b703",
+      "outcome": "COMPLETED",
+      "exitCode": 0,
+      "message": "Completed with exit code 0",
+      "scriptPreview": "& 'C:\\Windows\\System32\\whoami.exe' '/groups'\r\nexit $LASTEXITCODE",
+      "outputTail": "Mandatory Label\\High Mandatory Level"
+    }
+  ]
+}

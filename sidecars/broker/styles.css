@@ -3,45 +3,32 @@
  * Syncs automatically with Antigravity light & dark themes via preload.js CSS variables.
  */
 :root {
-  color-scheme: light;
-  --ee-bg: var(--background, #f7f7f8);
-  --ee-surface: var(--card, #ffffff);
+  --ee-bg: var(--agy-bg);
+  --ee-surface: var(--agy-surface);
   --ee-term-bg: color-mix(in srgb, var(--ee-surface) 92%, #000000 4%);
-  --ee-fg: var(--foreground, #1d1f21);
-  --ee-fg-2: var(--secondary-foreground, #3d4348);
-  --ee-fg-muted: var(--muted-foreground, #616b74);
-  --ee-fg-faint: var(--placeholder, #949ea7);
-  --ee-border: var(--border, rgba(0, 0, 0, 0.12));
-  --ee-primary: var(--primary, #007acc);
-  --ee-primary-fg: var(--primary-foreground, #ffffff);
-  --ee-error: var(--error, #cb3d3d);
-  --ee-success: #1f8b4c;
-  --ee-warning: #b46d0a;
-  --ee-info: #0277bd;
+  --ee-fg: var(--agy-fg);
+  --ee-fg-2: var(--agy-fg-2);
+  --ee-fg-muted: var(--agy-fg-muted);
+  --ee-fg-faint: var(--agy-fg-faint);
+  --ee-border: var(--agy-border);
+  --ee-primary: var(--agy-primary);
+  --ee-primary-fg: var(--agy-primary-fg);
+  --ee-error: var(--agy-error);
+  --ee-success: var(--agy-success);
+  --ee-warning: var(--agy-warning);
+  --ee-info: var(--agy-info);
 
-  --ee-hover: color-mix(in srgb, var(--ee-fg) 6%, transparent);
-  --ee-field: color-mix(in srgb, var(--ee-fg) 4.5%, transparent);
-  --ee-badge-bg: color-mix(in srgb, var(--ee-fg) 8%, transparent);
-  --ee-ring: color-mix(in srgb, var(--ee-primary) 65%, transparent);
+  --ee-hover: var(--agy-hover);
+  --ee-field: var(--agy-field);
+  --ee-badge-bg: var(--agy-badge-bg);
+  --ee-ring: var(--agy-ring);
 
-  --ee-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-  --ee-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
-
-  --r-sm: 4px;
-  --r-md: 6px;
-  --r-lg: 8px;
+  --ee-font: var(--agy-font);
+  --ee-mono: var(--agy-mono);
 }
 
 :root[data-theme="dark"] {
-  color-scheme: dark;
   --ee-term-bg: color-mix(in srgb, var(--ee-bg) 82%, #000000 18%);
-  --ee-error: var(--error, #f87171);
-  --ee-success: #4ade80;
-  --ee-warning: #fbbf24;
-  --ee-info: #38bdf8;
-  --ee-hover: color-mix(in srgb, var(--ee-fg) 8%, transparent);
-  --ee-field: color-mix(in srgb, var(--ee-fg) 7%, transparent);
-  --ee-badge-bg: color-mix(in srgb, var(--ee-fg) 10%, transparent);
 }
 
 * {
@@ -59,10 +46,6 @@ html, body {
   font-size: 12.5px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
-}
-
-.hidden {
-  display: none !important;
 }
 
 button, input, select {

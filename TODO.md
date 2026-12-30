@@ -21,4 +21,4 @@ Separate Medium-IL Side Panel activity history (stored under the broker's user-w
 
 ### Rationale
 
-Harden data directory ACLs grants the current user FullControl on the broker's Medium-IL data directory so the Side Panel can perform manual 2-click archival and automatic 200-line or 5 MiB rotation into `.jsonl.gz` files atomically without UAC prompts. Placing append-only or restrictive ACLs on that user-owned folder would break zero-UAC rotation while offering weak tamper resistance; isolating High-IL execution records under `C:\ProgramData\AgentElevation\audit\` cleanly separates Side Panel UX from the OS privilege boundary.
+Hardening data directory ACLs grants the current user FullControl on the broker's Medium-IL data directory so the Side Panel can perform manual 2-click archival and automatic threshold rotation into `.jsonl.gz` files atomically without UAC prompts. Placing append-only or restrictive ACLs on that user-owned folder would break zero-UAC rotation while offering weak tamper resistance; isolating High-IL execution records under `C:\ProgramData\AgentElevation\audit\` cleanly separates Side Panel UX from the OS privilege boundary.

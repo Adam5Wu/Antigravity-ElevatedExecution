@@ -33,7 +33,7 @@ try {
         $files = [ordered]@{
             'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
             'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v2.schema.json' = '{}'
-            'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'
+            'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'; 'scripts\screenshots\capture-screenshots.mjs' = 's'
             'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
             'sidecars\broker\broker_helper.ps1' = 'h'; 'sidecars\broker\helper_hash.ps1' = '#hh'; 'sidecars\broker\helper\Program.cs' = 'c'; 'sidecars\broker\helper\BrokerEngine.cs' = 'e'
             'sidecars\broker\index.html' = 'i'; 'sidecars\broker\styles.css' = 'c'; 'sidecars\broker\app.js' = 'a'; 'sidecars\broker\ui\twoClick.js' = 'u'
@@ -66,10 +66,10 @@ try {
         }
 
         $null = & $fakeReg -PluginDir $dest -Force 6>$null
-        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper_hash.ps1', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\twoClickArm.js')) {
+        foreach ($rel in @('plugin.json', 'README.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper_hash.ps1', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\themeTokens.css', 'shared\ui\twoClickArm.js')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
         }
-        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'docs\ipc-requests.v1.schema.json', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'sidecars\broker\ui\theme.js', 'shared\test')) {
+        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'sidecars\broker\ui\theme.js', 'shared\test')) {
             if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
         }
         $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
@@ -142,10 +142,15 @@ try {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $unpackedDir)
         if (Test-Path -LiteralPath (Join-Path $unpackedDir '.git')) { throw 'Release zip must not contain .git' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'tests')) { throw 'Release zip must not contain tests/' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'scripts')) { throw 'Release zip must not contain scripts/' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'TODO.md')) { throw 'Release zip must not contain TODO.md' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'docs\ipc-requests.v1.schema.json')) { throw 'Release zip must not contain docs\ipc-requests.v1.schema.json' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\test')) { throw 'Release zip must not contain shared\test' }
         if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\ps\Mirror-PluginFiles.ps1') -PathType Leaf)) {
             throw 'Release zip missing flattened shared\ps\Mirror-PluginFiles.ps1'
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\ui\themeTokens.css') -PathType Leaf)) {
+            throw 'Release zip missing flattened shared\ui\themeTokens.css'
         }
         $pngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter '*.png' -Recurse -File)
         if ($pngs.Count -gt 0) { throw "Release zip unexpectedly included PNG screenshots: $($pngs[0].FullName)" }
@@ -191,6 +196,17 @@ process.stdout.write(`UNPACKED_OK:${bundle.hash}:${bundle.files.length}`);
             throw "Unpacked main.mjs + classicUiBundle smoke check failed (exit=$($smokeRes.ExitCode)): out=$($smokeRes.Stdout) err=$($smokeRes.Stderr)"
         }
 
+        $realCopyDir = Join-Path $tempRoot 'rel_real_copy'
+        $null = & (Join-Path $RepoRoot 'Register-Plugin.ps1') -PluginDir $realCopyDir -Force 6>$null
+        $null = Test-PluginRegisteredLayout -PluginRoot $realCopyDir -RequiredRelPaths @(
+            'plugin.json',
+            'LICENSE',
+            'README.md',
+            'docs\IPC.md',
+            'docs\ipc-requests.v2.schema.json',
+            'shared\ui\themeTokens.css'
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
+
         $isoRegDir = Join-Path $tempRoot 'rel_iso_registered'
         $unpackedReg = Join-Path $unpackedDir 'Register-Plugin.ps1'
         $null = & $unpackedReg -PluginDir $isoRegDir 6>$null
@@ -210,9 +226,18 @@ process.stdout.write(`UNPACKED_OK:${bundle.hash}:${bundle.files.length}`);
             'shared\js\sidecarBootstrap.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
+            'shared\ui\themeTokens.css',
             'shared\ui\twoClickArm.js'
-        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'sidecars\broker\ui\theme.js', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
-        "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, and isolated Register-Plugin -PluginDir passed"
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\ui\theme.js', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
+
+        $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
+        foreach ($docRoot in @($realCopyDir, $unpackedDir, $isoRegDir)) {
+            $linkRes = Invoke-Child -PsFile $docsGate -PsArgs @('-RepoRoot', $docRoot, '-CheckRelativeLinksOnly', '-Quiet') -TimeoutMs 30000
+            if ($linkRes.ExitCode -ne 0) {
+                throw "Invoke-RepoEncodingAndDocsCheck -CheckRelativeLinksOnly failed for '$docRoot' (exit=$($linkRes.ExitCode)): $($linkRes.Stdout) $($linkRes.Stderr)"
+            }
+        }
+        "Built $zipPath, verified SHA256SUMS.txt + unpacked layout, real copy-mode + isolated Register-Plugin -PluginDir passed, and relative links verified"
     }
 
     Invoke-TestCase -Id 'A2-T1-09' -Name 'Multi-file helper/*.cs <sha16> hash parity across Node (helperProc.mjs), PS (broker_helper.ps1), and Installer (Install-ElevationRunner.ps1)' -Body {

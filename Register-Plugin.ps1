@@ -83,6 +83,7 @@ if (-not $LinkSource) {
         'shared\js\fsAtomic.mjs',
         'shared\ui\sidecarClient.js',
         'shared\ui\themeSync.js',
+        'shared\ui\themeTokens.css',
         'shared\ui\twoClickArm.js'
     )) {
         [void]$bundle.Add($rel)
@@ -173,6 +174,7 @@ if (-not $LinkSource) {
         'shared\js\fsAtomic.mjs',
         'shared\ui\sidecarClient.js',
         'shared\ui\themeSync.js',
+        'shared\ui\themeTokens.css',
         'shared\ui\twoClickArm.js'
     )
 }

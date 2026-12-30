@@ -32,7 +32,7 @@ C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1 (WinSta0\Default, High
 
 Because `POST /ipc/requests` accepts requests from any local plugin holding the runtime bearer token, Click-1 never trusts client-asserted target metadata or publishers:
 
-- **Pre-stage validation ordering**: All target path, reparse, subsystem, disk-read matching, and wrapper synthesis checks execute in `sidecars/broker/ipc.mjs` and `attribution.mjs` before staging a manifest or claiming the idle fast-path slot, and the idle attribution promise runs outside the 8 s pre-flight timeout timer.
+- **Pre-stage validation ordering**: All target path, reparse, subsystem, disk-read matching, and wrapper synthesis checks execute in `sidecars/broker/ipc.mjs` and `attribution.mjs` before staging a manifest or claiming the idle fast-path slot, and the idle attribution promise runs outside the `PREFLIGHT_TIMEOUT_MS` pre-flight timer in `sidecars/broker/helperProc.mjs`.
 - **FilePath mode**: Callers must omit `script` and provide non-null `targetMeta.canonicalPath`. The broker verifies that the canonical path is on a local drive, that the target and every ancestor directory are non-reparse, and that the file matches an allowlisted executable extension and PE subsystem, ignoring client-supplied extension, subsystem, and publisher. The broker verifies Authenticode on-disk, synthesizes the wrapper internally, and stages empty manifest args.
 - **ScriptFile mode**: Restricted strictly to `.ps1` targets on a verified non-reparse path and ancestor chain, rejecting `oem` encoding. The broker reads the file directly from disk (stripping UTF-8/UTF-16 BOMs), verifies that the disk content matches the caller's `script` text, stages the broker-read bytes, and computes Authenticode attribution on-disk.
 - **ScriptText and ScriptBlock modes**: Client-supplied target metadata is cleared to `null`. Click-1 renders `"Unsigned script text, requested by <callerPlugin>"` using neutral foreground colors rather than signed-publisher green styling.
@@ -49,7 +49,7 @@ In `UacPipeSession.cs`, if the pipe disconnects without an explicit exit or erro
 
 ## Pre-Flight Gate and Helper Executable Boundary
 
-`PreflightNative` (`sidecars/broker/helper/PreflightNative.cs`, zero System.Web.Extensions or regex dependencies) validates desktop interactivity and runner integrity synchronously on request arrival, prior to Click-1, and prior to UAC launch within an 8 s limit:
+`PreflightNative` (`sidecars/broker/helper/PreflightNative.cs`, zero System.Web.Extensions or regex dependencies) validates desktop interactivity and runner integrity synchronously on request arrival, prior to Click-1, and prior to UAC launch within the `PREFLIGHT_TIMEOUT_MS` limit defined in `sidecars/broker/helperProc.mjs`:
 
 - **Session checks (exit 1202)**: Rejects Session 0, non-WinSta0 window stations, non-Default or hidden `exebox-*` thread desktops, disconnected or locked WTS sessions (Win+L), and Secure Desktop input locks.
 - **Runner integrity checks (exit 1204)**: Walks every path segment for reparse points, checks raw-SID ACL compliance on parent and files, rejects Zone.Identifier streams, and parses `runner.json` using a strict char-by-char scanner rejecting duplicate keys, invalid UTF-8, trailing data, and non-integer tokens.
@@ -63,7 +63,7 @@ In `UacPipeSession.cs`, if the pipe disconnects without an explicit exit or erro
 - **Locked High-IL environment**: Prior to type loading or script execution, the runner locks TEMP, TMP, PATH, PATHEXT, and PSModulePath to admin-controlled locations.
 - **CLI path validation (exit 1206)**: `tools/Invoke-Elevated.ps1` rejects empty inputs, URI schemes, UNC or device paths, and non-local working directories before touching the filesystem. FilePath mode restricts targets to `.exe`, `.com`, `.msc`, `.cpl`, and `.msi`, resolving unqualified executable names strictly from System32 and HKLM PATH while omitting `script` and sending raw `args` under protocol version 2. ScriptFile mode restricts inputs to `.ps1` and rejects `-Encoding oem`.
 - **Constant-time bearer auth and no JSON GET routes**: `ipc.mjs` enforces strict protocol version 2 validation (`additionalProperties: false`, non-empty `callerPlugin`, strict boolean `normalWindow`), validates Bearer tokens with `crypto.timingSafeEqual` before buffering payloads, returns `{ ok: false, error: 'unauthorized' }` on 401, drains unauthenticated bodies without buffering, and returns 405 (`method_not_allowed`) on non-POST `/ipc/requests` calls. `uiApi.mjs` exposes zero JSON data GET routes (GET serves static assets only; all UI state and actions require token-protected POST requests).
-- **Archive anti-bomb protection**: `audit.mjs` restricts archive names to `audit-[A-Za-z0-9._-]+\.jsonl\.gz`, verifies non-reparse containment on every access, caps decompressed archive output at 16 MiB, and renders all Side Pane text strictly through `textContent` (zero `innerHTML`).
+- **Archive anti-bomb protection**: `audit.mjs` restricts archive names to `audit-[A-Za-z0-9._-]+\.jsonl\.gz`, verifies non-reparse containment on every access, caps decompressed archive output via the byte limit enforced in `sidecars/broker/audit.mjs`, and renders all Side Pane text strictly through `textContent` (zero `innerHTML`).
 
 ---
 

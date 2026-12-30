@@ -60,11 +60,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-ElevationRunner.ps1
 ```
 
-> **Upgrading from v1.x to v2.0.0**: Runner protocol 2 stays unchanged, so existing `v1.1.0`/`v1.2.0` runner installs continue working immediately after `Register-Plugin.ps1`. Re-run `Install-ElevationRunner.ps1` as Administrator if upgrading from `v1.0.0` or updating `C:\Program Files\AgentElevation\`.
+> **Upgrading from v1.x to v2.0.0**: Broker IPC now requires `protocolVersion: 2` (`1` is rejected or fails pre-flight with exit 1203; update peer plugins and CLI callers alongside `Register-Plugin.ps1`). Runner protocol 2 stays unchanged, so existing `v1.1.0`/`v1.2.0` runner installs continue working immediately after `Register-Plugin.ps1`. Re-run `Install-ElevationRunner.ps1` as Administrator if upgrading from `v1.0.0` or updating `C:\Program Files\AgentElevation\`.
 
 ## Usage
 
-Open the **Auxiliary Side Pane** from the sidecar panel menu or `[Elevated Execution](sidecar://elevated-exec/broker/)` in chat to inspect the reason banner, caller plugin attribution, Authenticode status, manifest SHA-256, script preview, live stdout/stderr output, and gzip audit archives.
+Open the **Auxiliary Side Pane** from the sidecar panel menu or `sidecar://elevated-exec/broker/` in chat to inspect the reason banner, caller plugin attribution, Authenticode status, manifest SHA-256, script preview, live stdout/stderr output, and gzip audit archives.
 
 Invoke the validating CLI directly (or call `POST /ipc/requests` per [docs/IPC.md](docs/IPC.md)):
 
@@ -89,7 +89,7 @@ Here `<plugin-root>` defaults to `$HOME\.gemini\config\plugins\elevated-exec`. A
 | 0 or child Int32 | COMPLETED | Script or executable finished with its exact Int32 exit code. |
 | 1201 | CANCELLED | Request cancelled prior to execution (QUEUED, AWAITING_CLICK1, AWAITING_UAC). |
 | 1202 | SESSION_NOT_INTERACTIVE | Session locked, disconnected, non-interactive desktop, or Secure Desktop active. |
-| 1203 | SIDECAR_UNAVAILABLE | Broker stopped, runtime metadata missing/stale, pre-flight timeout, or SSE drop. |
+| 1203 | SIDECAR_UNAVAILABLE | Broker stopped, runtime metadata missing/stale, `protocolVersion` mismatch, pre-flight timeout, or SSE drop. |
 | 1204 | RUNNER_INVALID / RUNNER_PRECONNECT_EXIT | Runner missing/outdated, ACL or reparse failure, or pre-connect exit. |
 | 1205 | SHA256_MISMATCH | Frozen manifest SHA-256 verification failed inside the High-IL runner. |
 | 1206 | INVALID_ARGS | Invalid arguments, disallowed target, reparse path, or invalid UTF-8 script. |
@@ -109,28 +109,15 @@ Runtime environment variables:
 
 ## Testing
 
-Run the non-elevated programmatic verification suite (focused sub-suites executed in parallel across a persistent PowerShell worker pool via the shared test runner with conditional C# DLL/EXE cache warmup, RAM scratch isolation, and an isolated SLA check):
+Run the non-elevated programmatic verification suite in parallel across a persistent PowerShell worker pool via the shared test runner (with conditional C# DLL/EXE cache warmup, RAM scratch isolation, and an isolated SLA pass):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
 ```
 
-Supported runner options:
+Key options: `-Only <pattern[,pattern]>` (for example `BrowserUi`, `ScreenshotCheck`, `ScreenshotModalCheck`, or `Screenshots`), `-MaxWorkers <int>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-Sequential` (alias `-Serial`, triage only), `-NoRamTemp`, `-JsonReport <path>`, `-QuietPass`, `-CiOnly` (GitHub Actions headless mode), `-AgyNodePath <path>`, `-NoIsolateSla`, and `-RepoRoot <path>`.
 
-- `-Only <pattern[,pattern]>`: Filter to matching sub-suite names (for example `-Only Test-BrokerUi,Test-EncodingAndSyntax` or `-Only BrowserUi`).
-- `-MaxWorkers <int>`: Override worker-pool concurrency (`0` auto-detects CPU and SMT topology; overridable via `AGY_TEST_MAX_WORKERS`).
-- `-Order <shuffle|reverse|canonical>`: Control sub-suite and test-case execution order (`shuffle` by default; routine runs execute in parallel across the persistent worker pool).
-- `-OrderSeed <int>`: Replay an exact positive Int32 shuffle permutation reported by `[ORDER]`.
-- `-Sequential` (alias `-Serial`): Reserved strictly for failure triage and reproduction, forcing selected sub-suites to run one at a time.
-- `-NoRamTemp`: Disable CRB RAMDisk scratch redirection and keep temporary test files under standard `%TEMP%`.
-- `-JsonReport <path>`: Write aggregated machine-readable results, order replay metadata, and timing summaries.
-- `-QuietPass`: Suppress stdout/stderr details for passing sub-suites and print compact pass status.
-- `-CiOnly`: Reserved for GitHub Actions CI (`windows-latest`) headless mode; local runs should omit it to execute the full suite including interactive desktop probes.
-- `-AgyNodePath <path>`: Override Node.js executable path (auto-resolves Antigravity Node or system node by default).
-- `-NoIsolateSla`: Run SLA checks inline with parallel suites rather than in a clean post-parallel pass.
-- `-RepoRoot <path>`: Target repository directory (defaults to parent of `tests/`).
-
-The `BrowserUi` end-to-end suite (`tests/Test-BrowserUi.mjs`) launches headless Chromium/Edge (overridable via `ANTIGRAVITY_TEST_BROWSER`) against a live broker and fails if any console error, page error, or unexpected HTTP status occurs.
+`BrowserUi` (`tests/Test-BrowserUi.mjs`) exercises the live broker in headless Chromium (`ANTIGRAVITY_TEST_BROWSER` override), while `ScreenshotCheck` and `ScreenshotModalCheck` verify panel and WinForms modal rendering in zero-mutation dry-run mode. See [TESTING_STANDARDS.md](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for the shared runner, RAM scratch, budget, and linting contract.
 
 ## Troubleshooting
 

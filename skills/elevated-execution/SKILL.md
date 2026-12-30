@@ -78,7 +78,7 @@ Every run concludes with `[elevated-exec] OUTCOME=<OUTCOME> EXIT=<int32>`:
 - **0 / child Int32 (`COMPLETED`)**: Command finished with exact child exit code.
 - **1201 (`CANCELLED`)**: Cancelled before High-IL execution.
 - **1202 (`SESSION_NOT_INTERACTIVE`)**: Session locked, disconnected, or Secure Desktop active — ask the user to unlock `WinSta0\Default`.
-- **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, SSE EOF, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
+- **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, `protocolVersion` mismatch, SSE EOF, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
 - **1204 (`RUNNER_INVALID`)**: Runner incomplete, ACL/reparse error, or pre-connect failure — re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
 - **1205 (`SHA256_MISMATCH`)**: Manifest checksum mismatch inside runner.
 - **1206 (`INVALID_ARGS`)**: Bad parameter, disallowed target path/extension, or invalid UTF-8 input.

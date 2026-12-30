@@ -1,0 +1,28 @@
+{
+  "RequestId": "req-7f3a9c21b04e",
+  "Mode": "FilePath",
+  "CallerPlugin": "elevated-exec",
+  "Reason": "Inspect Windows Defender Firewall profile states",
+  "WorkDir": "C:\\Projects\\network-diagnostics",
+  "Args": [
+    "advfirewall",
+    "show",
+    "allprofiles",
+    "state"
+  ],
+  "HasTargetMeta": true,
+  "TargetPath": "C:\\Windows\\System32\\netsh.exe",
+  "TargetSubsystem": "CUI",
+  "TargetPublisher": "Microsoft Windows",
+  "ManifestSha256": "7e4a9f0c2b81d6e54c39a81f0b2d4e7a9c18f5b20d6a3e8c4b17f9a2d5c0e314",
+  "Click1TimeoutSeconds": 283,
+  "ScriptTruncated": false,
+  "ScriptPreview": "& 'C:\\Windows\\System32\\netsh.exe' 'advfirewall' 'show' 'allprofiles' 'state'\nexit $LASTEXITCODE",
+  "IsSubagent": false,
+  "AttributionAgentLabel": "Main Agent",
+  "AttributionRole": "",
+  "Workspace": "network-diagnostics",
+  "ConversationId": "a1b2c3d4",
+  "StepIndex": "12",
+  "ToolCallId": ""
+}

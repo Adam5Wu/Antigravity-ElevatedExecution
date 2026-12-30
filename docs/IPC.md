@@ -59,7 +59,7 @@ Canonical exit codes (aligned across `shared/js/elevatedClient.mjs`, `tools/Invo
 | 0 or child Int32 | COMPLETED | OK | Execution finished with the child process exit code. |
 | 1201 | CANCELLED | CANCELLED | Cancelled prior to execution (QUEUED, AWAITING_CLICK1, AWAITING_UAC). |
 | 1202 | SESSION_NOT_INTERACTIVE | SESSION_NOT_INTERACTIVE | Interactive WinSta0\Default desktop unavailable or locked. |
-| 1203 | SIDECAR_UNAVAILABLE | SIDECAR_UNAVAILABLE | Broker unavailable, stale runtime metadata, pre-flight timeout, or SSE EOF. |
+| 1203 | SIDECAR_UNAVAILABLE | SIDECAR_UNAVAILABLE | Broker unavailable, stale runtime metadata, `protocolVersion` mismatch, pre-flight timeout, or SSE EOF. |
 | 1204 | RUNNER_INVALID / RUNNER_PRECONNECT_EXIT | RUNNER_UNAVAILABLE | Runner missing, ACL or reparse failure, or pre-connect exit. |
 | 1205 | SHA256_MISMATCH | SHA256_MISMATCH | Manifest SHA-256 verification failed inside the High-IL runner. |
 | 1206 | INVALID_ARGS | INVALID_ARGS | Request validation or local path/target check failed. |

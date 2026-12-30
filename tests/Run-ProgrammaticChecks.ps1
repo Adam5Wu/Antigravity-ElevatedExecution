@@ -134,7 +134,8 @@ foreach ($csName in @(
     'Test-BrokerModalsUacPipe.ps1',
     'Test-Decoder.ps1',
     'Test-BrokerBootCache.mjs',
-    'Test-BrokerExeFastPath.mjs'
+    'Test-BrokerExeFastPath.mjs',
+    'ScreenshotModalCheck'
 )) {
     [void]$csharpDependentSuites.Add($csName)
 }
@@ -175,6 +176,8 @@ try {
         @{ Name = 'Test-BrokerIpcAttribution.mjs';     Group = 'ipc';         Weight = 56;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-BrokerIpcScriptFileAttr.mjs';  Group = 'ipc';         Weight = 58;  UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $false }
         @{ Name = 'Test-PreflightSla.ps1';             Group = 'sla';         Weight = 35;  UsesCache = $true;  UsesAgyNode = $true;  ForwardCiOnly = $true;  NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = ((-not $NoIsolateSla) -and (-not $Sequential)); IsolatedProcess = $false }
+        @{ Name = 'ScreenshotCheck';                   Path = (Join-Path $RepoRoot 'scripts\screenshots\capture-screenshots.mjs');       Group = 'screenshots'; Weight = 25; UsesCache = $false; UsesAgyNode = $true;  ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $true;  SerialOnly = $false; IsolatedProcess = $false; NoJsonReport = $true; Arguments = @('--check') }
+        @{ Name = 'ScreenshotModalCheck';              Path = (Join-Path $RepoRoot 'scripts\screenshots\Capture-ModalScreenshots.ps1');  Group = 'screenshots'; Weight = 30; UsesCache = $true;  UsesAgyNode = $false; ForwardCiOnly = $false; NeedsDecoder = $false; RequiresBrowser = $false; SerialOnly = $false; IsolatedProcess = $true;  CiSafe = $true; NoJsonReport = $true; Arguments = @('-Check') }
     )
 
     $aliasMap = @{
@@ -189,6 +192,7 @@ try {
         'Test-BrokerIpcCore'            = @('Test-BrokerIpcCore.mjs', 'Test-BrokerIpcAuthAndQueue.mjs')
         'Test-BrokerIpcAttribution'     = @('Test-BrokerIpcAttribution.mjs', 'Test-BrokerIpcScriptFileAttr.mjs')
         'BrowserUi'                     = @('Test-BrowserUi.mjs')
+        'Screenshots'                   = @('ScreenshotCheck', 'ScreenshotModalCheck')
     }
     $resolvedOnly = @()
     if ($Only -and $Only.Count -gt 0) {
@@ -226,17 +230,19 @@ try {
 
     $suites = New-Object 'System.Collections.Generic.List[object]'
     foreach ($sp in $suiteSpecs) {
-        $fullPath = Join-Path $PSScriptRoot $sp.Name
+        $fullPath = if ($sp.ContainsKey('Path') -and -not [string]::IsNullOrWhiteSpace([string]$sp.Path)) { [string]$sp.Path } else { Join-Path $PSScriptRoot $sp.Name }
         if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
             throw "Missing test module: $fullPath"
         }
-        $isMjs = $sp.Name -like '*.mjs'
+        $isMjs = ($sp.Name -like '*.mjs') -or ($fullPath -like '*.mjs')
+        $noJsonReport = $sp.ContainsKey('NoJsonReport') -and [bool]$sp.NoJsonReport
+        $suiteArgs = if ($sp.ContainsKey('Arguments') -and $null -ne $sp.Arguments) { [string[]]@($sp.Arguments) } else { @() }
         $suites.Add([pscustomobject]@{
             Name              = $sp.Name
             Path              = $fullPath
             Kind              = if ($isMjs) { 'mjs' } else { 'ps1' }
             Group             = $sp.Group
-            CiSafe            = $true
+            CiSafe            = if ($sp.ContainsKey('CiSafe')) { [bool]$sp.CiSafe } else { $true }
             SerialOnly        = [bool]$sp.SerialOnly
             IsolatedProcess   = [bool]$sp.IsolatedProcess
             Weight            = [double]$sp.Weight
@@ -248,7 +254,8 @@ try {
             UsesCache         = [bool]$sp.UsesCache
             UsesAgyNode       = [bool]$sp.UsesAgyNode
             UsesNode          = [bool]$sp.UsesAgyNode
-            Arguments         = @()
+            NoJsonReport      = $noJsonReport
+            Arguments         = $suiteArgs
             ReportFile        = ''
         }) | Out-Null
     }
@@ -265,6 +272,12 @@ try {
 
         $needsWarmCache = $false
         foreach ($sel in $ctx.Selected) {
+            if ($csharpDependentSuites.Contains($sel.Name)) {
+                $needsWarmCache = $true
+            }
+            if ($sel.NoJsonReport) {
+                continue
+            }
             $repFile = Join-Path $tempReportDir ($sel.Name + '.json')
             $sel.ReportFile = $repFile
             $suiteReportMap[$sel.Name] = $repFile
@@ -280,9 +293,6 @@ try {
                 }
                 $sel.Arguments = $psArgs
             }
-            if ($csharpDependentSuites.Contains($sel.Name)) {
-                $needsWarmCache = $true
-            }
         }
 
         if ($needsWarmCache) {
@@ -295,6 +305,31 @@ try {
 
     $onSuiteComplete = {
         param($suite, $row, $ctx)
+        if ($suite.NoJsonReport) {
+            $isSkip = $row.Status -eq 'SKIP'
+            $isPass = $row.Status -eq 'PASS'
+            $allResults.Add([pscustomobject]@{
+                id         = $row.Name
+                area       = 'screenshots'
+                tier       = 'Check'
+                name       = $row.Name
+                status     = $row.Status
+                passed     = ($row.Status -ne 'FAIL')
+                detail     = if ($isSkip) { 'Skipped' } elseif ($isPass) { 'OK' } else { "Exited with code $($row.ExitCode)" }
+                durationMs = [int][Math]::Round($row.ElapsedSeconds * 1000.0)
+            }) | Out-Null
+            $moduleStatuses.Add([pscustomobject]@{
+                module    = $row.Name
+                exitCode  = [int]$row.ExitCode
+                elapsedMs = [int][Math]::Round($row.ElapsedSeconds * 1000.0)
+                total     = 1
+                passed    = if ($isPass) { 1 } else { 0 }
+                failed    = if ($row.Status -eq 'FAIL') { 1 } else { 0 }
+                skipped   = if ($isSkip) { 1 } else { 0 }
+                status    = $row.Status
+            }) | Out-Null
+            return
+        }
         $repFile = if ($suiteReportMap.ContainsKey($row.Name)) { $suiteReportMap[$row.Name] } else { '' }
         $modData = $null
         if ($repFile -and (Test-Path -LiteralPath $repFile -PathType Leaf)) {
