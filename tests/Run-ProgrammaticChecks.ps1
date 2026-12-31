@@ -17,7 +17,8 @@ param(
     [string]$Order = 'shuffle',
     [Nullable[int]]$OrderSeed = $null,
     [int]$MaxWorkers = 0,
-    [switch]$NoRamTemp
+    [switch]$NoRamTemp,
+    [switch]$AlwaysClean
 )
 
 Set-StrictMode -Version Latest
@@ -367,6 +368,7 @@ try {
         -OrderSeed $OrderSeed `
         -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
         -NoRamTemp:$NoRamTemp `
+        -AlwaysClean:$AlwaysClean `
         -QuietPass:$QuietPass `
         -CiOnly:$CiOnly `
         -MaxWorkers $MaxWorkers `
