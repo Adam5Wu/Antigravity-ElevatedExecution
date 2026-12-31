@@ -1,0 +1,32 @@
+{
+  "repoName": "Antigravity-ElevatedExecution",
+  "includeShared": false,
+  "testPatterns": ["tests/**", "scripts/screenshots/**"],
+  "features": [
+    {
+      "name": "Client CLI, Elevation Runner & Packaging",
+      "implementation": ["tools/Invoke-Elevated.ps1", "Install-ElevationRunner.ps1", "runner/*"],
+      "tests": ["tests/Test-Cli*.ps1", "tests/Test-Decoder.ps1", "tests/Test-InstallerAndPackaging.ps1", "tests/Test-Packaging.ps1", "tests/Test-RunnerManifest.ps1", "tests/lib/CliTestHelpers.ps1"]
+    },
+    {
+      "name": "Sidecar Broker Backend, Pre-Flight & IPC",
+      "implementation": ["sidecars/broker/*.mjs", "sidecars/broker/*.ps1"],
+      "tests": ["tests/Test-BrokerAuditAndCache.mjs", "tests/Test-BrokerBootCache.mjs", "tests/Test-BrokerExeFastPath.mjs", "tests/Test-BrokerIpc*.mjs", "tests/Test-Preflight*.ps1", "tests/lib/brokerTestHarness.mjs"]
+    },
+    {
+      "name": "WinForms Helper & UAC Modals (C#)",
+      "implementation": ["sidecars/broker/helper/*.cs"],
+      "tests": ["tests/Test-BrokerModals*.ps1", "tests/lib/ModalTestHelpers.ps1"]
+    },
+    {
+      "name": "Sidecar Web UI & Screenshots",
+      "implementation": ["sidecars/broker/app.js", "sidecars/broker/index.html", "sidecars/broker/styles.css", "sidecars/broker/ui/*.js"],
+      "tests": ["tests/Test-BrokerUi.mjs", "tests/Test-BrowserUi.mjs", "scripts/screenshots/capture-screenshots.mjs", "scripts/screenshots/Capture-ModalScreenshots.ps1"]
+    },
+    {
+      "name": "Registration, Lint, CI & Shared Test Infrastructure",
+      "implementation": ["Register-Plugin.ps1", "eslint.config.mjs", ".github/workflows/*.yml"],
+      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-EncodingAndSyntax.ps1", "tests/TestKit.psm1", "tests/lib/SecurityTestHelpers.psm1"]
+    }
+  ]
+}

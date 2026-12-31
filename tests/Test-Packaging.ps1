@@ -144,6 +144,8 @@ try {
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'tests')) { throw 'Release zip must not contain tests/' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'scripts')) { throw 'Release zip must not contain scripts/' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'TODO.md')) { throw 'Release zip must not contain TODO.md' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'SLoC.md')) { throw 'Release zip must not contain SLoC.md' }
+        if (Test-Path -LiteralPath (Join-Path $unpackedDir 'sloc.config.json')) { throw 'Release zip must not contain sloc.config.json' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'docs\ipc-requests.v1.schema.json')) { throw 'Release zip must not contain docs\ipc-requests.v1.schema.json' }
         if (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\test')) { throw 'Release zip must not contain shared\test' }
         if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'shared\ps\Mirror-PluginFiles.ps1') -PathType Leaf)) {
@@ -205,7 +207,7 @@ process.stdout.write(`UNPACKED_OK:${bundle.hash}:${bundle.files.length}`);
             'docs\IPC.md',
             'docs\ipc-requests.v2.schema.json',
             'shared\ui\themeTokens.css'
-        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
 
         $isoRegDir = Join-Path $tempRoot 'rel_iso_registered'
         $unpackedReg = Join-Path $unpackedDir 'Register-Plugin.ps1'
@@ -228,7 +230,7 @@ process.stdout.write(`UNPACKED_OK:${bundle.hash}:${bundle.files.length}`);
             'shared\ui\themeSync.js',
             'shared\ui\themeTokens.css',
             'shared\ui\twoClickArm.js'
-        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\ui\theme.js', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
+        ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\ui\theme.js', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests') -ThrowOnFailure
 
         $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
         foreach ($docRoot in @($realCopyDir, $unpackedDir, $isoRegDir)) {
