@@ -36,8 +36,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY.md](docs/SECURI
 
 **Prerequisites**: Windows 10/11 with Windows PowerShell 5.1, Google Antigravity, and one-time Administrator UAC.
 
-### Option A: Release Zip (Recommended)
-
 Download and extract the `elevated-exec-vX.Y.Z.zip` archive from GitHub Releases (self-contained with runtime shared helpers; no Git or submodules required), then register the plugin non-elevated and deploy the runner once as Administrator:
 
 ```powershell
@@ -48,17 +46,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-ElevationRunner.ps1
 ```
 
-### Option B: Git Clone (With Shared Submodule)
-
-Clone recursively so the `shared` submodule (`Antigravity-PluginCommon`) is populated, then run registration (pass `-LinkSource` during worktree development to point `sidecar.json` at your checkout) and runner installation:
-
-```powershell
-git clone --recurse-submodules https://github.com/Adam5Wu/Antigravity-ElevatedExecution.git
-cd Antigravity-ElevatedExecution
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
-# Run once in an Administrator PowerShell:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-ElevationRunner.ps1
-```
+For source checkouts, `-LinkSource` development registration, and automated verification, see `DEVELOPMENT.md` in the [source repository](https://github.com/Adam5Wu/Antigravity-ElevatedExecution/blob/main/DEVELOPMENT.md).
 
 > **Upgrading from v1.x to v2.0.0**: Broker IPC now requires `protocolVersion: 2` (`1` is rejected or fails pre-flight with exit 1203; update peer plugins and CLI callers alongside `Register-Plugin.ps1`). Runner protocol 2 stays unchanged, so existing `v1.1.0`/`v1.2.0` runner installs continue working immediately after `Register-Plugin.ps1`. Re-run `Install-ElevationRunner.ps1` as Administrator if upgrading from `v1.0.0` or updating `C:\Program Files\AgentElevation\`.
 
@@ -106,18 +94,6 @@ Runtime environment variables:
 - `ANTIGRAVITY_EXECUTABLE_DATA_DIR`: Checked first by the broker and `Invoke-Elevated.ps1` when set; points directly to the broker's data directory (`<ANTIGRAVITY_EXECUTABLE_DATA_DIR>\runtime.json`). Peer plugins must not use their own executable data directory override when locating the elevated-exec broker.
 - `ANTIGRAVITY_APP_DATA_DIR`: Fallback Antigravity root data directory (`$HOME\.gemini\antigravity` when unset). Broker state (`runtime.json`, `audit.jsonl`, `archives/`, `staged/`, `bin/`) lives under `<appDataDir>\sidecar_data\elevated-exec\broker\data\`, and peer plugins resolve the broker from this path.
 - `ELEVATED_EXEC_SYNCED_AT`: Timestamp stamped by `Register-Plugin.ps1` in `sidecar.json`.
-
-## Testing
-
-Run the non-elevated programmatic verification suite in parallel across a persistent PowerShell worker pool via the shared test runner (with conditional C# DLL/EXE cache warmup, RAM scratch isolation, and an isolated SLA pass):
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
-```
-
-Key options: `-Only <pattern[,pattern]>` (for example `BrowserUi`, `ScreenshotCheck`, `ScreenshotModalCheck`, or `Screenshots`), `-MaxWorkers <int>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-Sequential` (triage only), `-NoRamTemp`, `-JsonReport <path>`, `-QuietPass`, `-CiOnly` (GitHub Actions headless mode), `-AgyNodePath <path>`, `-NoIsolateSla`, and `-RepoRoot <path>`.
-
-`BrowserUi` (`tests/Test-BrowserUi.mjs`) exercises the live broker in headless Chromium (`ANTIGRAVITY_TEST_BROWSER` override), while `ScreenshotCheck` and `ScreenshotModalCheck` verify panel and WinForms modal rendering in zero-mutation dry-run mode. See [TESTING_STANDARDS.md](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for the shared runner, RAM scratch, budget, and linting contract.
 
 ## Troubleshooting
 

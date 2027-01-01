@@ -187,7 +187,7 @@ try {
                         'shared\ui\themeTokens.css',
                         'shared\ui\components.css',
                         'shared\ui\toast.js'
-                    ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js') -ThrowOnFailure
+                    ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'DEVELOPMENT.md', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js') -ThrowOnFailure
 
                     $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
                     $linkRes = Invoke-Child -PsFile $docsGate -PsArgs @('-RepoRoot', $realCopyDir, '-CheckRelativeLinksOnly', '-Quiet') -TimeoutMs 30000

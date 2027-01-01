@@ -11,7 +11,7 @@ description: >-
 
 # Elevated Execution (`elevated-exec`)
 
-Canonical agent instructions for running rare Administrator-only commands on Windows via the `elevated-exec` Antigravity sidecar plugin (`WinSta0\Default`) and two-click UAC flow. For architecture, packaging, testing, and full IPC schema details, see [README.md](../../README.md), [ARCHITECTURE.md](../../docs/ARCHITECTURE.md), [SECURITY.md](../../docs/SECURITY.md), and [IPC.md](../../docs/IPC.md).
+Canonical agent instructions for running rare Administrator-only commands on Windows via the `elevated-exec` Antigravity sidecar plugin (`WinSta0\Default`) and two-click UAC flow. For architecture and full IPC schema details, see [README.md](../../README.md), [ARCHITECTURE.md](../../docs/ARCHITECTURE.md), [SECURITY.md](../../docs/SECURITY.md), and [IPC.md](../../docs/IPC.md).
 
 ---
 
