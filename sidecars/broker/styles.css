@@ -195,7 +195,9 @@ html, body {
 .danger-btn:not(.armed) {
   background: var(--agy-danger-solid);
   color: var(--agy-danger-solid-fg);
+  --agy-arm-hover-border: transparent;
   --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
+  --agy-cue-hover-color: color-mix(in srgb, currentColor 88%, transparent);
 }
 
 .danger-btn:hover:not(:disabled):not(.armed) {
