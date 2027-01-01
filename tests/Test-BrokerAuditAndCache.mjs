@@ -176,7 +176,7 @@ runCase('A5-REPO-06', 'Real startBroker one-shot setTimeout reminder re-arm from
   );
 });
 
-runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, archive-audit -> read-audit-archive round-trip parity, and removed-action 400 rejections', async () => {
+runCase('A5-REPO-08', 'Real startBroker POST /api/state auditArchives, archive-audit -> read-audit-archive round-trip parity, and removed-action 400 rejections', async () => {
   const eBase = {
     requestId: 'req-rt-0',
     createdAt: '2026-11-24T00:59:50.000Z',
@@ -206,9 +206,10 @@ runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, 
       },
     },
     async ({ broker, dataDir, postUi }) => {
-      assert.equal((await postUi('/api/action', { action: 'list-audit-archives' }, '')).status, 401);
-      const emptyList = await postUi('/api/action', { action: 'list-audit-archives' });
-      assert.deepEqual(emptyList.json, { ok: true, archives: [], auditArchiveCount: 0 });
+      const emptyState = await postUi('/api/state', {});
+      assert.equal(emptyState.status, 200);
+      assert.deepEqual(emptyState.json.auditArchives, []);
+      assert.equal('auditArchiveCount' in emptyState.json, false);
       assert.equal(fs.existsSync(broker.archiveDir), false);
 
       const arch1 = await postUi('/api/action', { action: 'archive-audit' });
@@ -223,19 +224,20 @@ runCase('A5-REPO-08', 'Real startBroker list-audit-archives, auditArchiveCount, 
       fs.utimesSync(path.join(broker.archiveDir, arch1.json.archiveName), new Date('2026-11-24T01:00:00.000Z'), new Date('2026-11-24T01:00:00.000Z'));
       fs.utimesSync(path.join(broker.archiveDir, arch2.json.archiveName), new Date('2026-11-24T02:00:00.000Z'), new Date('2026-11-24T02:00:00.000Z'));
 
-      const listRes = await postUi('/api/action', { action: 'list-audit-archives' });
+      const stateRes = await postUi('/api/state', {});
+      assert.equal(stateRes.status, 200);
       assert.deepEqual(
-        listRes.json.archives.map((a) => a.name),
+        stateRes.json.auditArchives.map((a) => a.name),
         [arch2.json.archiveName, arch1.json.archiveName]
       );
       assert.deepEqual((await postUi('/api/action', { action: 'read-audit-archive', name: arch2.json.archiveName })).json.entries, [eLive3]);
 
-      for (const removedAction of ['clear-audit', 'approve-click1']) {
+      for (const removedAction of ['clear-audit', 'approve-click1', 'list-audit-archives']) {
         const badAct = await postUi('/api/action', { action: removedAction, requestId: 'req-rt-1' });
         assert.equal(badAct.status, 400, `Removed action ${removedAction} must return 400`);
         assert.match(String(badAct.json?.error || ''), /Unknown action/i);
       }
-      return 'Verified list-audit-archives, archive-audit round-trip, filtering, newest-first sort, and removed-action 400 rejections';
+      return 'Verified POST /api/state auditArchives, archive-audit round-trip, filtering, newest-first sort, and removed-action 400 rejections';
     }
   );
 });
@@ -263,7 +265,7 @@ runCase('A5-REPO-09', 'gzip archive reader round-trip: UTF-8, newest-first order
   );
 });
 
-runCase('A5-REPO-10', 'read-audit-archive & list-audit-archives security: 401 token, traversal/regex 400, missing 404, NTFS junction rejection', async () => {
+runCase('A5-REPO-10', 'read-audit-archive & POST /api/state auditArchives security: 401 token, traversal/regex 400, missing 404, NTFS junction rejection', async () => {
   return await withBroker(
     {
       beforeStart: ({ tempRoot, dataDir }) => {
@@ -297,11 +299,13 @@ runCase('A5-REPO-10', 'read-audit-archive & list-audit-archives security: 401 to
       }
       assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2099-01-01T00-00-00-000Z-dead.jsonl.gz' })).status, 404);
       assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-junction-dir.jsonl.gz' })).status, 400);
-      assert.deepEqual((await postUi('/api/action', { action: 'list-audit-archives' })).json.archives, []);
+      assert.deepEqual((await postUi('/api/state', {})).json.auditArchives, []);
 
       fs.rmSync(broker.archiveDir, { recursive: true, force: true });
       fs.symlinkSync(path.join(tempRoot, 'outside'), broker.archiveDir, 'junction');
-      assert.equal((await postUi('/api/action', { action: 'list-audit-archives' })).status, 400);
+      const juncState = await postUi('/api/state', {});
+      assert.equal(juncState.status, 200);
+      assert.deepEqual(juncState.json.auditArchives, []);
       assert.equal((await postUi('/api/action', { action: 'read-audit-archive', name: 'audit-2026-11-24T00-00-00-000Z-out1.jsonl.gz' })).status, 400);
       return 'Verified 401 auth, 400 traversal/regex, 404 missing, and NTFS junction rejection';
     }

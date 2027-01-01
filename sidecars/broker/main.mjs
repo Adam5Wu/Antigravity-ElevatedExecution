@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
+import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import { constructSidecarApp, createSidecarApp, isEntrypoint, loadSidecarSdk, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { loadConfig, resolveDataDir, resolveRotateThreshold } from './config.mjs';
 import { createAudit } from './audit.mjs';
@@ -13,7 +14,6 @@ import { createReminder } from './reminder.mjs';
 import { createJobs } from './jobs.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
-import { writeAtomic } from './util.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,8 +39,6 @@ function ensureDataDirsAndSweep(dataDir, stagedDir, runtimePath) {
     // Best-effort
   }
 }
-
-export { hardenDataDirAcls };
 
 export async function startBroker(options = {}) {
   const logger = options.logger || console;
@@ -144,7 +142,7 @@ export async function startBroker(options = {}) {
   if (options.buildCache !== false) {
     cacheWarmup = helperTransport.spawnBuildCache();
   }
-  writeAtomic(
+  writeFileAtomicSync(
     runtimePath,
     JSON.stringify({
       port: ipcPort,

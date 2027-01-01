@@ -50,7 +50,7 @@ Invoke-TestCase -Id 'A1-REPO-01' -Name 'Repo-wide encoding, syntax, manifest par
     $required = @('Register-Plugin.ps1', 'Install-ElevationRunner.ps1', 'runner\Invoke-ElevatedRunner.ps1', 'runner\RunnerNative.cs',
         'sidecars\broker\broker_helper.ps1', 'sidecars\broker\helper\Program.cs', 'tools\Invoke-Elevated.ps1', 'plugin.json',
         'eslint.config.mjs', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json',
-        'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
+        'sidecars\broker\sidecar.json', 'sidecars\broker\main.mjs', 'sidecars\broker\app.js', 'sidecars\broker\ui\activeJob.js', 'sidecars\broker\index.html', 'tests\TestKit.psm1')
     foreach ($r in $required) {
         if ($files -notcontains (Join-Path $RepoRoot $r)) { throw "Scan did not include required file: $r" }
     }

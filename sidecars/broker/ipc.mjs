@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import {
   sanitizeSourceMeta,
   prepareTargetRequest,
@@ -9,7 +10,6 @@ import {
 } from './attribution.mjs';
 import { createJob, preflightFailureBody } from './jobs.mjs';
 import { createHelperTransport } from './helperProc.mjs';
-import { writeAtomic } from './util.mjs';
 
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 const MAX_IPC_BODY_BYTES = 11 * 1024 * 1024;
@@ -201,7 +201,7 @@ export function createIpcServer({
     const stageJob = (extra) => {
       const requestId = `req-${crypto.randomBytes(6).toString('hex')}`;
       const manifestFile = path.join(stagedDir, `${requestId}.json`);
-      writeAtomic(manifestFile, manifestBuf);
+      writeFileAtomicSync(manifestFile, manifestBuf);
       return createJob({
         ...fields,
         ...extra,

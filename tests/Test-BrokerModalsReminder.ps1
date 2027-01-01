@@ -228,10 +228,10 @@ namespace AeBrokerVisProbe {
                     res["windows"] = Native.ProbeOwnWindows(TitleFilter);
                     MethodInfo emit = null;
                     foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies()) {
-                        Type t = asm.GetType("AgentElevation.BrokerEngine", false);
-                        if (t != null) { emit = t.GetMethod("EmitJson", BindingFlags.Public | BindingFlags.Static); if (emit != null) break; }
+                        Type t = asm.GetType("AgentElevation.HelperIo", false);
+                        if (t != null) { emit = t.GetMethod("WriteJson", BindingFlags.Public | BindingFlags.Static); if (emit != null) break; }
                     }
-                    if (emit == null) throw new InvalidOperationException("BrokerEngine.EmitJson not found");
+                    if (emit == null) throw new InvalidOperationException("HelperIo.WriteJson not found");
                     emit.Invoke(null, new object[] { res });
                     continue;
                 }
@@ -260,7 +260,7 @@ $stdinReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(),
 $pf = [AgentElevation.PreflightResult]::Pass('Regression test mock preflight')
 $titleFilter = if ($Mode -eq 'click1') { 'Elevation Request' } else { 'Pending Elevation Queue' }
 
-[AgentElevation.BrokerEngine]::EmitJson([AeBrokerVisProbe.Native]::GetStartupInfoDict())
+[AgentElevation.HelperIo]::WriteJson([AeBrokerVisProbe.Native]::GetStartupInfoDict())
 
 $engine = New-BrokerEngine -PreflightResult $pf -UacExitCode 1223
 $proxy = New-Object AeBrokerVisProbe.StdinProxyReader($stdinReader, $titleFilter)

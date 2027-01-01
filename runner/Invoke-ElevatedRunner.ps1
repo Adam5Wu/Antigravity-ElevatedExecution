@@ -30,6 +30,7 @@ $script:ProductionLastErrorLog      = 'C:\ProgramData\AgentElevation\tmp\last-er
 $script:MaxManifestBytes            = 10485760
 $script:StaleRunAgeHours            = 24
 
+# SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]: Mirror of PluginCommon/ps/SafeDelete.ps1 (Test-PathSegmentChainNoReparsePoint). Keep both implementations in sync.
 function Test-PathSegmentChainNoReparsePoint {
     # Walks every segment (root..leaf) with ONE GetAttributes call each. -AllowMissing stops quietly at the
     # first segment that does not exist yet (for not-yet-created install targets); -CheckChildren also
@@ -106,6 +107,7 @@ function Test-PathSegmentChainNoReparsePoint {
         }
     }
 }
+# END SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]
 
 function Test-RunnerTmpDirectory {
     [CmdletBinding()]
@@ -173,6 +175,7 @@ function Test-RunnerTmpDirectory {
     return $true
 }
 
+# SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]: Mirror of PluginCommon/ps/SafeDelete.ps1 (Remove-DirectoryTreeNoFollow). Keep both implementations in sync.
 function Remove-DirectoryTreeNoFollow {
     # Best-effort recursive delete that NEVER traverses reparse points: junctions/symlinks
     # created by the elevated child inside its TEMP are unlinked, not followed
@@ -204,6 +207,7 @@ function Remove-DirectoryTreeNoFollow {
         $dir.Delete()
     } catch { }
 }
+# END SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]
 
 function Invoke-SweepStaleRunnerTempDirs {
     [CmdletBinding()]
@@ -431,6 +435,7 @@ function Write-VerbatimScriptFile {
     [System.IO.File]::WriteAllText($DestPath, $textToWrite, $utf8Bom)
 }
 
+# SYNC-INVARIANT [SYNC-EE-RUNNER-COMPILE]: Mirror of EE/sidecars/broker/helper_hash.ps1:Invoke-CompileCSharpSources. Keep both implementations in sync.
 function Initialize-RunnerNativeTypes {
     [CmdletBinding()]
     param(
@@ -476,6 +481,7 @@ function Initialize-RunnerNativeTypes {
     $csText = $strictUtf8.GetString($csBytes, $offset, $csBytes.Length - $offset)
     Add-Type -TypeDefinition $csText -Language CSharp
 }
+# END SYNC-INVARIANT [SYNC-EE-RUNNER-COMPILE]
 
 if ($MyInvocation.InvocationName -eq '.') {
     return

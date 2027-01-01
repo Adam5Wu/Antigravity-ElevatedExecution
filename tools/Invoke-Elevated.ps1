@@ -62,6 +62,7 @@ function Exit-WithOutcome {
     exit $ExitCode
 }
 
+# SYNC-INVARIANT [SYNC-EE-PE-ATTR]: Mirror of EE/sidecars/broker/attribution.mjs:inspectPeSubsystem. Keep both implementations in sync.
 function Get-PeSubsystemInfo {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not [System.IO.File]::Exists($Path)) {
@@ -99,6 +100,7 @@ function Get-PeSubsystemInfo {
         $fs.Dispose()
     }
 }
+# END SYNC-INVARIANT [SYNC-EE-PE-ATTR]
 
 function Test-LocalDriveRoot {
     # $false for Network/Unknown drive types (classifying a drive letter needs no network I/O).

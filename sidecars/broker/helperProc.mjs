@@ -172,8 +172,8 @@ export function preflightTimeoutResult(timeoutMs) {
   };
 }
 
-// Canonical deterministic multi-file hash over sidecars/broker/helper/*.cs.
-// Matches broker_helper.ps1 and Install-ElevationRunner.ps1 byte-for-byte.
+// SYNC-INVARIANT [SYNC-EE-HELPER-HASH]: Canonical deterministic multi-file hash over sidecars/broker/helper/*.cs.
+// Matches sidecars/broker/helper_hash.ps1 (Get-BrokerHelperSourceHash) and Install-ElevationRunner.ps1 byte-for-byte.
 export function computeHelperSourceSha16(helperDir) {
   if (!helperDir) throw new Error('helperDir is required');
   const dirStat = fs.lstatSync(helperDir);
@@ -203,6 +203,7 @@ export function computeHelperSourceSha16(helperDir) {
   }
   return hash.digest('hex').slice(0, 16);
 }
+// END SYNC-INVARIANT [SYNC-EE-HELPER-HASH]
 
 function isUnderProgramFiles(targetPath) {
   if (!targetPath) return false;

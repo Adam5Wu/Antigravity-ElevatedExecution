@@ -81,6 +81,7 @@ namespace AgentElevation
             }
         }
 
+        // SYNC-INVARIANT [SYNC-EE-QUOTE-ARG]: Mirror of EE/sidecars/broker/helper/UacPipeSession.cs:BrokerEngine.QuoteArg. Keep both implementations in sync.
         public static string QuoteCommandLineArg(string arg)
         {
             if (string.IsNullOrEmpty(arg))
@@ -138,6 +139,7 @@ namespace AgentElevation
             sb.Append('"');
             return sb.ToString();
         }
+        // END SYNC-INVARIANT [SYNC-EE-QUOTE-ARG]
 
         public static string BuildCommandLineArgs(string[] args)
         {
@@ -1182,7 +1184,7 @@ namespace AgentElevation
                         {
                             try
                             {
-                                RunnerNative.WriteFrame(pipe, 3, BitConverter.GetBytes(exitCode));
+                                RunnerNative.WriteExitCodeFrame(pipe, exitCode);
                             }
                             catch (IOException) { }
                             catch (ObjectDisposedException) { }

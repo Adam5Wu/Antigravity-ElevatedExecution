@@ -149,11 +149,6 @@ namespace AgentElevation
 
         // ------------------------------------------------------------------ events
 
-        public static void EmitJson(Dictionary<string, object> payload)
-        {
-            HelperIo.WriteJson(payload);
-        }
-
         /// <summary>Emits one JSONL event; <paramref name="kv"/> is a flat key, value, key, value... list.</summary>
         private static void Emit(string ev, string requestId, params object[] kv)
         {

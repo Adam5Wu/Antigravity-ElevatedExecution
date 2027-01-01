@@ -41,6 +41,11 @@ if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threadin
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$modalHelpersPath = Join-Path $repoRoot 'tests\lib\ModalTestHelpers.ps1'
+if (-not [System.IO.File]::Exists($modalHelpersPath)) {
+    throw "Required modal test helpers script not found: $modalHelpersPath"
+}
+. $modalHelpersPath
 $helperScript = Join-Path $repoRoot 'sidecars\broker\broker_helper.ps1'
 if (-not [System.IO.File]::Exists($helperScript)) {
     throw "Required broker helper script not found: $helperScript"
@@ -106,29 +111,6 @@ function Get-ModalMockRequest {
     $req.StepIndex = [string]$raw.StepIndex
     $req.ToolCallId = [string]$raw.ToolCallId
     return $req
-}
-
-function Get-AllChildControls {
-    param([Parameter(Mandatory = $true)][System.Windows.Forms.Control]$Root)
-
-    $list = New-Object 'System.Collections.Generic.List[System.Windows.Forms.Control]'
-    foreach ($child in $Root.Controls) {
-        $list.Add($child)
-        foreach ($sub in (Get-AllChildControls -Root $child)) {
-            $list.Add($sub)
-        }
-    }
-    return $list
-}
-
-function Get-ControlClientBounds {
-    param(
-        [Parameter(Mandatory = $true)][System.Windows.Forms.Form]$Form,
-        [Parameter(Mandatory = $true)][System.Windows.Forms.Control]$Control
-    )
-
-    $screenRect = $Control.Parent.RectangleToScreen($Control.Bounds)
-    return $Form.RectangleToClient($screenRect)
 }
 
 function Test-BitmapHasVariance {
@@ -200,7 +182,7 @@ function Test-Click1ModalLayout {
         }
     }
 
-    $allControls = Get-AllChildControls -Root $Form
+    $allControls = Get-ControlDescendants -Root $Form
     $byName = @{}
     foreach ($ctrl in $allControls) {
         $null = $ctrl.Handle
@@ -218,11 +200,11 @@ function Test-Click1ModalLayout {
         }
     }
 
-    $rTop = Get-ControlClientBounds -Form $Form -Control $byName['topScrollHost']
-    $rHdr = Get-ControlClientBounds -Form $Form -Control $byName['lblPreviewHdr']
-    $rPrev = Get-ControlClientBounds -Form $Form -Control $byName['previewWrapper']
-    $rStat = Get-ControlClientBounds -Form $Form -Control $byName['statusPanel']
-    $rBtns = Get-ControlClientBounds -Form $Form -Control $byName['btnPanel']
+    $rTop = Get-ClientBoundsInForm -Form $Form -Ctrl $byName['topScrollHost']
+    $rHdr = Get-ClientBoundsInForm -Form $Form -Ctrl $byName['lblPreviewHdr']
+    $rPrev = Get-ClientBoundsInForm -Form $Form -Ctrl $byName['previewWrapper']
+    $rStat = Get-ClientBoundsInForm -Form $Form -Ctrl $byName['statusPanel']
+    $rBtns = Get-ClientBoundsInForm -Form $Form -Ctrl $byName['btnPanel']
 
     if ($rTop.Bottom -gt $rHdr.Top) {
         throw "$ThemeLabel overlap: topScrollHost.Bottom ($($rTop.Bottom)) > lblPreviewHdr.Top ($($rHdr.Top))."

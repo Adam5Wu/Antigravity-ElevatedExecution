@@ -86,6 +86,11 @@ Test-RunnerSourceFile -SourcePath $script:HelperHashScriptPath | Out-Null
 Test-PathSegmentChainNoReparsePoint -Path $script:HelperHashScriptPath
 . $script:HelperHashScriptPath
 
+$script:PsPrimitivesPath = Join-Path $PSScriptRoot 'shared\ps\PsPrimitives.ps1'
+Test-RunnerSourceFile -SourcePath $script:PsPrimitivesPath | Out-Null
+Test-PathSegmentChainNoReparsePoint -Path $script:PsPrimitivesPath
+. $script:PsPrimitivesPath
+
 function New-HardenedDirectorySecurity {
     [CmdletBinding()]
     [OutputType([System.Security.AccessControl.DirectorySecurity])]
@@ -148,18 +153,6 @@ function Install-HardenedDirectory {
     }
 }
 
-function Get-BytesSha256Hex {
-    param([byte[]]$Bytes)
-    if ($null -eq $Bytes) {
-        throw 'Bytes must not be null.'
-    }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-}
 function Set-HardenedInheritedFileAcl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -343,8 +336,8 @@ function Install-RunnerPayload {
     if ($protocol -lt 1) { throw "Invalid runner protocol version: $protocol" }
 
     $csBytes = [System.IO.File]::ReadAllBytes($destCs)
-    $runnerSha256 = Get-BytesSha256Hex ([System.IO.File]::ReadAllBytes($destRunner))
-    $nativeSha256 = Get-BytesSha256Hex $csBytes
+    $runnerSha256 = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($destRunner))
+    $nativeSha256 = Get-AgySha256Hex -Bytes $csBytes
     $dllName = "AgentElevation.Runner.$($nativeSha256.Substring(0, 16)).dll"
     $dllDest = Join-Path $DestDir $dllName
     $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
@@ -353,7 +346,7 @@ function Install-RunnerPayload {
 
     $tempDll = Join-Path $DestDir ("AgentElevation.Runner.tmp.$([Guid]::NewGuid().ToString('N')).dll")
     try {
-        Add-Type -TypeDefinition $csText -Language CSharp -OutputAssembly $tempDll
+        $null = Invoke-CompileCSharpSources -Sources @($csText) -OutputAssembly $tempDll -ReferencedAssemblies @('System.dll', 'System.Core.dll') -ErrorContext 'Runner native compilation'
         Test-PathSegmentChainNoReparsePoint -Path $tempDll
         Set-HardenedInheritedFileAcl -Path $tempDll -OwnerSid $OwnerSid
         Test-PathSegmentChainNoReparsePoint -Path $dllDest -AllowMissing
@@ -400,18 +393,6 @@ function Install-RunnerPayload {
     }
 }
 
-function Get-HelperSourceHash {
-    param([Parameter(Mandatory = $true)][string]$HelperDir)
-
-    Test-PathSegmentChainNoReparsePoint -Path $HelperDir -RequireLeafDirectory -CheckChildren
-    $src = Read-BrokerHelperCSharpSource -HelperDir $HelperDir -RequireUtf8Bom
-    return [pscustomobject]@{
-        HelperDir = $src.HelperDir
-        Sha16     = $src.Sha16
-        Sources   = $src.Sources
-    }
-}
-
 function Test-HelperExecutableAssembly {
     param([Parameter(Mandatory = $true)][string]$ExePath)
     if (-not [System.IO.File]::Exists($ExePath)) {
@@ -442,7 +423,8 @@ function Install-HelperExecutable {
         [string[]]$ExtraTrustedWriteSids = @()
     )
 
-    $srcBundle = Get-HelperSourceHash -HelperDir $HelperDir
+    Test-PathSegmentChainNoReparsePoint -Path $HelperDir -RequireLeafDirectory -CheckChildren
+    $srcBundle = Read-BrokerHelperCSharpSource -HelperDir $HelperDir -RequireUtf8Bom
     $sha16 = $srcBundle.Sha16
     $exeName = "AgentElevation.Helper.$sha16.exe"
     $exeDest = Join-Path $DestDir $exeName
@@ -464,34 +446,21 @@ function Install-HelperExecutable {
         $skippedExisting = $true
     } else {
         $tempExe = Join-Path $DestDir ("AgentElevation.Helper.tmp.$([Guid]::NewGuid().ToString('N')).exe")
-        $cp = New-Object System.CodeDom.Compiler.CompilerParameters
-        $cp.GenerateInMemory = $false
-        $cp.GenerateExecutable = $true
-        $cp.MainClass = 'AgentElevation.Program'
-        $cp.OutputAssembly = $tempExe
-        $cp.TreatWarningsAsErrors = $false
-        foreach ($refAsm in @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll')) {
-            [void]$cp.ReferencedAssemblies.Add($refAsm)
-        }
-
-        $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+        $helperRefs = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll')
         try {
-            $cr = $provider.CompileAssemblyFromSource($cp, $srcBundle.Sources)
-            $errs = @($cr.Errors | Where-Object { -not $_.IsWarning })
-            if ($cr.Errors.HasErrors -or $errs.Count -gt 0) {
-                $msg = ($errs | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
-                if ([string]::IsNullOrWhiteSpace($msg)) {
-                    $msg = 'Unknown C# compilation error.'
-                }
-                throw "Helper executable compilation failed:`n$msg"
-            }
+            $null = Invoke-CompileCSharpSources `
+                -Sources $srcBundle.Sources `
+                -OutputAssembly $tempExe `
+                -ReferencedAssemblies $helperRefs `
+                -GenerateExecutable `
+                -MainClass 'AgentElevation.Program' `
+                -ErrorContext 'Helper executable compilation'
 
             Test-PathSegmentChainNoReparsePoint -Path $tempExe
             Set-HardenedInheritedFileAcl -Path $tempExe -OwnerSid $OwnerSid
             Test-PathSegmentChainNoReparsePoint -Path $exeDest -AllowMissing
             Move-Item -LiteralPath $tempExe -Destination $exeDest -Force
         } finally {
-            $provider.Dispose()
             Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue
         }
 

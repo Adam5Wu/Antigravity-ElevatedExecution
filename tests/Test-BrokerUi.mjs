@@ -2,8 +2,8 @@
  * Area 5 (Modular Side Pane UI, TwoClickArmController, Incremental /api/stream, and Output DOM).
  */
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import {
   parseSuiteArgs,
   createSuiteRunner,
@@ -138,7 +138,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
 
   const sb = createAppSandbox(opts.repoRoot, {
     fake1500Timer: true,
-    initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: mockArchives.length, auditArchives: mockArchives },
+    initialSnap: { seq: 1, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchives: mockArchives },
     onAction: async (payload) => {
       if (payload.action === 'archive-audit') {
         const newArch = 'audit-2026-11-24T03-00-00-000Z-cccc.jsonl.gz';
@@ -151,7 +151,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
             ok: true,
             clearedCount: 1,
             archiveName: newArch,
-            state: { seq: 10, activeJob: null, queue: [], config: cfg, audit: [], auditArchiveCount: mockArchives.length, auditArchives: mockArchives },
+            state: { seq: 10, activeJob: null, queue: [], config: cfg, audit: [], auditArchives: mockArchives },
           }),
         };
       }
@@ -206,7 +206,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
     sb.setFakeNow(sb.getFakeNow() + 150);
     btnClear.dispatch('click');
     assert.equal(sb.actionCalls.length, 0);
-    await sb.pushSnap({ seq: 3, activeJob: null, queue: [], config: cfg, audit: sampleAudit2, auditArchiveCount: mockArchives.length, auditArchives: mockArchives });
+    await sb.pushSnap({ seq: 3, activeJob: null, queue: [], config: cfg, audit: sampleAudit2, auditArchives: mockArchives });
     assert.equal(btnClear.classList.contains('armed'), true);
     sb.setFakeNow(sb.getFakeNow() + 350);
     btnClear.dispatch('click');
@@ -228,7 +228,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
     archiveList.children[0].open = true;
     archiveList.children[0].dispatch('toggle');
     const extraArch = [{ name: 'audit-2026-11-24T04-00-00-000Z-dddd.jsonl.gz', sizeBytes: 512, createdAt: '2026-11-24T04:00:00.000Z' }, ...mockArchives];
-    await sb.pushSnap({ seq: 11, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: extraArch.length, auditArchives: extraArch });
+    await sb.pushSnap({ seq: 11, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchives: extraArch });
     assert.equal(tabArchived.classList.contains('active'), true);
     assert.equal(archiveSelect.value, 'audit-2026-11-23T12-30-00-000Z-bbbb.jsonl.gz');
     assert.equal(archiveList.children[0].open, true);
@@ -239,7 +239,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
     assert.equal(sb.actionCalls[callsBeforeOpen].action, 'open-audit-archives');
 
     mockArchives = [];
-    await sb.pushSnap({ seq: 12, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: 0, auditArchives: [] });
+    await sb.pushSnap({ seq: 12, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchives: [] });
     assert.equal(archiveSelect.disabled, true);
     assert.equal(archiveEmpty.classList.contains('hidden'), false);
 
@@ -290,7 +290,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
       { name: archA, sizeBytes: 2048, createdAt: '2026-11-24T02:00:00.000Z' },
       { name: archB, sizeBytes: 1024, createdAt: '2026-11-23T12:30:00.000Z' },
     ];
-    await sb.pushSnap({ seq: 20, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: 2, auditArchives: mockArchives });
+    await sb.pushSnap({ seq: 20, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchives: mockArchives });
 
     holdReadName = archA;
     tabArchived.dispatch('click');
@@ -311,7 +311,7 @@ runCase('A5-REPO-07', 'Live app.js Live|Archived tabs, shared renderer, 2-click 
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(archiveStatus.classList.contains('error'), true);
     const readsAtFail = sb.actionCalls.filter((c) => c.action === 'read-audit-archive').length;
-    await sb.pushSnap({ seq: 21, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchiveCount: 2, auditArchives: mockArchives });
+    await sb.pushSnap({ seq: 21, activeJob: null, queue: [], config: cfg, audit: sampleAudit, auditArchives: mockArchives });
     assert.equal(sb.actionCalls.filter((c) => c.action === 'read-audit-archive').length, readsAtFail, 'P2b: SSE must not re-fetch');
     assert.equal(archiveStatus.classList.contains('error'), true);
     failReadName = '';
@@ -622,7 +622,7 @@ runCase('A5-REPO-14', 'Live app.js 2-click 1.5s Kill Process Tree (via TwoClickA
     const lblClear = sb.getEl('btn-archive-audit-label');
 
     assert.equal(btnKill.classList.contains('hidden'), false);
-    assert.equal(btnKill.style['--two-click-ms'], '1500ms');
+    assert.equal(btnKill.style['--agy-arm-ms'], '1500ms');
 
     sb.getEl('action-buttons').dispatch('click', { target: btnKill });
     assert.equal(sb.actionCalls.length, 0, 'delegated action-buttons must ignore kill');
@@ -796,11 +796,8 @@ runCase('A5-UI-01', 'Side Pane UI renders neutral ScriptText callerPlugin attrib
 });
 
 runCase('A5-UI-02', 'Header #panel-version renders manifest version and uac_approved updates #uac-hint while preserving AWAITING_UAC and #btn-cancel', async () => {
-  const pkgVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'sidecars', 'broker', 'package.json'), 'utf8')).version;
-  const pluginVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'plugin.json'), 'utf8')).version;
-  assert.match(pkgVer, /^\d+\.\d+\.\d+/);
-  assert.equal(pkgVer, pluginVer);
-  const expectedVerTag = `v${pkgVer}`;
+  const expectedVerTag = readSidecarVersion(path.join(opts.repoRoot, 'sidecars', 'broker'));
+  assert.match(expectedVerTag, /^v\d+\.\d+\.\d+/);
 
   // 1. Sandbox DOM: uacApproved false -> true transitions #uac-hint without altering AWAITING_UAC badge or #btn-cancel
   const cfg = { click1TimeoutSeconds: 300, reminderIntervalSeconds: 300 };

@@ -1,9 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Shared deterministic C# helper source hashing and UTF-8 loading for broker_helper.ps1 and Install-ElevationRunner.ps1.
+    Shared deterministic C# helper source hashing, UTF-8 loading, and C# compilation
+    for broker_helper.ps1 and Install-ElevationRunner.ps1.
 #>
 
+# SYNC-INVARIANT [SYNC-EE-HELPER-HASH]: Mirror of EE/sidecars/broker/helperProc.mjs:computeHelperSourceSha16. Keep both implementations in sync.
 function Get-BrokerHelperSourceHash {
     param(
         [string]$HelperDir = '',
@@ -77,6 +79,7 @@ function Get-BrokerHelperSourceHash {
         Files     = $fileItems.ToArray()
     }
 }
+# END SYNC-INVARIANT [SYNC-EE-HELPER-HASH]
 
 function Read-BrokerHelperCSharpSource {
     param(
@@ -105,3 +108,75 @@ function Read-BrokerHelperCSharpSource {
         Sources   = $sources.ToArray()
     }
 }
+
+# SYNC-INVARIANT [SYNC-EE-RUNNER-COMPILE]: Mirror of EE/runner/Invoke-ElevatedRunner.ps1:Initialize-RunnerNativeTypes. Keep both implementations in sync.
+function Invoke-CompileCSharpSources {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Sources,
+
+        [Parameter(Mandatory = $false)]
+        [string]$OutputAssembly = '',
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ReferencedAssemblies = @('System.dll', 'System.Core.dll'),
+
+        [Parameter(Mandatory = $false)]
+        [switch]$GenerateExecutable,
+
+        [Parameter(Mandatory = $false)]
+        [string]$MainClass = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ErrorContext = 'C# compilation'
+    )
+
+    if ($null -eq $Sources -or $Sources.Count -eq 0) {
+        throw "$ErrorContext sources must not be empty."
+    }
+
+    $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+    $cp.TreatWarningsAsErrors = $false
+    foreach ($refAsm in @($ReferencedAssemblies)) {
+        if (-not [string]::IsNullOrWhiteSpace($refAsm)) {
+            [void]$cp.ReferencedAssemblies.Add($refAsm)
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($OutputAssembly)) {
+        if ($GenerateExecutable) {
+            throw 'OutputAssembly is required when -GenerateExecutable is specified.'
+        }
+        $cp.GenerateInMemory = $true
+    } else {
+        $cp.GenerateInMemory = $false
+        $cp.OutputAssembly = $OutputAssembly
+        if ($GenerateExecutable) {
+            $cp.GenerateExecutable = $true
+            if (-not [string]::IsNullOrWhiteSpace($MainClass)) {
+                $cp.MainClass = $MainClass
+            }
+        }
+    }
+
+    $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+    try {
+        $cr = $provider.CompileAssemblyFromSource($cp, $Sources)
+        $errs = @($cr.Errors | Where-Object { -not $_.IsWarning })
+        if ($cr.Errors.HasErrors -or $errs.Count -gt 0) {
+            $msg = ($errs | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
+            if ([string]::IsNullOrWhiteSpace($msg)) {
+                $msg = 'Unknown C# compilation error.'
+            }
+            throw "$ErrorContext failed:`n$msg"
+        }
+        if ([string]::IsNullOrWhiteSpace($OutputAssembly)) {
+            return $cr.CompiledAssembly
+        }
+        return $cr.PathToAssembly
+    } finally {
+        $provider.Dispose()
+    }
+}
+# END SYNC-INVARIANT [SYNC-EE-RUNNER-COMPILE]

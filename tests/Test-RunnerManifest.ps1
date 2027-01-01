@@ -24,13 +24,7 @@ $runnerPath = $ctx.RunnerPath
 $runnerCsPath = $ctx.RunnerCsPath
 $installerPath = $ctx.InstallerPath
 
-if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir) -and (Test-Path -LiteralPath $ctx.EffectiveCacheDir -PathType Container)) {
-    $runnerSha16 = (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerCsPath))).Substring(0, 16)
-    $runnerCachedDll = Join-Path $ctx.EffectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
-    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
-        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
-    }
-}
+Initialize-TestRunnerTypes -RunnerCsPath $runnerCsPath -CacheDir $ctx.EffectiveCacheDir
 . $runnerPath
 Initialize-RunnerNativeTypes
 
@@ -81,7 +75,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         if ($null -ne $script:BgA2Repo01) { return }
         $dummyMf = Join-Path $tempRoot 'dummy_manifest.json'
         [System.IO.File]::WriteAllText($dummyMf, '{"script":"Write-Host SHOULD_NOT_RUN","args":[],"workDir":"C:\\Windows","encoding":"auto"}', $Utf8NoBom)
-        $dummySha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($dummyMf))
+        $dummySha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($dummyMf))
         $script:BgA2Repo01 = Start-BgChild -Context $ctx -PsFile $runnerPath -PsArgs @(
             '-PipeName', 'ag-elev-00000000000000000000000000000000',
             '-CallerPid', [string]$PID,
@@ -106,7 +100,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
             encoding = 'auto'
         }
         [System.IO.File]::WriteAllText($manifestPath, ($obj | ConvertTo-Json -Compress), $Utf8NoBom)
-        $sha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($manifestPath))
+        $sha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($manifestPath))
         $v = Read-VerifiedManifest -ManifestFile $manifestPath -ManifestSha256 $sha
         if ($v.Encoding -ne 'auto' -or $v.Args.Count -ne 2 -or $v.Args[1] -cne 'AIMtkRD' -or $v.Sha256 -cne $sha) {
             throw "Unexpected verified manifest: $($v | ConvertTo-Json -Compress)"
@@ -123,7 +117,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         if ($nr.ExitCode -ne 0 -or $nodeSha -notmatch '^[0-9a-f]{64}$') {
             throw "Node hash script failed: exit=$($nr.ExitCode) out=$nodeSha err=$($nr.Stderr)"
         }
-        $psSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($manifestPath))
+        $psSha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($manifestPath))
         if ($nodeSha -cne $psSha) { throw "Cross-runtime SHA-256 mismatch: Node=$nodeSha PS51=$psSha" }
         $v = Read-VerifiedManifest -ManifestFile $manifestPath -ManifestSha256 $psSha
         if ($v.Script -notmatch 'a & b < c > d') { throw 'Special characters corrupted' }
@@ -136,7 +130,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         $manifestPath = Join-Path $tempRoot 'manifest_case.json'
         [System.IO.File]::WriteAllText($manifestPath, ('{"script":"exit 0","args":[],"workDir":' + ($work | ConvertTo-Json) + ',"encoding":"auto"}'), $Utf8NoBom)
         $bytes = [System.IO.File]::ReadAllBytes($manifestPath)
-        $shaUpper = (Get-Sha256Hex $bytes).ToUpperInvariant()
+        $shaUpper = (Get-AgySha256Hex -Bytes $bytes).ToUpperInvariant()
         $v = Read-VerifiedManifest -ManifestFile $manifestPath -ManifestSha256 $shaUpper
         if ($v.Sha256 -cne $shaUpper.ToLowerInvariant()) { throw 'Hash mismatch' }
         "Accepted uppercase hex hash ($($bytes.Length) bytes)"
@@ -153,7 +147,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         New-Item -ItemType Directory -Path $work -Force | Out-Null
         $stagedJson = Join-Path $tempRoot 'staged_sf.json'
         [System.IO.File]::WriteAllText($stagedJson, ('{"script":' + ($readText | ConvertTo-Json) + ',"args":["-Name","测试"],"workDir":' + ($work | ConvertTo-Json) + ',"encoding":"auto"}'), $Utf8NoBom)
-        $sha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($stagedJson))
+        $sha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($stagedJson))
 
         $verified = Read-VerifiedManifest -ManifestFile $stagedJson -ManifestSha256 $sha
         $runnerScript = Join-Path $tempRoot 'script.ps1'
@@ -174,7 +168,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         New-Item -ItemType Directory -Path $work -Force | Out-Null
         $origJson = ([ordered]@{ script = 'Write-Output "ALPHA"'; args = @('arg1'); workDir = $work; encoding = 'auto' }) | ConvertTo-Json -Compress
         $origBytes = $Utf8NoBom.GetBytes($origJson)
-        $origSha = Get-Sha256Hex $origBytes
+        $origSha = Get-AgySha256Hex -Bytes $origBytes
 
         $tamperTargets = @('ALPHA', 'arg1', 'work_tamper', 'auto')
         foreach ($needle in $tamperTargets) {
@@ -184,7 +178,7 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
             $mutBytes[$idx] = [byte]([int]$mutBytes[$idx] -bxor 0x01)
             $tf = Join-Path $tempRoot "tamper_$needle.json"
             [System.IO.File]::WriteAllBytes($tf, $mutBytes)
-            $null = Assert-Throws { Read-VerifiedManifest -ManifestFile $tf -ManifestSha256 $origSha } -Pattern '^SHA256_MISMATCH:' -Because "tamper $needle"
+            Assert-Throws -Body { Read-VerifiedManifest -ManifestFile $tf -ManifestSha256 $origSha } -ExpectedPattern '^SHA256_MISMATCH:' -Message "tamper $needle"
         }
         "Rejected single-byte tamper in all $($tamperTargets.Count) manifest fields"
     }
@@ -201,14 +195,14 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         [System.IO.File]::WriteAllText($exactFile, ($prefix + ('a' * $padLen) + $suffix), $Utf8NoBom)
         $exactBytes = [System.IO.File]::ReadAllBytes($exactFile)
         if ($exactBytes.Length -ne $cap) { throw "Expected $cap bytes, got $($exactBytes.Length)" }
-        $v = Read-VerifiedManifest -ManifestFile $exactFile -ManifestSha256 (Get-Sha256Hex $exactBytes)
+        $v = Read-VerifiedManifest -ManifestFile $exactFile -ManifestSha256 (Get-AgySha256Hex -Bytes $exactBytes)
         if ($v.Script.Length -ne $padLen) { throw 'Decoded script length mismatch' }
 
         $overFile = Join-Path $tempRoot 'over_10mb.json'
         [System.IO.File]::WriteAllText($overFile, ($prefix + ('a' * ($padLen + 1)) + $suffix), $Utf8NoBom)
         $overBytes = [System.IO.File]::ReadAllBytes($overFile)
         if ($overBytes.Length -ne ($cap + 1)) { throw "Expected $($cap + 1) bytes, got $($overBytes.Length)" }
-        $null = Assert-Throws { Read-VerifiedManifest -ManifestFile $overFile -ManifestSha256 (Get-Sha256Hex $overBytes) } -Pattern 'out of allowed bounds' -Because '10MB+1'
+        Assert-Throws -Body { Read-VerifiedManifest -ManifestFile $overFile -ManifestSha256 (Get-AgySha256Hex -Bytes $overBytes) } -ExpectedPattern 'out of allowed bounds' -Message '10MB+1'
         'BVA passed: 10485760 bytes accepted, 10485761 bytes rejected'
     }
 
@@ -219,10 +213,10 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         New-Item -ItemType Directory -Path $realDir, $work -Force | Out-Null
         $realFile = Join-Path $realDir 'm.json'
         [System.IO.File]::WriteAllText($realFile, ('{"script":"exit 0","args":[],"workDir":' + ($work | ConvertTo-Json) + ',"encoding":"auto"}'), $Utf8NoBom)
-        $sha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($realFile))
+        $sha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($realFile))
 
         New-TestJunction -Context $ctx -LinkPath $juncDir -TargetPath $realDir
-        $null = Assert-Throws { Read-VerifiedManifest -ManifestFile (Join-Path $juncDir 'm.json') -ManifestSha256 $sha } -Pattern 'ReparsePoint detected' -Because 'junction manifest'
+        Assert-Throws -Body { Read-VerifiedManifest -ManifestFile (Join-Path $juncDir 'm.json') -ManifestSha256 $sha } -ExpectedPattern 'ReparsePoint detected' -Message 'junction manifest'
         Remove-TestJunction -Context $ctx -LinkPath $juncDir
         if (-not (Test-Path -LiteralPath $realFile -PathType Leaf)) { throw 'Unlinking junction deleted target file!' }
         'Junction ReparsePoint rejected by Read-VerifiedManifest and safely unlinked'
@@ -236,18 +230,18 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         foreach ($badW in @($missingWork, $fileAsWork)) {
             $mf = Join-Path $tempRoot ('badwork_' + [Guid]::NewGuid().ToString('N') + '.json')
             [System.IO.File]::WriteAllText($mf, ('{"script":"exit 0","args":[],"workDir":' + ($badW | ConvertTo-Json) + ',"encoding":"auto"}'), $Utf8NoBom)
-            $sha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($mf))
-            $null = Assert-Throws { Read-VerifiedManifest -ManifestFile $mf -ManifestSha256 $sha } -Pattern 'workDir' -Because $badW
+            $sha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($mf))
+            Assert-Throws -Body { Read-VerifiedManifest -ManifestFile $mf -ManifestSha256 $sha } -ExpectedPattern 'workDir' -Message $badW
         }
 
         $badEnc = Join-Path $tempRoot 'bad_enc.json'
         [System.IO.File]::WriteAllText($badEnc, ('{"script":"exit 0","args":[],"workDir":' + ($tempRoot | ConvertTo-Json) + ',"encoding":"cp1252"}'), $Utf8NoBom)
-        $null = Assert-Throws { Read-VerifiedManifest -ManifestFile $badEnc -ManifestSha256 (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($badEnc))) } -Pattern 'Unsupported manifest encoding' -Because 'bad encoding'
+        Assert-Throws -Body { Read-VerifiedManifest -ManifestFile $badEnc -ManifestSha256 (Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($badEnc))) } -ExpectedPattern 'Unsupported manifest encoding' -Message 'bad encoding'
 
         $badUtf8 = Join-Path $tempRoot 'bad_utf8.json'
         $badBytes = [byte[]](0x7B, 0x22, 0xC3, 0x28, 0x22, 0x7D)
         [System.IO.File]::WriteAllBytes($badUtf8, $badBytes)
-        $null = Assert-Throws { Read-VerifiedManifest -ManifestFile $badUtf8 -ManifestSha256 (Get-Sha256Hex $badBytes) } -Because 'invalid UTF-8 manifest'
+        Assert-Throws -Body { Read-VerifiedManifest -ManifestFile $badUtf8 -ManifestSha256 (Get-AgySha256Hex -Bytes $badBytes) } -Message 'invalid UTF-8 manifest'
         'Rejected missing/file workDir, unsupported encoding, and invalid UTF-8 manifest'
     }
 
@@ -315,22 +309,22 @@ process.stdout.write(crypto.createHash('sha256').update(buf).digest('hex'));
         [System.IO.File]::WriteAllText((Join-Path $realDir 'f.txt'), 'x', $Utf8NoBom)
 
         Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'not_yet\deeper') -RequireLeafDirectory -AllowMissing
-        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'not_yet') -RequireLeafDirectory } -Pattern 'does not exist' -Because 'missing without -AllowMissing'
-        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'f.txt') -RequireLeafDirectory -AllowMissing } -Pattern 'Expected directory' -Because 'file where directory required'
+        Assert-Throws -Body { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'not_yet') -RequireLeafDirectory } -ExpectedPattern 'does not exist' -Message 'missing without -AllowMissing'
+        Assert-Throws -Body { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $realDir 'f.txt') -RequireLeafDirectory -AllowMissing } -ExpectedPattern 'Expected directory' -Message 'file where directory required'
 
         $outside = Join-Path $base 'outside'
         New-Item -ItemType Directory -Path $outside -Force | Out-Null
         $childJunc = Join-Path $realDir 'child_junc'
         New-TestJunction -Context $ctx -LinkPath $childJunc -TargetPath $outside
         Test-PathSegmentChainNoReparsePoint -Path $realDir -RequireLeafDirectory
-        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path $realDir -RequireLeafDirectory -CheckChildren } -Pattern 'ReparsePoint detected on child' -Because 'junction child'
-        $null = Assert-Throws { Install-HardenedDirectory -Path $realDir } -Pattern 'ReparsePoint detected on child' -Because 'Install-HardenedDirectory child sweep'
+        Assert-Throws -Body { Test-PathSegmentChainNoReparsePoint -Path $realDir -RequireLeafDirectory -CheckChildren } -ExpectedPattern 'ReparsePoint detected on child' -Message 'junction child'
+        Assert-Throws -Body { Install-HardenedDirectory -Path $realDir } -ExpectedPattern 'ReparsePoint detected on child' -Message 'Install-HardenedDirectory child sweep'
         Remove-TestJunction -Context $ctx -LinkPath $childJunc
         if (-not (Test-Path -LiteralPath (Join-Path $realDir 'f.txt'))) { throw 'junction cleanup damaged real dir' }
 
         $parentJunc = Join-Path $base 'parent_junc'
         New-TestJunction -Context $ctx -LinkPath $parentJunc -TargetPath $outside
-        $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $parentJunc 'new_leaf') -RequireLeafDirectory -AllowMissing } -Pattern 'ReparsePoint detected' -Because 'junction ancestor'
+        Assert-Throws -Body { Test-PathSegmentChainNoReparsePoint -Path (Join-Path $parentJunc 'new_leaf') -RequireLeafDirectory -AllowMissing } -ExpectedPattern 'ReparsePoint detected' -Message 'junction ancestor'
         Remove-TestJunction -Context $ctx -LinkPath $parentJunc
         'Installer dot-sources the vetted runner helpers; chain AllowMissing/CheckChildren/junction checks verified'
     }

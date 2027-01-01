@@ -26,13 +26,7 @@ $helperPath = $ctx.HelperPath
 $currentUserSid = $ctx.CurrentUserSid
 $tempTrustedSids = $ctx.TempTrustedSids
 
-if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir) -and (Test-Path -LiteralPath $ctx.EffectiveCacheDir -PathType Container)) {
-    $runnerSha16 = (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerCsPath))).Substring(0, 16)
-    $runnerCachedDll = Join-Path $ctx.EffectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
-    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
-        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
-    }
-}
+Initialize-TestRunnerTypes -RunnerCsPath $runnerCsPath -CacheDir $ctx.EffectiveCacheDir
 . $runnerPath
 Initialize-RunnerNativeTypes
 . $helperPath
@@ -78,8 +72,8 @@ try {
         $resetFiles = {
             [System.IO.File]::WriteAllText($pRun, "# runner v2`r`n", $Utf8Bom)
             [System.IO.File]::WriteAllText($pCs, "namespace AgentElevation {}`r`n", $Utf8Bom)
-            $rs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pRun))
-            $cs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pCs))
+            $rs = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pRun))
+            $cs = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pCs))
             [System.IO.File]::WriteAllText($pMf, (@{ protocol = 2; runnerSha256 = $rs; nativeSha256 = $cs } | ConvertTo-Json -Compress), $Utf8NoBom)
         }
 
@@ -98,7 +92,7 @@ try {
         if ($m2.ok -or $m2.exitCode -ne 1204 -or $m2.detail -ne $expectedMsg) { throw "Missing RunnerNative.cs mismatch: $($m2 | ConvertTo-Json -Compress)" }
 
         & $resetFiles
-        $rs0 = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pRun)); $cs0 = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pCs))
+        $rs0 = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pRun)); $cs0 = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pCs))
         [System.IO.File]::WriteAllText($pMf, (@{ protocol = 1; runnerSha256 = $rs0; nativeSha256 = $cs0 } | ConvertTo-Json -Compress), $Utf8NoBom)
         $m3 = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
         if ($m3.ok -or $m3.exitCode -ne 1204 -or $m3.detail -ne $expectedMsg) { throw "Wrong protocol mismatch: $($m3 | ConvertTo-Json -Compress)" }

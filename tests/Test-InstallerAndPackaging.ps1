@@ -26,13 +26,7 @@ $helperPath = $ctx.HelperPath
 $helperCsDir = $ctx.HelperCsDir
 $installerPath = $ctx.InstallerPath
 
-if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir) -and (Test-Path -LiteralPath $ctx.EffectiveCacheDir -PathType Container)) {
-    $runnerSha16 = (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerCsPath))).Substring(0, 16)
-    $runnerCachedDll = Join-Path $ctx.EffectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
-    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
-        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
-    }
-}
+Initialize-TestRunnerTypes -RunnerCsPath $runnerCsPath -CacheDir $ctx.EffectiveCacheDir
 . $runnerPath
 Initialize-RunnerNativeTypes
 . $helperPath

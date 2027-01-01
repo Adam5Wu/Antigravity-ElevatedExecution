@@ -15,15 +15,8 @@ $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'TestKit.psm1') -Force
 
-$effectiveCacheDir = if (-not [string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir } else { $env:AE_TEST_CACHE_DIR }
-if (-not [string]::IsNullOrWhiteSpace($effectiveCacheDir) -and (Test-Path -LiteralPath $effectiveCacheDir -PathType Container)) {
-    $runnerCsBytes = [System.IO.File]::ReadAllBytes((Join-Path $RepoRoot 'runner\RunnerNative.cs'))
-    $runnerSha16 = (Get-Sha256Hex $runnerCsBytes).Substring(0, 16)
-    $runnerCachedDll = Join-Path $effectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
-    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
-        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
-    }
-}
+$runnerCsPath = Join-Path $RepoRoot 'runner\RunnerNative.cs'
+Initialize-TestRunnerTypes -RunnerCsPath $runnerCsPath -CacheDir $CacheDir
 
 . (Join-Path $RepoRoot 'runner\Invoke-ElevatedRunner.ps1')
 Initialize-RunnerNativeTypes

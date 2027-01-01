@@ -78,6 +78,7 @@ namespace AgentElevation
             return c;
         }
 
+        // SYNC-INVARIANT [SYNC-EE-QUOTE-ARG]: Mirror of EE/runner/RunnerNative.cs:RunnerNative.QuoteCommandLineArg. Keep both implementations in sync.
         public static string QuoteArg(string arg)
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
@@ -104,6 +105,7 @@ namespace AgentElevation
             sb.Append('"');
             return sb.ToString();
         }
+        // END SYNC-INVARIANT [SYNC-EE-QUOTE-ARG]
 
         private void RunCustomLauncher(BrokerRequestData req, IntPtr modalHwnd)
         {

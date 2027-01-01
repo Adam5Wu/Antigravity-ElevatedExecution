@@ -30,13 +30,7 @@ $adminSids = $ctx.AdminSids
 $tempTrustedSids = $ctx.TempTrustedSids
 $expectedPipeSddl = $ctx.ExpectedPipeSddl
 
-if (-not [string]::IsNullOrWhiteSpace($ctx.EffectiveCacheDir) -and (Test-Path -LiteralPath $ctx.EffectiveCacheDir -PathType Container)) {
-    $runnerSha16 = (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerCsPath))).Substring(0, 16)
-    $runnerCachedDll = Join-Path $ctx.EffectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
-    if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
-        try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
-    }
-}
+Initialize-TestRunnerTypes -RunnerCsPath $runnerCsPath -CacheDir $ctx.EffectiveCacheDir
 . $runnerPath
 Initialize-RunnerNativeTypes
 . $helperPath
@@ -58,8 +52,8 @@ try {
         $adMf = Join-Path $adDir 'runner.json'
         [System.IO.File]::WriteAllText($adRun, "# runner v2`r`n", $Utf8Bom)
         [System.IO.File]::WriteAllText($adCs, "namespace AgentElevation {}`r`n", $Utf8Bom)
-        $adRs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($adRun))
-        $adCss = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($adCs))
+        $adRs = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($adRun))
+        $adCss = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($adCs))
         [System.IO.File]::WriteAllText($adMf, "{`"protocol`":2,`"runnerSha256`":`"$adRs`",`"nativeSha256`":`"$adCss`"}", $Utf8NoBom)
         $appDomPs = @"
 `$asm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes('$($pfExe -replace "'", "''")'))
@@ -110,8 +104,8 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
             New-Item -ItemType Directory -Path $appDir -Force | Out-Null
             [System.IO.File]::WriteAllText($runnerLeaf, "# dummy`r`n", $Utf8Bom)
             [System.IO.File]::WriteAllText($csLeaf, "namespace AgentElevation {}`r`n", $Utf8Bom)
-            $rSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($runnerLeaf))
-            $cSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($csLeaf))
+            $rSha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($runnerLeaf))
+            $cSha = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($csLeaf))
             [System.IO.File]::WriteAllText($mfLeaf, (@{ protocol = 2; runnerSha256 = $rSha; nativeSha256 = $cSha } | ConvertTo-Json -Compress), $Utf8NoBom)
 
             $sidMe = New-Object System.Security.Principal.SecurityIdentifier($currentUserSid)
@@ -295,7 +289,7 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
             New-TestJunction -Context $ctx -LinkPath $juncParent -TargetPath $targetParent
             $nestedPath = Join-Path $juncParent 'sub\Invoke-ElevatedRunner.ps1'
 
-            $null = Assert-Throws { Test-PathSegmentChainNoReparsePoint -Path $nestedPath } -Pattern 'ReparsePoint detected' -Because 'Test-PathSegmentChainNoReparsePoint'
+            Assert-Throws -Body { Test-PathSegmentChainNoReparsePoint -Path $nestedPath } -ExpectedPattern 'ReparsePoint detected' -Message 'Test-PathSegmentChainNoReparsePoint'
             $secRes = Test-RunnerPathSecurity -RunnerPath $nestedPath -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids
             if ($secRes.ok -or $secRes.detail -notmatch 'ReparsePoint detected') {
                 throw "Test-RunnerPathSecurity failed to reject intermediate junction: $($secRes | ConvertTo-Json -Compress)"
@@ -318,10 +312,10 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
             $pipeName = 'ag-elev-' + ([Guid]::NewGuid().ToString('N'))
             $s1 = New-Object System.IO.Pipes.NamedPipeServerStream($pipeName, [System.IO.Pipes.PipeDirection]::In, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 65536, 0, $hardPs)
             try {
-                $null = Assert-Throws {
+                Assert-Throws -Body {
                     $s2 = New-Object System.IO.Pipes.NamedPipeServerStream($pipeName, [System.IO.Pipes.PipeDirection]::In, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 65536, 0, $hardPs)
                     $s2.Dispose()
-                } -Because 'duplicate pipe server instance'
+                } -Message 'duplicate pipe server instance'
             }
             finally { $s1.Dispose() }
             'Weak SDDL distinguished and duplicate pipe instance blocked'
@@ -362,8 +356,8 @@ Write-Output ('OK=' + `$r.Ok + '|CODE=' + `$r.Code + '|WEBEXT=' + (`$loaded -con
             $pMf = Join-Path $pDir 'runner.json'
             [System.IO.File]::WriteAllText($pRun, "# runner v2`r`n", $Utf8Bom)
             [System.IO.File]::WriteAllText($pCs, "namespace AgentElevation {}`r`n", $Utf8Bom)
-            $rs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pRun))
-            $cs = Get-Sha256Hex ([System.IO.File]::ReadAllBytes($pCs))
+            $rs = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pRun))
+            $cs = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes($pCs))
 
             [System.IO.File]::WriteAllText($pMf, "{`"protocol`":2,`"extra`":{`"arr`":[1,true,false,null,`"x`"]},`"runnerSha256`":`"$rs`",`"nativeSha256`":`"$cs`"}", $Utf8NoBom)
             $okExtra = Test-RunnerPathSecurity -RunnerPath $pRun -TrustedOwnerSids $tempTrustedSids -TrustedWriteSids $tempTrustedSids

@@ -100,6 +100,7 @@ function readExactAt(fd, length, position) {
   return buf;
 }
 
+// SYNC-INVARIANT [SYNC-EE-PE-ATTR]: Mirror of tools/Invoke-Elevated.ps1 (Get-PeSubsystemInfo). Keep both PE header checks in sync.
 function inspectPeSubsystem(fd, fileSize, canonicalPath) {
   if (fileSize < 64) {
     throw new Error(`Target binary too small for DOS header (${fileSize} bytes): ${canonicalPath}`);
@@ -127,6 +128,7 @@ function inspectPeSubsystem(fd, fileSize, canonicalPath) {
   if (subsystem === 2) return 'GUI';
   throw new Error(`Unsupported PE subsystem (${subsystem}) on ${canonicalPath}`);
 }
+// END SYNC-INVARIANT [SYNC-EE-PE-ATTR]
 
 function decodeScriptBytesStrict(buf, encoding, canonicalPath) {
   if (encoding === 'oem') {

@@ -10,9 +10,9 @@ The Node.js ESM broker in `sidecars/broker/` is split into focused modules paire
 
 | Module | Responsibility |
 | :--- | :--- |
-| `main.mjs` | Entry point exporting `startBroker(options)`; imports and re-exports `hardenDataDirAcls` from shared dataDir helpers before binding HTTP/IPC or writing `runtime.json`, resolves broker semver via `readSidecarVersion` with an empty prefix, initializes helper transport and pre-warm cache, and wires shutdown handlers via shared sidecar bootstrap. |
+| `main.mjs` | Entry point exporting `startBroker(options)`; calls `hardenDataDirAcls` from `shared/js/dataDir.mjs` before binding HTTP/IPC or writing `runtime.json`, resolves broker semver via `readSidecarVersion` with an empty prefix, initializes helper transport and pre-warm cache, and wires shutdown handlers via shared sidecar bootstrap. |
 | `config.mjs` | Resolves `DATA_DIR` via `resolveOwnSidecarDataDir` in `shared/js/dataDir.mjs` (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` first, then `ANTIGRAVITY_APP_DATA_DIR` or default Antigravity data path), loads and validates settings, and resolves rotation thresholds. |
-| `util.mjs` | Defines HTTP errors, case-insensitive Windows path comparison, atomic temp-file writes delegated to shared `fsAtomic.mjs`, and UTF-8 head/tail truncation. |
+| `util.mjs` | Defines HTTP errors, case-insensitive Windows path comparison, and UTF-8 head/tail truncation. |
 | `ring.mjs` | Stores bounded live UTF-8 stdout and stderr chunks per active job with monotonic chunk sequence cursors for incremental Side Pane reads. |
 | `stateBus.mjs` | Manages monotonic state sequence counters and coalesced long-poll wakeups for streaming output bursts, with immediate wakeups on state transitions. |
 | `attribution.mjs` | Verifies local drive and non-reparse target/ancestor chains, inspects PE subsystems and FilePath extensions, verifies on-disk Authenticode signatures independently for both `ScriptFile` and `FilePath` requests, builds FilePath wrappers, reads and verifies `ScriptFile` content on disk, and resolves calling agent metadata when available. |
@@ -21,7 +21,7 @@ The Node.js ESM broker in `sidecars/broker/` is split into focused modules paire
 | `jobs.mjs` | Enforces the strict one-by-one FIFO execution queue and job lifecycle (QUEUED, AWAITING_CLICK1, AWAITING_UAC with `uacApproved` tracking via the `uac_approved` event, RUNNING, terminal states), SSE keepalives, idle attribution decoupling, and client disconnect or kill semantics. |
 | `reminder.mjs` | Schedules non-stacking Queue Reminder dialogs while a job is running and requests remain queued, re-arming only after dismissal. |
 | `ipc.mjs` | Serves authenticated loopback `POST /ipc/requests` v2 streams using constant-time bearer comparison, strict validation against [ipc-requests.v2.schema.json](ipc-requests.v2.schema.json), pre-stage target verification, atomic manifest writes, and broker-side attribution enforcement. |
-| `uiApi.mjs` | Registers static Web UI routes via `registerClassicUiRoutes` (dynamic `/app.js` bundling with mtime watching, `shared/ui/themeTokens.css` prepending into `/styles.css` with combined mtime cache-busting, and `#panel-version` badge injection), action endpoints, and incremental `POST /api/stream` long-polling with zero JSON data GET endpoints. |
+| `uiApi.mjs` | Registers static Web UI routes via `registerClassicUiRoutes` (dynamic `/app.js` bundling with mtime watching, `shared/ui/themeTokens.css` prepending and `shared/ui/components.css` appending into `/styles.css` with combined mtime cache-busting, and `#panel-version` badge injection), action endpoints, and incremental `POST /api/stream` long-polling with zero JSON data GET endpoints. |
 
 ---
 
@@ -31,10 +31,8 @@ The Auxiliary Side Pane frontend under `sidecars/broker/` separates concerns acr
 
 | File | Responsibility |
 | :--- | :--- |
-| `app.js` | Application state store, `POST /api/stream` incremental long-poll loop, tab management, settings persistence, and action wiring. |
+| `app.js` | Application state store, `POST /api/stream` incremental long-poll loop, tab management, settings persistence, and action wiring using shared `shared/ui/{twoClickArm.js,toast.js,themeSync.js,sidecarClient.js}` helpers. |
 | `ui/dom.js` | Cached DOM element references and safe `textContent`-based formatting helpers. |
-| `ui/api.js` | Provides toast notification helpers for the Side Pane UI. |
-| `ui/twoClick.js` | Wraps `TwoClickArmController` from `shared/ui/twoClickArm.js` for guarded **Kill Process Tree** and **Archive** confirmations. |
 | `ui/activeJob.js` | Renders active and queued request details, attribution badges, SHA-256 checksums, script preview, and live UTC countdowns. |
 | `ui/output.js` | Appends stdout and stderr stream chunks, merges adjacent text nodes, trims to a bounded DOM budget, and manages auto-scroll follow state. |
 | `ui/audit.js` | Renders live and `.jsonl.gz` archived audit entries and archive folder navigation. |

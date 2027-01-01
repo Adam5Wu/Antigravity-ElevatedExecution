@@ -17,7 +17,7 @@ namespace AgentElevation
 
                 if (args == null || args.Length == 0)
                 {
-                    Console.Error.WriteLine("Usage: AgentElevation.Helper.exe (--preflight-only [--runner <path>] | --interactive) [--cache-dir <dir>]");
+                    Console.Error.WriteLine("Usage: AgentElevation.Helper.exe (--preflight-only [--runner <path>] | --interactive)");
                     return 1;
                 }
 
@@ -46,15 +46,6 @@ namespace AgentElevation
                         }
                         hasRunner = true;
                         runnerPath = args[++i];
-                    }
-                    else if (string.Equals(arg, "--cache-dir", StringComparison.Ordinal))
-                    {
-                        if (i + 1 >= args.Length)
-                        {
-                            Console.Error.WriteLine("Missing value for --cache-dir.");
-                            return 1;
-                        }
-                        i++;
                     }
                     else
                     {

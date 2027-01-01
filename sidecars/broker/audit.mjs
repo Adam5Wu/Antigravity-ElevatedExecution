@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { HttpError, pathEq, writeAtomic, truncateUtf8Head, truncateUtf8Tail } from './util.mjs';
+import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
+import { HttpError, pathEq, truncateUtf8Head, truncateUtf8Tail } from './util.mjs';
 
 export const ARCHIVE_NAME_REGEX = /^audit-[A-Za-z0-9._-]+\.jsonl\.gz$/;
 export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024;
@@ -78,7 +79,7 @@ export function createAudit({ dataDir, archiveDir, maxLines, maxBytes }) {
     return fs.realpathSync(archiveDir);
   }
 
-  function refreshArchives({ strict = false } = {}) {
+  function refreshArchives() {
     const before = JSON.stringify(archives);
     let list = [];
     try {
@@ -98,11 +99,8 @@ export function createAudit({ dataDir, archiveDir, maxLines, maxBytes }) {
         found.sort((a, b) => (b.sortMs - a.sortMs) || b.name.localeCompare(a.name));
         list = found.map(({ name, sizeBytes, createdAt }) => ({ name, sizeBytes, createdAt }));
       }
-    } catch (err) {
-      if (strict) {
-        archives = [];
-        throw err instanceof HttpError ? err : new HttpError(400, `Cannot list archive directory: ${err.message}`);
-      }
+    } catch {
+      // Non-strict archive directory inspection failure leaves list empty
     }
     archives = list;
     if (JSON.stringify(archives) !== before) seq++;
@@ -128,7 +126,7 @@ export function createAudit({ dataDir, archiveDir, maxLines, maxBytes }) {
     }
     const clearedCount = countLines(raw.toString('utf8'));
     if (clearedCount === 0) {
-      if (raw.length > 0) writeAtomic(auditPath, '');
+      if (raw.length > 0) writeFileAtomicSync(auditPath, '');
       const hadItems = items.length > 0;
       resetLive();
       refreshArchives();
@@ -139,8 +137,8 @@ export function createAudit({ dataDir, archiveDir, maxLines, maxBytes }) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const archiveName = `audit-${stamp}-${crypto.randomBytes(4).toString('hex')}.jsonl.gz`;
     const gz = zlib.gzipSync(raw);
-    writeAtomic(path.join(dir, archiveName), gz);
-    writeAtomic(auditPath, '');
+    writeFileAtomicSync(path.join(dir, archiveName), gz);
+    writeFileAtomicSync(auditPath, '');
     resetLive();
     seq++;
     refreshArchives();

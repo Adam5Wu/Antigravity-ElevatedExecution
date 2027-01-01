@@ -10,6 +10,7 @@ import {
   resolveChromiumExecutable,
   shouldFailOnMissingBrowser,
 } from '../shared/test/headlessBrowser.mjs';
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import {
   parseSuiteArgs,
   createSuiteRunner,
@@ -99,11 +100,13 @@ async function openAndDenyRequest(page, ctx, reason, callerPlugin = 'test-plugin
 }
 
 runCase('A5-BROWSER-01', 'Idle state, #panel-version manifest check, narrow viewport, theme & POST auth, Settings presets, reload & validation', async () => {
+  const expectedVerTag = readSidecarVersion(path.join(opts.repoRoot, 'sidecars', 'broker'));
+  assert.match(expectedVerTag, /^v\d+\.\d+\.\d+/);
   const pkgVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'sidecars', 'broker', 'package.json'), 'utf8')).version;
   const pluginVer = JSON.parse(fs.readFileSync(path.join(opts.repoRoot, 'plugin.json'), 'utf8')).version;
   assert.match(pkgVer, /^\d+\.\d+\.\d+/);
   assert.equal(pkgVer, pluginVer);
-  const expectedVerTag = `v${pkgVer}`;
+  assert.equal(expectedVerTag, `v${pkgVer}`);
 
   await withBrokerPage('ee-browser-ui-idle-settings', {}, async (page, ctx, baseUrl) => {
     await page.goto(baseUrl);

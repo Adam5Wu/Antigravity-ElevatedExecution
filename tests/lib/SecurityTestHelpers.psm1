@@ -5,6 +5,8 @@ Shared process, junction, ACL, Node launch, and helper cache utilities for secur
 Set-StrictMode -Version Latest
 
 $script:RepoRootForHelpers = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $script:RepoRootForHelpers 'shared\ps\PsPrimitives.ps1')
+. (Join-Path $script:RepoRootForHelpers 'shared\test\ProcessCapture.ps1')
 . (Join-Path $script:RepoRootForHelpers 'shared\test\TestCliResolvers.ps1')
 . (Join-Path $script:RepoRootForHelpers 'shared\ps\SafeDelete.ps1')
 
@@ -88,7 +90,7 @@ function Invoke-NodeScript {
 
     $nl = Get-NodeLaunchSpec -Context $Context
     if ($nl.UseCmd) {
-        $rawArgs = '/d /c "' + (Join-ArgLine (@($nl.CmdPath) + $ArgumentList)) + '"'
+        $rawArgs = '/d /c "' + (Join-NativeCommandArgs -Arguments (@($nl.CmdPath) + $ArgumentList)) + '"'
         return Invoke-Child -FilePath 'cmd.exe' -RawArguments $rawArgs -Env $nl.Env -TimeoutMs $TimeoutMs
     }
     return Invoke-Child -FilePath $nl.FilePath -ArgumentList $ArgumentList -Env $nl.Env -TimeoutMs $TimeoutMs
@@ -104,7 +106,7 @@ function Start-BgNodeScript {
 
     $nl = Get-NodeLaunchSpec -Context $Context
     if ($nl.UseCmd) {
-        $rawArgs = '/d /c "' + (Join-ArgLine (@($nl.CmdPath) + $ArgumentList)) + '"'
+        $rawArgs = '/d /c "' + (Join-NativeCommandArgs -Arguments (@($nl.CmdPath) + $ArgumentList)) + '"'
         return Start-BgChild -Context $Context -FilePath 'cmd.exe' -RawArguments $rawArgs -Env $nl.Env -TimeoutMs $TimeoutMs
     }
     return Start-BgChild -Context $Context -FilePath $nl.FilePath -ArgumentList $ArgumentList -Env $nl.Env -TimeoutMs $TimeoutMs
@@ -128,35 +130,26 @@ function Start-BgChild {
 
     $hasRaw = $PSBoundParameters.ContainsKey('RawArguments')
     $tempScript = $null
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    if ($FilePath) {
-        $psi.FileName = $FilePath
-        $psi.Arguments = if ($hasRaw) { $RawArguments } else { Join-ArgLine $ArgumentList }
-    }
-    else {
+    $exePath = $FilePath
+    $exeArgs = $ArgumentList
+    if (-not $exePath) {
         if ($PsText) {
             $tempScript = Join-Path ([System.IO.Path]::GetTempPath()) ('ae-bgchild-' + [Guid]::NewGuid().ToString('N') + '.ps1')
             [System.IO.File]::WriteAllText($tempScript, $PsText, $script:Utf8Bom)
             $PsFile = $tempScript
         }
-        $psi.FileName = 'powershell.exe'
+        $exePath = 'powershell.exe'
         $pre = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass')
         if ($Sta) { $pre += '-Sta' }
-        $psi.Arguments = Join-ArgLine (@($pre) + @('-File', $PsFile) + @($PsArgs))
+        $exeArgs = @($pre) + @('-File', $PsFile) + @($PsArgs)
     }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            if ($null -eq $Env[$k]) { $psi.EnvironmentVariables.Remove($k) }
-            else { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
-        }
-    }
+    $psi = New-AgyProcessStartInfo `
+        -FilePath $exePath `
+        -Arguments $exeArgs `
+        -RawArguments $(if ($hasRaw) { $RawArguments } else { '' }) `
+        -WorkingDirectory $WorkingDirectory `
+        -Environment $Env `
+        -OutputEncoding ([System.Text.Encoding]::UTF8)
     $p = [System.Diagnostics.Process]::Start($psi)
     $handle = [pscustomobject]@{
         Psi        = $psi
@@ -186,9 +179,7 @@ function Wait-BgChild {
     try {
         $remaining = [Math]::Max(100, $Handle.TimeoutMs - [int]$Handle.Stopwatch.ElapsedMilliseconds)
         if (-not $p.WaitForExit($remaining)) {
-            $null = & taskkill.exe /F /T /PID $p.Id 2>&1
-            try { $p.Kill() } catch {}
-            $null = $p.WaitForExit(5000)
+            Stop-ProcessTreeForce -Process $p
             $partial = if ($Handle.OutTask.Wait(2000)) { $Handle.OutTask.Result } else { '' }
             throw ("Background child timed out after {0} ms: {1} {2}`nstdout: {3}" -f $Handle.TimeoutMs, $Handle.Psi.FileName, $Handle.Psi.Arguments, $partial)
         }
@@ -320,8 +311,8 @@ function Clear-SecurityTestContext {
 
     foreach ($bg in $Context.BgChildren.ToArray()) {
         try {
-            if (-not $bg.Collected -and $null -ne $bg.Process -and -not $bg.Process.HasExited) {
-                $null = & taskkill.exe /F /T /PID $bg.Process.Id 2>&1
+            if (-not $bg.Collected -and $null -ne $bg.Process) {
+                Stop-ProcessTreeForce -Process $bg.Process
             }
         } catch {}
         try { if ($null -ne $bg.Process) { $bg.Process.Dispose() } } catch {}

@@ -16,6 +16,7 @@ import {
   capturePanelThemes,
   parseScreenshotArgs,
 } from '../../shared/test/screenshotHarness.mjs';
+import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { startBroker } from '../../sidecars/broker/main.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -173,8 +174,8 @@ async function main() {
   }
 
   const mockData = JSON.parse(fs.readFileSync(path.join(__dirname, 'mock-data.json'), 'utf8'));
-  const pluginManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf8'));
-  const expectedVersion = `v${pluginManifest.version}`;
+  const expectedVersion = readSidecarVersion(path.join(repoRoot, 'sidecars', 'broker'));
+  assert.match(expectedVersion, /^v\d+\.\d+\.\d+/);
   const resolvedOutDir = outDir ? path.resolve(outDir) : path.join(repoRoot, 'assets');
   const outDark = theme === 'dark' || theme === 'both' ? path.join(resolvedOutDir, 'panel-dark.png') : null;
   const outLight = theme === 'light' || theme === 'both' ? path.join(resolvedOutDir, 'panel-light.png') : null;

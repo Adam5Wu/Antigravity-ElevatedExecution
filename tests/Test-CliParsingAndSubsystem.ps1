@@ -119,7 +119,7 @@ try {
         foreach ($name in $badExts) {
             $fp = Join-Path $tempRoot $name
             [System.IO.File]::WriteAllText($fp, 'echo hi', $Utf8NoBom)
-            $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $fp } -Pattern 'INVALID_ARGS \(1206\)' -Because $name
+            Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $fp } -ExpectedPattern 'INVALID_ARGS \(1206\)' -Message $name
         }
         "Rejected all $($badExts.Count) disallowed extensions"
     }
@@ -129,7 +129,7 @@ try {
         New-Item -ItemType Directory -Path $subDir -Force | Out-Null
         $inputs = @($subDir, 'https://example.com/setup.exe', 'file:///C:/Windows/System32/whoami.exe', '   ', (Join-Path $tempRoot 'nonexistent.exe'))
         foreach ($inp in $inputs) {
-            $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $inp } -Pattern 'INVALID_ARGS \(1206\)' -Because "input [$inp]"
+            Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $inp } -ExpectedPattern 'INVALID_ARGS \(1206\)' -Message "input [$inp]"
         }
         "Rejected all $($inputs.Count) non-file/URI/missing inputs"
     }
@@ -137,7 +137,7 @@ try {
     Invoke-TestCase -Id 'A3-T2-03' -Name 'Reject .ps1 in -FilePath with explicit -ScriptFile redirect guidance' -Body {
         $psFile = Join-Path $tempRoot 'my_script.ps1'
         [System.IO.File]::WriteAllText($psFile, 'Write-Host hi', $Utf8NoBom)
-        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $psFile } -Pattern '-ScriptFile' -Because '.ps1 in -FilePath'
+        Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $psFile } -ExpectedPattern '-ScriptFile' -Message '.ps1 in -FilePath'
         'Rejected .ps1 with explicit -ScriptFile redirect message'
     }
 
@@ -180,9 +180,9 @@ try {
         New-SyntheticPeFile -Path $nativeSub -Magic 0x020B -Subsystem 1
 
         foreach ($f in @($nonMz, $trunc, $badOffset, $badMagic)) {
-            $null = Assert-Throws { Get-PeSubsystemInfo -Path $f } -Because $f
+            Assert-Throws -Body { Get-PeSubsystemInfo -Path $f } -Message $f
         }
-        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $nativeSub } -Pattern 'INVALID_ARGS \(1206\)' -Because 'Subsystem=1'
+        Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $nativeSub } -ExpectedPattern 'INVALID_ARGS \(1206\)' -Message 'Subsystem=1'
         'Rejected all 5 malformed/unsupported PE binaries'
     }
 
@@ -196,7 +196,7 @@ try {
             'Microsoft.PowerShell.Core\FileSystem::\\127.0.0.1\c$\Windows\System32\whoami.exe'
         )
         foreach ($inp in $uncAndDeviceInputs) {
-            $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $inp } -Pattern 'INVALID_ARGS \(1206\)' -Because "UNC/device [$inp]"
+            Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $inp } -ExpectedPattern 'INVALID_ARGS \(1206\)' -Message "UNC/device [$inp]"
         }
         "Rejected all $($uncAndDeviceInputs.Count) UNC/device/provider inputs with INVALID_ARGS (1206)"
     }
@@ -207,10 +207,10 @@ try {
         $t = Resolve-AllowedElevatedTarget -TargetPath 'regedit'
         if ($t.canonicalPath -ine "$winRoot\regedit.exe") { throw "Extensionless regedit must resolve via HKLM PATH, got $($t.canonicalPath)" }
         foreach ($bad in @('whoami.bat', 'cmd.vbs', 'setup.js', 'who*ami', 'a|b', 'x:y', '   ')) {
-            $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath $bad } -Pattern 'INVALID_ARGS \(1206\)' -Because "unqualified [$bad]"
+            Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath $bad } -ExpectedPattern 'INVALID_ARGS \(1206\)' -Message "unqualified [$bad]"
         }
-        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath 'whoami.bat' } -Pattern 'Disallowed extension' -Because 'bat is never probed or resolved'
-        $null = Assert-Throws { Resolve-AllowedElevatedTarget -TargetPath 'definitely_not_a_real_tool_7f3a9' } -Pattern 'not found in System32 or HKLM PATH' -Because 'missing name'
+        Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath 'whoami.bat' } -ExpectedPattern 'Disallowed extension' -Message 'bat is never probed or resolved'
+        Assert-Throws -Body { Resolve-AllowedElevatedTarget -TargetPath 'definitely_not_a_real_tool_7f3a9' } -ExpectedPattern 'not found in System32 or HKLM PATH' -Message 'missing name'
         'Extensionless names resolve only to allowlisted types; disallowed extensions and invalid names fail with INVALID_ARGS'
     }
 
@@ -219,7 +219,7 @@ try {
         $rawBytes = [byte[]](0xD6, 0xD0, 0x0D, 0x0A)
         [System.IO.File]::WriteAllBytes($badUtf8File, $rawBytes)
 
-        $msg = Assert-Throws { Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'auto' } -Pattern 'INVALID_ARGS \(1206\): .*invalid UTF-8 bytes \(save the script as UTF-8 or UTF-16\)\.' -Because 'invalid UTF-8 in auto mode'
+        $msg = Assert-Throws -Body { Read-ScriptFileStrict -Path $badUtf8File -EncodingHint 'auto' } -ExpectedPattern 'INVALID_ARGS \(1206\): .*invalid UTF-8 bytes \(save the script as UTF-8 or UTF-16\)\.' -Message 'invalid UTF-8 in auto mode' -PassThru
 
         $emptyAppData = Join-Path $tempRoot 'empty_appdata_oem'
         New-Item -ItemType Directory -Path $emptyAppData -Force | Out-Null

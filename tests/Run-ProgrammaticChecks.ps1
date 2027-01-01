@@ -9,7 +9,7 @@ param(
     [string]$AgyNodePath = '',
     [string]$JsonReport,
     [string[]]$Only,
-    [Alias('Serial')][switch]$Sequential,
+    [switch]$Sequential,
     [switch]$QuietPass,
     [switch]$CiOnly,
     [switch]$NoIsolateSla,
@@ -31,6 +31,7 @@ if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
+. (Join-Path $RepoRoot 'shared\ps\PsPrimitives.ps1')
 . (Join-Path $RepoRoot 'shared\ps\SafeDelete.ps1')
 . (Join-Path $RepoRoot 'shared\test\TestRunnerCore.ps1')
 
@@ -50,57 +51,17 @@ function Invoke-WarmTestCache {
     $helperExe = Join-Path $CacheDir "AgentElevation.Helper.$helperSha16.exe"
     if (-not [System.IO.File]::Exists($helperExe)) {
         $srcBundle = Read-BrokerHelperCSharpSource
-        $cpExe = New-Object System.CodeDom.Compiler.CompilerParameters
-        $cpExe.GenerateInMemory = $false
-        $cpExe.GenerateExecutable = $true
-        $cpExe.MainClass = 'AgentElevation.Program'
-        $cpExe.OutputAssembly = $helperExe
-        $cpExe.TreatWarningsAsErrors = $false
-        foreach ($refAsm in $script:HelperReferencedAssemblies) {
-            [void]$cpExe.ReferencedAssemblies.Add($refAsm)
-        }
-        $provExe = New-Object Microsoft.CSharp.CSharpCodeProvider
-        try {
-            $crExe = $provExe.CompileAssemblyFromSource($cpExe, $srcBundle.Sources)
-            $errsExe = @($crExe.Errors | Where-Object { -not $_.IsWarning })
-            if ($crExe.Errors.HasErrors -or $errsExe.Count -gt 0) {
-                $msg = ($errsExe | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
-                throw "Warm helper EXE compilation failed:`n$msg"
-            }
-        } finally {
-            $provExe.Dispose()
-        }
+        $null = Invoke-CompileCSharpSources -Sources $srcBundle.Sources -OutputAssembly $helperExe -ReferencedAssemblies $script:HelperReferencedAssemblies -GenerateExecutable -MainClass 'AgentElevation.Program' -ErrorContext 'Warm helper EXE compilation'
     }
 
     $runnerBytes = [System.IO.File]::ReadAllBytes($runnerCs)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $runnerSha16 = ([System.BitConverter]::ToString($sha.ComputeHash($runnerBytes)) -replace '-', '').ToLowerInvariant().Substring(0, 16)
-    } finally {
-        $sha.Dispose()
-    }
+    $runnerSha16 = Get-AgySha256Hex -Bytes $runnerBytes -HexLength 16
     $runnerDll = Join-Path $CacheDir "AgentElevation.Runner.$runnerSha16.dll"
     if (-not [System.IO.File]::Exists($runnerDll)) {
         $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
         $offset = if ($runnerBytes.Length -ge 3 -and $runnerBytes[0] -eq 0xEF -and $runnerBytes[1] -eq 0xBB -and $runnerBytes[2] -eq 0xBF) { 3 } else { 0 }
         $runnerText = $strictUtf8.GetString($runnerBytes, $offset, $runnerBytes.Length - $offset)
-        $cpRun = New-Object System.CodeDom.Compiler.CompilerParameters
-        $cpRun.GenerateInMemory = $false
-        $cpRun.OutputAssembly = $runnerDll
-        $cpRun.TreatWarningsAsErrors = $false
-        [void]$cpRun.ReferencedAssemblies.Add('System.dll')
-        [void]$cpRun.ReferencedAssemblies.Add('System.Core.dll')
-        $provRun = New-Object Microsoft.CSharp.CSharpCodeProvider
-        try {
-            $crRun = $provRun.CompileAssemblyFromSource($cpRun, [string[]]@($runnerText))
-            $errsRun = @($crRun.Errors | Where-Object { -not $_.IsWarning })
-            if ($crRun.Errors.HasErrors -or $errsRun.Count -gt 0) {
-                $msg = ($errsRun | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
-                throw "Warm runner DLL compilation failed:`n$msg"
-            }
-        } finally {
-            $provRun.Dispose()
-        }
+        $null = Invoke-CompileCSharpSources -Sources @($runnerText) -OutputAssembly $runnerDll -ReferencedAssemblies @('System.dll', 'System.Core.dll') -ErrorContext 'Warm runner DLL compilation'
     }
 
     $warmSw.Stop()
@@ -182,18 +143,8 @@ try {
     )
 
     $aliasMap = @{
-        'Test-BrokerModals.ps1'         = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsClick1Dpi.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-BrokerModals'             = @('Test-BrokerModalsClick1.ps1', 'Test-BrokerModalsClick1Dpi.ps1', 'Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-BrokerModalsQueueAndUac'  = @('Test-BrokerModalsReminder.ps1', 'Test-BrokerModalsExeVis.ps1', 'Test-BrokerModalsUacPipe.ps1')
-        'Test-CliAndSubsystem.ps1'      = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1', 'Test-CliIpcNegative.ps1')
-        'Test-CliAndSubsystem'          = @('Test-CliParsingAndSubsystem.ps1', 'Test-CliIpcInvocation.ps1', 'Test-CliIpcNegative.ps1')
-        'Test-PreflightAndSecurity.ps1' = @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
-        'Test-PreflightAndSecurity'     = @('Test-PreflightAclAndPipe.ps1', 'Test-PreflightHelperCache.ps1', 'Test-PreflightCacheRaceAndProto.ps1')
-        'Test-BrokerAuditAndCache'      = @('Test-BrokerAuditAndCache.mjs', 'Test-BrokerBootCache.mjs', 'Test-BrokerExeFastPath.mjs')
-        'Test-BrokerIpcCore'            = @('Test-BrokerIpcCore.mjs', 'Test-BrokerIpcAuthAndQueue.mjs')
-        'Test-BrokerIpcAttribution'     = @('Test-BrokerIpcAttribution.mjs', 'Test-BrokerIpcScriptFileAttr.mjs')
-        'BrowserUi'                     = @('Test-BrowserUi.mjs')
-        'Screenshots'                   = @('ScreenshotCheck', 'ScreenshotModalCheck')
+        'BrowserUi'   = @('Test-BrowserUi.mjs')
+        'Screenshots' = @('ScreenshotCheck', 'ScreenshotModalCheck')
     }
     $resolvedOnly = @()
     if ($Only -and $Only.Count -gt 0) {

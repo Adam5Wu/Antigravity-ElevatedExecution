@@ -115,7 +115,7 @@ Run the non-elevated programmatic verification suite in parallel across a persis
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
 ```
 
-Key options: `-Only <pattern[,pattern]>` (for example `BrowserUi`, `ScreenshotCheck`, `ScreenshotModalCheck`, or `Screenshots`), `-MaxWorkers <int>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-Sequential` (alias `-Serial`, triage only), `-NoRamTemp`, `-JsonReport <path>`, `-QuietPass`, `-CiOnly` (GitHub Actions headless mode), `-AgyNodePath <path>`, `-NoIsolateSla`, and `-RepoRoot <path>`.
+Key options: `-Only <pattern[,pattern]>` (for example `BrowserUi`, `ScreenshotCheck`, `ScreenshotModalCheck`, or `Screenshots`), `-MaxWorkers <int>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-Sequential` (triage only), `-NoRamTemp`, `-JsonReport <path>`, `-QuietPass`, `-CiOnly` (GitHub Actions headless mode), `-AgyNodePath <path>`, `-NoIsolateSla`, and `-RepoRoot <path>`.
 
 `BrowserUi` (`tests/Test-BrowserUi.mjs`) exercises the live broker in headless Chromium (`ANTIGRAVITY_TEST_BROWSER` override), while `ScreenshotCheck` and `ScreenshotModalCheck` verify panel and WinForms modal rendering in zero-mutation dry-run mode. See [TESTING_STANDARDS.md](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for the shared runner, RAM scratch, budget, and linting contract.
 

@@ -9,7 +9,11 @@ runner (Invoke-Child), a loader for functions of scripts that cannot be dot-sour
 #>
 Set-StrictMode -Version Latest
 
-. (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\test\TestCliResolvers.ps1')
+$script:SharedRootForKit = Join-Path (Split-Path -Parent $PSScriptRoot) 'shared'
+. (Join-Path $script:SharedRootForKit 'ps\PsPrimitives.ps1')
+. (Join-Path $script:SharedRootForKit 'test\TestAssertPrimitives.ps1')
+. (Join-Path $script:SharedRootForKit 'test\ProcessCapture.ps1')
+. (Join-Path $script:SharedRootForKit 'test\TestCliResolvers.ps1')
 
 $script:Results = New-Object 'System.Collections.Generic.List[object]'
 $script:RegisteredCases = New-Object 'System.Collections.Generic.List[object]'
@@ -158,13 +162,7 @@ function Complete-TestModule {
     return 0
 }
 
-function Join-ArgLine {
-    <# Quotes arguments into one CommandLineToArgvW-compatible command line. #>
-    param([string[]]$ArgList = @())
-    return (Join-NativeCommandArgs -Arguments $ArgList)
-}
-
-function New-ChildStartInfo {
+function New-ChildStartSpec {
     param(
         [string]$FilePath,
         [string[]]$ArgumentList = @(),
@@ -180,46 +178,33 @@ function New-ChildStartInfo {
         [System.Text.Encoding]$OutputEncoding = [System.Text.Encoding]::UTF8
     )
     $tempScript = $null
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    if ($FilePath) {
-        $psi.FileName = $FilePath
-        $psi.Arguments = if ($HasRawArguments) { $RawArguments } else { Join-ArgLine $ArgumentList }
-    }
-    else {
+    $exePath = $FilePath
+    $exeArgs = $ArgumentList
+    if (-not $exePath) {
         if ($PsText) {
             $tempScript = Join-Path ([System.IO.Path]::GetTempPath()) ('ae-child-' + [Guid]::NewGuid().ToString('N') + '.ps1')
             [System.IO.File]::WriteAllText($tempScript, $PsText, $Utf8Bom)
             $PsFile = $tempScript
         }
-        $psi.FileName = 'powershell.exe'
+        $exePath = 'powershell.exe'
         $pre = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass')
         if ($Sta) { $pre += '-Sta' }
-        $psi.Arguments = Join-ArgLine (@($pre) + @('-File', $PsFile) + @($PsArgs))
+        $exeArgs = @($pre) + @('-File', $PsFile) + @($PsArgs)
     }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.RedirectStandardInput = $HasStdIn
-    $psi.StandardOutputEncoding = $OutputEncoding
-    $psi.StandardErrorEncoding = $OutputEncoding
-    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
-    if ($Env) {
-        foreach ($k in $Env.Keys) {
-            if ($null -eq $Env[$k]) { $psi.EnvironmentVariables.Remove($k) }
-            else { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
-        }
+    $psi = New-AgyProcessStartInfo `
+        -FilePath $exePath `
+        -Arguments $exeArgs `
+        -RawArguments $(if ($HasRawArguments) { $RawArguments } else { '' }) `
+        -WorkingDirectory $WorkingDirectory `
+        -Environment $Env `
+        -RedirectStandardInput:$HasStdIn `
+        -OutputEncoding $OutputEncoding
+    return [pscustomobject]@{
+        FilePath   = $exePath
+        Arguments  = $exeArgs
+        Psi        = $psi
+        TempScript = $tempScript
     }
-    return [pscustomobject]@{ Psi = $psi; TempScript = $tempScript }
-}
-
-function Stop-TimedOutProcess {
-    param($Process, $OutTask, [int]$TimeoutMs, $Psi)
-    $null = & taskkill.exe /F /T /PID $Process.Id 2>&1
-    try { $Process.Kill() } catch { }
-    $null = $Process.WaitForExit(5000)
-    $partial = if ($OutTask.Wait(2000)) { $OutTask.Result } else { '' }
-    throw ("Child process timed out after {0} ms: {1} {2}`nstdout: {3}" -f $TimeoutMs, $Psi.FileName, $Psi.Arguments, $partial)
 }
 
 function Invoke-Child {
@@ -245,37 +230,34 @@ function Invoke-Child {
         [string]$StdIn,
         [System.Text.Encoding]$OutputEncoding = [System.Text.Encoding]::UTF8
     )
-    $info = New-ChildStartInfo -FilePath $FilePath -ArgumentList $ArgumentList -RawArguments $RawArguments `
-        -HasRawArguments ($PSBoundParameters.ContainsKey('RawArguments')) -PsFile $PsFile -PsText $PsText `
+    $hasRaw = $PSBoundParameters.ContainsKey('RawArguments')
+    $hasStdIn = $PSBoundParameters.ContainsKey('StdIn')
+    $spec = New-ChildStartSpec -FilePath $FilePath -ArgumentList $ArgumentList -RawArguments $RawArguments `
+        -HasRawArguments $hasRaw -PsFile $PsFile -PsText $PsText `
         -PsArgs $PsArgs -Sta:$Sta -Env $Env -WorkingDirectory $WorkingDirectory `
-        -HasStdIn ($PSBoundParameters.ContainsKey('StdIn')) -OutputEncoding $OutputEncoding
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        -HasStdIn $hasStdIn -OutputEncoding $OutputEncoding
     try {
-        $p = [System.Diagnostics.Process]::Start($info.Psi)
-        try {
-            $outTask = $p.StandardOutput.ReadToEndAsync()
-            $errTask = $p.StandardError.ReadToEndAsync()
-            if ($info.Psi.RedirectStandardInput) {
-                $stdInBytes = $Utf8NoBom.GetBytes($StdIn)
-                $p.StandardInput.BaseStream.Write($stdInBytes, 0, $stdInBytes.Length)
-                $p.StandardInput.BaseStream.Flush()
-                $p.StandardInput.Close()
-            }
-            if (-not $p.WaitForExit($TimeoutMs)) {
-                Stop-TimedOutProcess -Process $p -OutTask $outTask -TimeoutMs $TimeoutMs -Psi $info.Psi
-            }
-            $p.WaitForExit()
-            return [pscustomobject]@{
-                ExitCode  = $p.ExitCode
-                Stdout    = $outTask.Result
-                Stderr    = $errTask.Result
-                ElapsedMs = $sw.ElapsedMilliseconds
-            }
+        $capArgs = @{
+            FilePath         = $spec.FilePath
+            Arguments        = $spec.Arguments
+            WorkingDirectory = $WorkingDirectory
+            Environment      = $Env
+            TimeoutMs        = $TimeoutMs
+            OutputEncoding   = $OutputEncoding
+            ThrowOnTimeout   = $true
         }
-        finally { $p.Dispose() }
+        if ($hasRaw) { $capArgs['RawArguments'] = $RawArguments }
+        if ($hasStdIn) { $capArgs['StdIn'] = $StdIn }
+        $res = Invoke-AgyCapturedProcess @capArgs
+        return [pscustomobject]@{
+            ExitCode  = $res.ExitCode
+            Stdout    = $res.Stdout
+            Stderr    = $res.Stderr
+            ElapsedMs = $res.ElapsedMs
+        }
     }
     finally {
-        if ($info.TempScript) { Remove-Item -LiteralPath $info.TempScript -Force -ErrorAction SilentlyContinue }
+        if ($spec.TempScript) { Remove-Item -LiteralPath $spec.TempScript -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -293,7 +275,7 @@ function Invoke-ChildBatch {
             while ($nextIdx -lt $Specs.Count -and $running.Count -lt $MaxConcurrency) {
                 $idx = $nextIdx++
                 $sp = $Specs[$idx]
-                $info = New-ChildStartInfo `
+                $info = New-ChildStartSpec `
                     -FilePath $(if ($sp.ContainsKey('FilePath')) { $sp.FilePath } else { '' }) `
                     -ArgumentList $(if ($sp.ContainsKey('ArgumentList')) { $sp.ArgumentList } else { @() }) `
                     -PsFile $(if ($sp.ContainsKey('PsFile')) { $sp.PsFile } else { '' }) `
@@ -333,7 +315,9 @@ function Invoke-ChildBatch {
                     $completedAny = $true
                 }
                 elseif ($item.Stopwatch.ElapsedMilliseconds -gt $item.TimeoutMs) {
-                    Stop-TimedOutProcess -Process $item.Process -OutTask $item.OutTask -TimeoutMs $item.TimeoutMs -Psi $item.Info.Psi
+                    Stop-ProcessTreeForce -Process $item.Process
+                    $partial = if ($item.OutTask.Wait(2000)) { $item.OutTask.Result } else { '' }
+                    throw ("Child process timed out after {0} ms: {1} {2}`nstdout: {3}" -f $item.TimeoutMs, $item.Info.Psi.FileName, $item.Info.Psi.Arguments, $partial)
                 }
             }
             if (-not $completedAny -and $running.Count -gt 0) {
@@ -344,7 +328,7 @@ function Invoke-ChildBatch {
     }
     finally {
         foreach ($item in $running) {
-            try { if (-not $item.Process.HasExited) { $null = & taskkill.exe /F /T /PID $item.Process.Id 2>&1 } } catch { }
+            try { Stop-ProcessTreeForce -Process $item.Process } catch { }
             try { $item.Process.Dispose() } catch { }
             if ($item.Info.TempScript) { Remove-Item -LiteralPath $item.Info.TempScript -Force -ErrorAction SilentlyContinue }
         }
@@ -373,34 +357,27 @@ function Import-ScriptFunctions {
     }
 }
 
+function Initialize-TestRunnerTypes {
+    <# Preloads the cached AgentElevation.Runner.<sha16>.dll into the current AppDomain when present. #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$RunnerCsPath,
+        [string]$CacheDir = ''
+    )
+    $effectiveCacheDir = if (-not [string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir } else { $env:AE_TEST_CACHE_DIR }
+    if (-not [string]::IsNullOrWhiteSpace($effectiveCacheDir) -and (Test-Path -LiteralPath $effectiveCacheDir -PathType Container)) {
+        $runnerSha16 = Get-AgySha256Hex -FilePath $RunnerCsPath -HexLength 16
+        $runnerCachedDll = Join-Path $effectiveCacheDir "AgentElevation.Runner.$runnerSha16.dll"
+        if (Test-Path -LiteralPath $runnerCachedDll -PathType Leaf) {
+            try { $null = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($runnerCachedDll)) } catch { }
+        }
+    }
+}
+
 function Test-HasBom {
     param([byte[]]$Bytes)
     if ($null -eq $Bytes) { throw 'Bytes must not be null.' }
     return ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
-}
-
-function Get-Sha256Hex {
-    param([byte[]]$Bytes)
-    if ($null -eq $Bytes) { throw 'Bytes must not be null.' }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { return [System.BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
-    finally { $sha.Dispose() }
-}
-
-function Assert-Throws {
-    <# Runs $Script, requires it to throw, and (optionally) requires the message to match $Pattern. Returns the message. #>
-    param(
-        [Parameter(Mandatory = $true)][scriptblock]$Script,
-        [string]$Pattern,
-        [string]$Because = 'expected an error'
-    )
-    try { $null = & $Script }
-    catch {
-        $msg = [string]$_.Exception.Message
-        if ($Pattern -and $msg -notmatch $Pattern) { throw "${Because}: error '$msg' does not match /$Pattern/" }
-        return $msg
-    }
-    throw "${Because}: no error was thrown"
 }
 
 function Get-CommentStrippedText {
@@ -424,6 +401,6 @@ function Get-CommentStrippedText {
     return $out
 }
 
-Export-ModuleMember -Function Invoke-TestCase, Invoke-RegisteredTestCases, Skip-TestCase, Complete-TestModule, Join-ArgLine, Invoke-Child, Invoke-ChildBatch,
-    Import-ScriptFunctions, Test-HasBom, Get-Sha256Hex, Assert-Throws, Get-CommentStrippedText `
+Export-ModuleMember -Function Invoke-TestCase, Invoke-RegisteredTestCases, Skip-TestCase, Complete-TestModule, Join-NativeCommandArgs, Invoke-Child, Invoke-ChildBatch,
+    Import-ScriptFunctions, Initialize-TestRunnerTypes, Test-HasBom, Get-AgySha256Hex, Assert-Throws, Get-CommentStrippedText `
     -Variable Utf8NoBom, Utf8Bom, Utf8Strict

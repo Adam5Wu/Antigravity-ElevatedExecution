@@ -1,5 +1,3 @@
-import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
-
 // Error carrying an HTTP status; the UI action dispatcher turns it into a JSON failure response.
 export class HttpError extends Error {
   constructor(status, message) {
@@ -11,11 +9,6 @@ export class HttpError extends Error {
 // Case-insensitive on Windows, exact elsewhere.
 export function pathEq(a, b) {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-// Write to a unique temp file next to the target, then rename over it.
-export function writeAtomic(targetPath, data) {
-  writeFileAtomicSync(targetPath, data);
 }
 
 export function truncateUtf8Head(str, maxBytes) {

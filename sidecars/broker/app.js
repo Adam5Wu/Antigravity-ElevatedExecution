@@ -4,10 +4,10 @@
  */
 /* global TextEncoder, ResizeObserver */
 import { $, collectElements } from './ui/dom.js';
-import { initThemeSync } from '../../shared/ui/themeSync.js';
+import { observeThemeScheme } from '../../shared/ui/themeSync.js';
 import { apiPostJson } from '../../shared/ui/sidecarClient.js';
-import { createToastController } from './ui/api.js';
-import { createTwoClickManager } from './ui/twoClick.js';
+import { createToastController } from '../../shared/ui/toast.js';
+import { createTwoClickButtonManager } from '../../shared/ui/twoClickArm.js';
 import { createAuditController } from './ui/audit.js';
 import {
   syncCountdownTimer,
@@ -23,7 +23,7 @@ const POLL_BACKOFF_MAX_MS = 15000;
 const POLL_FAILURE_TOAST_AT = 3;
 
 const els = collectElements();
-const showToast = createToastController(els.toastBanner);
+const toast = createToastController(els.toastBanner);
 const utf8Encoder = new TextEncoder();
 
 const state = {
@@ -53,9 +53,9 @@ const state = {
   lastConfigKey: '',
 };
 
-initThemeSync();
+observeThemeScheme();
 
-const twoClick = createTwoClickManager();
+const twoClick = createTwoClickButtonManager();
 let auditCtrl = null;
 
 const archiveAuditCtrl = twoClick.register({
@@ -114,7 +114,7 @@ async function refreshState(signal = undefined, gen = state.pollGen) {
     applySnapshot(snap);
   } catch (err) {
     if (signal?.aborted || err?.name === 'AbortError' || gen !== state.pollGen) return;
-    showToast(`Failed to load state: ${err.message}`, true);
+    toast.show(`Failed to load state: ${err.message}`, { isError: true });
   }
 }
 
@@ -135,7 +135,7 @@ async function runAction(action, requestId = '', extra = {}) {
       }, 2500);
     }
   } catch (err) {
-    showToast(`Action "${action}" failed: ${err.message}`, true);
+    toast.show(`Action "${action}" failed: ${err.message}`, { isError: true });
   } finally {
     state.actionBusy = false;
     if (state.snapshot) renderActiveJob(state.snapshot, state, els, utf8Encoder, killCtrl, { skipOutput: true });
@@ -147,7 +147,7 @@ auditCtrl = createAuditController({
   state,
   els,
   apiPostJson,
-  showToast,
+  toast,
   applySnapshot,
   refreshState,
   archiveAuditCtrl,
@@ -198,7 +198,7 @@ async function startPollLoop() {
       if (ac.signal.aborted || !state.paneVisible || gen !== state.pollGen) break;
       pollFailures += 1;
       if (pollFailures === POLL_FAILURE_TOAST_AT) {
-        showToast('Connection to broker interrupted; retrying...', true);
+        toast.show('Connection to broker interrupted; retrying...', { isError: true });
       }
       const delayMs = Math.min(POLL_BACKOFF_BASE_MS * 2 ** (pollFailures - 1), POLL_BACKOFF_MAX_MS);
       await new Promise((r) => setTimeout(r, delayMs));
@@ -231,7 +231,7 @@ els.btnSaveConfig.addEventListener('click', () => {
   const valid = (v) => /^\d+$/.test(v) && Number(v) <= 86400;
   if (!valid(rawC1) || !valid(rawRem)) {
     els.settingsStatus.textContent = '';
-    showToast('Timeouts must be whole integers between 0 and 86400 (0 = disabled/no timeout)', true);
+    toast.show('Timeouts must be whole integers between 0 and 86400 (0 = disabled/no timeout)', { isError: true });
     return;
   }
   runAction('save-config', '', {
@@ -281,9 +281,9 @@ async function copyWithToast(value, label) {
   if (value === undefined || value === null) return;
   try {
     await navigator.clipboard.writeText(value);
-    showToast(`Copied ${label}`);
+    toast.show(`Copied ${label}`, { isError: false });
   } catch {
-    showToast('Clipboard write unavailable', true);
+    toast.show('Clipboard write unavailable', { isError: true });
   }
 }
 

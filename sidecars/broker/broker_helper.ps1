@@ -49,46 +49,6 @@ function Write-Utf8StdoutLine {
     $stdout.Flush()
 }
 
-function Invoke-CompileBrokerHelperAssembly {
-    param(
-        [string[]]$Sources,
-        [string]$OutputAssembly = ''
-    )
-    if ($null -eq $Sources -or $Sources.Count -eq 0) {
-        throw 'Helper C# sources must not be empty.'
-    }
-    $cp = New-Object System.CodeDom.Compiler.CompilerParameters
-    $cp.TreatWarningsAsErrors = $false
-    foreach ($refAsm in $script:HelperReferencedAssemblies) {
-        [void]$cp.ReferencedAssemblies.Add($refAsm)
-    }
-    if ([string]::IsNullOrWhiteSpace($OutputAssembly)) {
-        $cp.GenerateInMemory = $true
-    } else {
-        $cp.GenerateInMemory = $false
-        $cp.OutputAssembly = $OutputAssembly
-    }
-
-    $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
-    try {
-        $cr = $provider.CompileAssemblyFromSource($cp, $Sources)
-        $errs = @($cr.Errors | Where-Object { -not $_.IsWarning })
-        if ($cr.Errors.HasErrors -or $errs.Count -gt 0) {
-            $msg = ($errs | ForEach-Object { "$($_.FileName)($($_.Line),$($_.Column)): error $($_.ErrorNumber): $($_.ErrorText)" }) -join [Environment]::NewLine
-            if ([string]::IsNullOrWhiteSpace($msg)) {
-                $msg = 'Unknown C# compilation error.'
-            }
-            throw "Helper C# compilation failed:`n$msg"
-        }
-        if ([string]::IsNullOrWhiteSpace($OutputAssembly)) {
-            return $cr.CompiledAssembly
-        }
-        return $cr.PathToAssembly
-    } finally {
-        $provider.Dispose()
-    }
-}
-
 function Test-BrokerHelperAssemblyFile {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) {
@@ -131,7 +91,7 @@ function Initialize-BrokerHelperTypes {
     }
 
     $src = Read-BrokerHelperCSharpSource -HelperDir $HelperDir -SourceInfo $srcHash
-    $null = Invoke-CompileBrokerHelperAssembly -Sources $src.Sources
+    $null = Invoke-CompileCSharpSources -Sources $src.Sources -ReferencedAssemblies $script:HelperReferencedAssemblies -ErrorContext 'Helper C# compilation'
 }
 
 function Build-BrokerHelperCache {
@@ -169,7 +129,7 @@ function Build-BrokerHelperCache {
         $src = Read-BrokerHelperCSharpSource -HelperDir $HelperDir -SourceInfo $srcHash
         $tmpDll = [System.IO.Path]::Combine($CacheDir, ("AgentElevation.Helper.$($srcHash.Sha16).tmp." + $PID + '.' + [Guid]::NewGuid().ToString('N') + '.dll'))
         try {
-            $null = Invoke-CompileBrokerHelperAssembly -Sources $src.Sources -OutputAssembly $tmpDll
+            $null = Invoke-CompileCSharpSources -Sources $src.Sources -OutputAssembly $tmpDll -ReferencedAssemblies $script:HelperReferencedAssemblies -ErrorContext 'Helper C# compilation'
             try {
                 Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force
             } catch {

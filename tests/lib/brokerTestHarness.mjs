@@ -8,6 +8,8 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { orderItems, resolveTestOrder } from '../../shared/test/orderGuard.mjs';
 import { buildClassicUiBundle } from '../../shared/js/classicUiBundle.mjs';
+import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
+import { createDocumentWindowMock } from '../../shared/test/domSandbox.mjs';
 
 const classicUiScriptCache = new Map();
 
@@ -487,7 +489,7 @@ export async function watchStreamUntil(port, uiToken, startSeq, predicate, timeo
 
 export async function createWithBroker(repoRoot) {
   const mainMjsPath = path.join(repoRoot, 'sidecars', 'broker', 'main.mjs');
-  const { startBroker, hardenDataDirAcls } = await import(pathToFileURL(mainMjsPath).href);
+  const { startBroker } = await import(pathToFileURL(mainMjsPath).href);
 
   async function withBroker(opts, fn) {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-broker-'));
@@ -576,102 +578,20 @@ export async function createWithBroker(repoRoot) {
 }
 
 export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Timer = false }) {
-  const elements = new Map();
-  const docListeners = new Map();
-  const winListeners = new Map();
-  const makeClassList = () => {
-    const set = new Set();
-    return {
-      add: (...cls) => cls.forEach((c) => set.add(c)),
-      remove: (...cls) => cls.forEach((c) => set.delete(c)),
-      toggle: (c, force) => {
-        if (force === undefined) {
-          if (set.has(c)) {
-            set.delete(c);
-            return false;
-          }
-          set.add(c);
-          return true;
-        }
-        if (force) set.add(c);
-        else set.delete(c);
-        return Boolean(force);
-      },
-      contains: (c) => set.has(c),
-    };
-  };
-  const makeEl = (id = '', tagName = '') => {
-    const listeners = new Map();
-    let _text = '';
-    return {
-      id,
-      tagName: String(tagName || '').toUpperCase(),
-      style: {
-        setProperty(k, v) {
-          this[k] = String(v);
-        },
-      },
-      dataset: {},
-      attrs: {},
-      disabled: false,
-      open: false,
-      selected: false,
-      title: '',
-      className: '',
-      classList: makeClassList(),
-      parentNode: null,
-      children: [],
-      firstChild: null,
-      get textContent() {
-        return _text;
-      },
-      set textContent(v) {
-        _text = String(v ?? '');
-        for (const ch of this.children) ch.parentNode = null;
-        this.children = [];
-        this.firstChild = null;
-      },
-      value: '',
-      scrollTop: 0,
-      scrollHeight: 0,
-      clientHeight: 100,
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      dispatch(type, evt = {}) {
-        const eventObj = { target: this, currentTarget: this, ...evt };
-        for (const fn of listeners.get(type) || []) fn(eventObj);
-      },
-      setAttribute(k, v) {
-        this.attrs[k] = String(v);
-      },
-      remove: () => {},
-      appendChild(ch) {
-        const prevIdx = this.children.indexOf(ch);
-        if (prevIdx >= 0) this.children.splice(prevIdx, 1);
-        this.children.push(ch);
-        ch.parentNode = this;
-        this.firstChild = this.children[0] || null;
-        return ch;
-      },
-      removeChild(ch) {
-        const i = this.children.indexOf(ch);
-        if (i < 0) throw new Error('removeChild: not a child');
-        this.children.splice(i, 1);
-        ch.parentNode = null;
-        this.firstChild = this.children[0] || null;
-        return ch;
-      },
-      append(...chs) {
-        for (const ch of chs) this.appendChild(ch);
-      },
-    };
-  };
-  const getEl = (id) => {
-    if (!elements.has(id)) elements.set(id, makeEl(id));
-    return elements.get(id);
-  };
+  const {
+    document: domDoc,
+    window: domWin,
+    docEl,
+    getEl,
+    makeElement,
+  } = createDocumentWindowMock({
+    syncDispatch: true,
+    textContentClearMode: 'any',
+    innerHTMLClearMode: 'empty',
+    defaultClientWidth: 400,
+    defaultClientHeight: 600,
+  });
+  const makeEl = (id = '', tagName = '') => makeElement({ id, tagName });
   for (const [id, action] of [
     ['btn-approve', 'approve'],
     ['btn-deny', 'deny'],
@@ -720,7 +640,25 @@ export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Time
   let nextStreamResolver = null;
   let resizeObserverCb = null;
   const actionCalls = [];
-  const docEl = { dataset: {}, clientWidth: 400, clientHeight: 600, appendChild: () => {} };
+
+  domWin.sidecar = {
+    fetch: async (url, init) => {
+      if (url === '/api/state') return { ok: true, status: 200, json: async () => initialSnap };
+      if (url === '/api/stream') {
+        streamBodies.push(JSON.parse(init.body));
+        return await new Promise((resolve) => {
+          nextStreamResolver = (snap) =>
+            resolve({ ok: true, status: 200, json: async () => ({ seq: snap.seq, changed: true, state: snap }) });
+        });
+      }
+      if (url === '/api/action' && onAction) {
+        const payload = JSON.parse(init.body);
+        actionCalls.push(payload);
+        return await onAction(payload);
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
 
   const sandbox = {
     console,
@@ -751,54 +689,8 @@ export function createAppSandbox(repoRoot, { initialSnap, onAction, fake1500Time
       }
       observe() {}
     },
-    document: {
-      visibilityState: 'visible',
-      documentElement: docEl,
-      getElementById: getEl,
-      createElement: (tag) => makeEl('', tag),
-      createTextNode: (text) => ({
-        nodeType: 3,
-        data: String(text),
-        appendData(s) {
-          this.data += String(s);
-        },
-      }),
-      querySelectorAll: () => [],
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      dispatch(t, evt = {}) {
-        for (const fn of docListeners.get(t) || []) fn(evt);
-      },
-    },
-    window: {
-      addEventListener(t, fn) {
-        if (!winListeners.has(t)) winListeners.set(t, []);
-        winListeners.get(t).push(fn);
-      },
-      dispatch(t, evt = {}) {
-        for (const fn of winListeners.get(t) || []) fn(evt);
-      },
-      sidecar: {
-        fetch: async (url, init) => {
-          if (url === '/api/state') return { ok: true, status: 200, json: async () => initialSnap };
-          if (url === '/api/stream') {
-            streamBodies.push(JSON.parse(init.body));
-            return await new Promise((resolve) => {
-              nextStreamResolver = (snap) =>
-                resolve({ ok: true, status: 200, json: async () => ({ seq: snap.seq, changed: true, state: snap }) });
-            });
-          }
-          if (url === '/api/action' && onAction) {
-            const payload = JSON.parse(init.body);
-            actionCalls.push(payload);
-            return await onAction(payload);
-          }
-          return { ok: true, status: 200, json: async () => ({ ok: true }) };
-        },
-      },
-    },
+    document: domDoc,
+    window: domWin,
     setInterval: (fn, ms) => {
       intervals.push({ fn, ms, cleared: false });
       return intervals.length;

@@ -1,6 +1,6 @@
 import { h, formatAuditTimestamp, formatArchiveOptionLabel } from './dom.js';
 
-export function createAuditController({ state, els, apiPostJson, showToast, applySnapshot, refreshState, archiveAuditCtrl }) {
+export function createAuditController({ state, els, apiPostJson, toast, applySnapshot, refreshState, archiveAuditCtrl }) {
   let archiveAuditInFlight = false;
   let openArchivesBusy = false;
   const liveAuditNodes = new Map();
@@ -322,9 +322,9 @@ export function createAuditController({ state, els, apiPostJson, showToast, appl
       }
       if (res?.state) applySnapshot(res.state);
       else await refreshState();
-      showToast(count > 0 ? `Archived ${count} audit entry(s)` : 'No completed audit entries to archive');
+      toast.show(count > 0 ? `Archived ${count} audit entry(s)` : 'No completed audit entries to archive', { isError: false });
     } catch (err) {
-      showToast(`Action "archive-audit" failed: ${err.message}`, true);
+      toast.show(`Action "archive-audit" failed: ${err.message}`, { isError: true });
     } finally {
       archiveAuditInFlight = false;
       syncArchiveBtn();
@@ -338,7 +338,7 @@ export function createAuditController({ state, els, apiPostJson, showToast, appl
     try {
       await apiPostJson('/api/action', { action: 'open-audit-archives' });
     } catch (err) {
-      showToast(`Failed to open archives folder: ${err.message}`, true);
+      toast.show(`Failed to open archives folder: ${err.message}`, { isError: true });
     } finally {
       openArchivesBusy = false;
       els.btnOpenArchives.disabled = false;

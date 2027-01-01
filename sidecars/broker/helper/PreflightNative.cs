@@ -41,16 +41,6 @@ namespace AgentElevation
             return Fail("E_SESSION_NOT_INTERACTIVE", 1202, detail);
         }
 
-        public Dictionary<string, object> ToDictionary()
-        {
-            Dictionary<string, object> d = new Dictionary<string, object>();
-            d["ok"] = Ok;
-            d["code"] = Code;
-            d["exitCode"] = ExitCode;
-            d["detail"] = Detail;
-            return d;
-        }
-
         public string ToJson()
         {
             StringBuilder sb = new StringBuilder(160);

@@ -1,6 +1,7 @@
 import path from 'node:path';
+import { writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
-import { HttpError, writeAtomic } from './util.mjs';
+import { HttpError } from './util.mjs';
 import { parseStrictTimeoutSeconds } from './config.mjs';
 
 const MAX_STREAM_WAIT_MS = 15000;
@@ -179,7 +180,7 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
       }
       const prevReminderSec = config.reminderIntervalSeconds;
       Object.assign(config, next);
-      writeAtomic(configPath, JSON.stringify(config, null, 2));
+      writeFileAtomicSync(configPath, JSON.stringify(config, null, 2));
       if (config.reminderIntervalSeconds <= 0) {
         reminder.stop();
       } else if (jobs.active?.state === 'RUNNING') {
@@ -198,11 +199,6 @@ export function registerUiApi(app, { jobs, audit, reminder, config, configPath, 
     },
 
     'archive-audit': archive,
-
-    'list-audit-archives': () => {
-      const archives = audit.refreshArchives({ strict: true });
-      return { ok: true, archives, auditArchiveCount: archives.length };
-    },
 
     'read-audit-archive': (data) => audit.readArchive(data?.name),
 
