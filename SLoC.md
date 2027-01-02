@@ -13,16 +13,16 @@ Measured directly from repository source, test, and documentation files via Upda
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 38 | 11024 | 10659 | — | — |
-| Tests | 34 | 10249 | 10019 | — | — |
-| Documentation | 9 | — | — | 577 | 7726 |
+| Implementation | 38 | 11033 | 10668 | — | — |
+| Tests | 34 | 10335 | 10105 | — | — |
+| Documentation | 9 | — | — | 578 | 7436 |
 
 ## Per-Feature Breakdown
 
 | Feature / Module | Implementation Files | Implementation SLoC (with comments) | Tests Files | Tests SLoC (with comments) |
 | :--- | ---: | ---: | ---: | ---: |
-| Client CLI, Elevation Runner & Packaging | 4 | 2734 | 8 | 1899 |
-| Sidecar Broker Backend, Pre-Flight & IPC | 14 | 3305 | 12 | 3613 |
+| Client CLI, Elevation Runner & Packaging | 4 | 2743 | 8 | 1940 |
+| Sidecar Broker Backend, Pre-Flight & IPC | 14 | 3305 | 12 | 3658 |
 | WinForms Helper & UAC Modals (C#) | 9 | 3029 | 6 | 1586 |
 | Sidecar Web UI & Screenshots | 7 | 1824 | 4 | 1904 |
 | Registration, Lint, CI & Shared Test Infrastructure | 4 | 132 | 4 | 1247 |

@@ -8,18 +8,18 @@ Run both scripts from the repository root to regenerate the Dark and Light PNG a
 
 ```powershell
 node --import=./shared/test/mockSidecarLoader.mjs scripts/screenshots/capture-screenshots.mjs
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\screenshots\Capture-ModalScreenshots.ps1
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\screenshots\Capture-ModalScreenshots.ps1
 ```
 
 Both scripts support theme filtering (`dark`, `light`, or `both`) and custom output directories. The panel script also accepts a pixel scale factor.
 
 ## Verification Mode
 
-Pass `--check` to the panel script or `-Check` to the modal script to validate layout, DOM state, theme tokens, and PNG encoding in memory without modifying files on disk or showing windows on the desktop:
+Pass `--check` to the panel script or `-Check` to the modal script (invoked by `ScreenshotCheck` and `ScreenshotModalCheck` in `tests/Run-ProgrammaticChecks.ps1`) to validate layout, DOM state, theme tokens, and PNG encoding in memory without modifying files on disk or showing windows on the desktop:
 
 ```powershell
 node --import=./shared/test/mockSidecarLoader.mjs scripts/screenshots/capture-screenshots.mjs --check
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\screenshots\Capture-ModalScreenshots.ps1 -Check
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\screenshots\Capture-ModalScreenshots.ps1 -Check
 ```
 
 ## Editing Fixtures

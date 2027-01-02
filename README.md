@@ -1,4 +1,4 @@
-# Antigravity-ElevatedExecution (`elevated-exec`)
+# Antigravity Elevated Execution (`elevated-exec`)
 
 Desktop- and RDP-accessible **two-click UAC elevation** for **Google Antigravity** on Windows, built as a native Antigravity Sidecar plugin paired with an immutable High-IL PowerShell 5.1 runner (`C:\Program Files\AgentElevation\Invoke-ElevatedRunner.ps1`).
 
@@ -27,8 +27,8 @@ Desktop- and RDP-accessible **two-click UAC elevation** for **Google Antigravity
 In Google Antigravity on Windows, agent shell commands run on ephemeral hidden desktops (`WinSta0\exebox-*`), where launching UAC prompts directly renders `consent.exe` invisibly and hangs. Antigravity sidecars run on the user's interactive desktop (`WinSta0\Default`), allowing `elevated-exec` to bridge requests without weakening OS security boundaries:
 
 1. **Validating CLI and Peer Plugins**: Clients validate local targets and post authenticated protocol-2 requests over loopback HTTP/SSE (`POST /ipc/requests`, see [docs/IPC.md](docs/IPC.md)).
-2. **Medium-IL Sidecar Broker**: Runs on `WinSta0\Default`, enforces a 1-by-1 FIFO queue, runs desktop and ACL pre-flight checks via `AgentElevation.Helper.<sha16>.exe` (or `broker_helper.ps1` fallback), verifies target paths and Authenticode publishers on-disk, synthesizes FilePath wrappers inside the broker, shows themed Click-1 informed consent dialogs, launches `ShellExecuteExW("runas")`, and hosts the output-only Named Pipe.
-3. **High-IL Runner**: Installed once by an Administrator into `C:\Program Files\AgentElevation\` with a precompiled RunnerNative assembly and protocol-2 manifest. Authenticates the broker over the Named Pipe, verifies frozen manifest SHA-256 bytes, locks system environment paths, and streams child output from a Win32 Job Object.
+2. **Medium-IL Sidecar Broker**: Runs on `WinSta0\Default`, enforces a strict one-by-one FIFO queue, runs desktop and permission pre-flight checks, verifies target paths and Authenticode publishers on disk, builds FilePath wrappers inside the broker, shows themed Click-1 informed consent dialogs, launches Windows UAC, and hosts the output-only Named Pipe.
+3. **High-IL Runner**: Installed once by an Administrator into `C:\Program Files\AgentElevation\` with protocol-2 enforcement. Authenticates the broker over the Named Pipe, verifies frozen manifest SHA-256 bytes, locks system environment paths, and streams child output cleanly.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY.md](docs/SECURITY.md), and [docs/IPC.md](docs/IPC.md) for detailed design and contract specifications.
 
@@ -36,9 +36,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY.md](docs/SECURI
 
 **Prerequisites**: Windows 10/11 with Windows PowerShell 5.1, Google Antigravity, and one-time Administrator UAC.
 
-Download and extract the `elevated-exec-vX.Y.Z.zip` archive from GitHub Releases (self-contained with runtime shared helpers; no Git or submodules required), then register the plugin non-elevated and deploy the runner once as Administrator:
+Download and extract the `elevated-exec-vX.Y.Z.zip` archive from GitHub Releases (self-contained with runtime shared helpers and screenshots; no Git or submodules required), optionally verify its SHA-256 digest against `SHA256SUMS.txt` (`Get-FileHash`), then register the plugin non-elevated and deploy the runner as Administrator:
 
 ```powershell
+# Optional: verify release zip digest against SHA256SUMS.txt
+Get-FileHash .\elevated-exec-vX.Y.Z.zip -Algorithm SHA256
+
 # 1. Register plugin (non-elevated PowerShell)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 
@@ -48,7 +51,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-ElevationRunne
 
 For source checkouts, `-LinkSource` development registration, and automated verification, see `DEVELOPMENT.md` in the [source repository](https://github.com/Adam5Wu/Antigravity-ElevatedExecution/blob/main/DEVELOPMENT.md).
 
-> **Upgrading from v1.x to v2.0.0**: Broker IPC now requires `protocolVersion: 2` (`1` is rejected or fails pre-flight with exit 1203; update peer plugins and CLI callers alongside `Register-Plugin.ps1`). Runner protocol 2 stays unchanged, so existing `v1.1.0`/`v1.2.0` runner installs continue working immediately after `Register-Plugin.ps1`. Re-run `Install-ElevationRunner.ps1` as Administrator if upgrading from `v1.0.0` or updating `C:\Program Files\AgentElevation\`.
+> **Upgrading from an earlier `git clone` install**: Because `Register-Plugin.ps1` preserves `.git` directories, delete any legacy git checkout at `$HOME\.gemini\config\plugins\elevated-exec` first, then extract the release zip and run `Register-Plugin.ps1` and `Install-ElevationRunner.ps1`.
+
+> **Upgrading from v1.x to v2.0.0**: Broker IPC now requires `protocolVersion: 2` (`1` fails pre-flight with exit 1203; update peer plugins and CLI callers alongside `Register-Plugin.ps1`). Re-run `Install-ElevationRunner.ps1` **from the unpacked release zip** as Administrator on every upgrade so `C:\Program Files\AgentElevation\` receives the hash-matched `AgentElevation.Helper.<sha16>.exe` fast-path binary (avoiding slow PowerShell fallback near the 8 s pre-flight limit) and the latest High-IL runner fixes.
 
 ## Usage
 
@@ -91,9 +96,8 @@ Settings (`click1TimeoutSeconds` default 300 s, `reminderIntervalSeconds` defaul
 
 Runtime environment variables:
 
-- `ANTIGRAVITY_EXECUTABLE_DATA_DIR`: Checked first by the broker and `Invoke-Elevated.ps1` when set; points directly to the broker's data directory (`<ANTIGRAVITY_EXECUTABLE_DATA_DIR>\runtime.json`). Peer plugins must not use their own executable data directory override when locating the elevated-exec broker.
+- `ANTIGRAVITY_EXECUTABLE_DATA_DIR`: Checked first by the broker and `Invoke-Elevated.ps1` when set, unless it points to another plugin's `sidecar_data` folder; when honored, points directly to the broker's data directory (`<ANTIGRAVITY_EXECUTABLE_DATA_DIR>\runtime.json`). Peer plugins must not use their own executable data directory override when locating the elevated-exec broker.
 - `ANTIGRAVITY_APP_DATA_DIR`: Fallback Antigravity root data directory (`$HOME\.gemini\antigravity` when unset). Broker state (`runtime.json`, `audit.jsonl`, `archives/`, `staged/`, `bin/`) lives under `<appDataDir>\sidecar_data\elevated-exec\broker\data\`, and peer plugins resolve the broker from this path.
-- `ELEVATED_EXEC_SYNCED_AT`: Timestamp stamped by `Register-Plugin.ps1` in `sidecar.json`.
 
 ## Troubleshooting
 
@@ -102,7 +106,7 @@ Runtime environment variables:
 - **Native UTF-8 output capture**: Assigning UTF-8 EXE output directly to a PowerShell 5.1 variable decodes using the active Windows OEM code page (such as CP936); stream directly to stdout when preserving UTF-8.
 - **Exit 1202 (session not interactive)**: Unlock the console or RDP session on `WinSta0\Default` and dismiss any Secure Desktop dialog.
 - **Exit 1203 (sidecar unavailable / timeout)**: Confirm `elevated-exec` is enabled in Antigravity (or re-run `Register-Plugin.ps1`) and ensure no stale helper processes are wedged.
-- **Exit 1204 (runner invalid)**: Re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
+- **Exit 1204 (runner invalid)**: Re-run `Install-ElevationRunner.ps1` from the unpacked release zip as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
 
 ## Uninstall
 

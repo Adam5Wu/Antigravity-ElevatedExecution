@@ -32,7 +32,7 @@ try {
     Invoke-TestCase -Id 'A2-T1-08' -Name 'Register-Plugin uses Mirror-PluginFiles, bundles ui/*.js + shared/, drops stale files, merges sidecar.json, and -LinkSource clears broker copies' -Body {
         $fakeSrc = Join-Path $tempRoot 'reg_src'
         $files = [ordered]@{
-            'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'CHANGELOG.md' = 'ch'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\shot.png' = 'png'
+            'plugin.json' = '{"name":"x"}'; 'README.md' = 'r'; 'CHANGELOG.md' = 'ch'; 'LICENSE' = 'l'; 'assets\logo.svg' = '<svg/>'; 'assets\modal-dark.png' = 'png'; 'assets\modal-light.png' = 'png'; 'assets\panel-dark.png' = 'png'; 'assets\panel-light.png' = 'png'; 'assets\shot.png' = 'png'
             'docs\ARCHITECTURE.md' = '# arch'; 'docs\SECURITY.md' = '# sec'; 'docs\IPC.md' = '# ipc'; 'docs\ipc-requests.v2.schema.json' = '{}'
             'tools\Invoke-Elevated.ps1' = '#cli'; 'skills\elevated-execution\SKILL.md' = 's'; 'scripts\screenshots\capture-screenshots.mjs' = 's'
             'sidecars\broker\package.json' = '{}'; 'sidecars\broker\main.mjs' = 'm'; 'sidecars\broker\extra_module.mjs' = 'e'
@@ -67,10 +67,10 @@ try {
         }
 
         $null = & $fakeReg -PluginRoot $dest -Force 6>$null
-        foreach ($rel in @('plugin.json', 'README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper_hash.ps1', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\activeJob.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\components.css', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\themeTokens.css', 'shared\ui\toast.js', 'shared\ui\twoClickArm.js')) {
+        foreach ($rel in @('plugin.json', 'README.md', 'CHANGELOG.md', 'LICENSE', 'assets\logo.svg', 'assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png', 'assets\shot.png', 'docs\ARCHITECTURE.md', 'docs\SECURITY.md', 'docs\IPC.md', 'docs\ipc-requests.v2.schema.json', 'tools\Invoke-Elevated.ps1', 'skills\elevated-execution\SKILL.md', 'sidecars\broker\main.mjs', 'sidecars\broker\extra_module.mjs', 'sidecars\broker\helper_hash.ps1', 'sidecars\broker\helper\Program.cs', 'sidecars\broker\helper\BrokerEngine.cs', 'sidecars\broker\app.js', 'sidecars\broker\ui\activeJob.js', 'shared\js\classicUiBundle.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\sidecarBootstrap.mjs', 'shared\ui\components.css', 'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\themeTokens.css', 'shared\ui\toast.js', 'shared\ui\twoClickArm.js')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Bundle missing $rel" }
         }
-        foreach ($rel in @('assets\shot.png', 'assets\old-screenshot.png', 'docs\old_doc.md', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'sidecars\broker\ui\theme.js', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js', 'shared\test')) {
+        foreach ($rel in @('assets\old-screenshot.png', 'docs\old_doc.md', 'docs\ipc-requests.v1.schema.json', 'scripts', 'sidecars\broker\old_module.mjs', 'tools\gone.ps1', 'sidecars\broker\ui\old.js', 'sidecars\broker\ui\theme.js', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js', 'shared\test')) {
             if (Test-Path -LiteralPath (Join-Path $dest $rel)) { throw "Bundle must not contain $rel" }
         }
         $sc = [System.IO.File]::ReadAllText((Join-Path $dest 'sidecars\broker\sidecar.json'), $Utf8Strict) | ConvertFrom-Json
@@ -113,7 +113,7 @@ try {
         foreach ($rel in @('sidecars\broker\helper_hash.ps1', 'shared\js\fsAtomic.mjs')) {
             if (-not (Test-Path -LiteralPath (Join-Path $dest $rel) -PathType Leaf)) { throw "Round-trip standalone bundle missing $rel" }
         }
-        'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, logo-only assets, stale removal, sidecar.json merge, -LinkSource cleanup, and -LinkSource -> standalone round-trip'
+        'Verified Mirror-PluginFiles bundle, -Force safety guard, ui/*.js + shared/ inclusion, bundled PNG screenshots, stale removal, sidecar.json merge, -LinkSource cleanup, and -LinkSource -> standalone round-trip'
     }
 
     Invoke-TestCase -Id 'A2-REPO-02' -Name 'Build-PluginRelease builds standalone zip + SHA256SUMS.txt and unpacks cleanly for isolated Register-Plugin' -Body {
@@ -144,6 +144,10 @@ try {
                     'plugin.json',
                     'LICENSE',
                     'README.md',
+                    'assets\modal-dark.png',
+                    'assets\modal-light.png',
+                    'assets\panel-dark.png',
+                    'assets\panel-light.png',
                     'docs\IPC.md',
                     'docs\ipc-requests.v2.schema.json',
                     'tools\Invoke-Elevated.ps1',
@@ -163,7 +167,6 @@ try {
                     'shared\ui\twoClickArm.js'
                 ) `
                 -ForbiddenInstalledRelPaths @(
-                    'assets\modal-dark.png',
                     'docs\ipc-requests.v1.schema.json',
                     'sidecars\broker\ui\theme.js',
                     'sidecars\broker\ui\twoClick.js',
@@ -173,8 +176,11 @@ try {
                 -VerifySourceBundleParity `
                 -ExtraChecks {
                     param($s)
-                    $pngs = @(Get-ChildItem -LiteralPath $s.UnpackedDir -Filter '*.png' -Recurse -File)
-                    if ($pngs.Count -gt 0) { throw "Release zip unexpectedly included PNG screenshots: $($pngs[0].FullName)" }
+                    foreach ($pngRel in @('assets\modal-dark.png', 'assets\modal-light.png', 'assets\panel-dark.png', 'assets\panel-light.png')) {
+                        if (-not (Test-Path -LiteralPath (Join-Path $s.UnpackedDir $pngRel) -PathType Leaf)) {
+                            throw "Release zip missing required PNG screenshot: $pngRel"
+                        }
+                    }
 
                     $realCopyDir = Join-Path $tempRoot 'rel_real_copy'
                     $null = & (Join-Path $RepoRoot 'Register-Plugin.ps1') -PluginRoot $realCopyDir -Force 6>$null
@@ -182,12 +188,16 @@ try {
                         'plugin.json',
                         'LICENSE',
                         'README.md',
+                        'assets\modal-dark.png',
+                        'assets\modal-light.png',
+                        'assets\panel-dark.png',
+                        'assets\panel-light.png',
                         'docs\IPC.md',
                         'docs\ipc-requests.v2.schema.json',
                         'shared\ui\themeTokens.css',
                         'shared\ui\components.css',
                         'shared\ui\toast.js'
-                    ) -ForbiddenRelPaths @('assets\modal-dark.png', 'assets\panel-dark.png', 'docs\ipc-requests.v1.schema.json', 'scripts', 'DEVELOPMENT.md', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js') -ThrowOnFailure
+                    ) -ForbiddenRelPaths @('docs\ipc-requests.v1.schema.json', 'scripts', 'DEVELOPMENT.md', 'SLoC.md', 'sloc.config.json', 'TODO.md', 'shared\.git', 'shared\test', 'shared\tests', 'sidecars\broker\ui\twoClick.js', 'sidecars\broker\ui\api.js') -ThrowOnFailure
 
                     $docsGate = Join-Path $RepoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
                     $linkRes = Invoke-Child -PsFile $docsGate -PsArgs @('-RepoRoot', $realCopyDir, '-CheckRelativeLinksOnly', '-Quiet') -TimeoutMs 30000

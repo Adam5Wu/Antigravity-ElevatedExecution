@@ -337,8 +337,17 @@ function Get-SanitizedSourceMetadata {
 
 function Get-BrokerRuntimeInfo {
     $execDataDir = [Environment]::GetEnvironmentVariable('ANTIGRAVITY_EXECUTABLE_DATA_DIR')
+    $useExecDataDir = $false
     if (-not [string]::IsNullOrWhiteSpace($execDataDir)) {
-        $runtimePath = Join-Path $execDataDir 'runtime.json'
+        $trimmedExecDir = $execDataDir.Trim()
+        $normExecDir = [System.IO.Path]::GetFullPath($trimmedExecDir).TrimEnd('\', '/')
+        $isForeignExecDir = ($normExecDir -match '(?i)(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)') -and ($Matches[1] -ine 'elevated-exec')
+        if (-not $isForeignExecDir) {
+            $useExecDataDir = $true
+        }
+    }
+    if ($useExecDataDir) {
+        $runtimePath = Join-Path $execDataDir.Trim() 'runtime.json'
     }
     else {
         $appDataDir = [Environment]::GetEnvironmentVariable('ANTIGRAVITY_APP_DATA_DIR')

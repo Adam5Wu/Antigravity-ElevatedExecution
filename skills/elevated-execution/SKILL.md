@@ -32,9 +32,9 @@ Surface a clickable chat link to open the **Elevated Execution** Auxiliary Side 
 [Elevated Execution](sidecar://elevated-exec/broker/)
 ```
 
-**Broker `runtime.json` resolution**: Check `ANTIGRAVITY_EXECUTABLE_DATA_DIR` first as the direct sidecar data directory (`$execDataDir\runtime.json`). Otherwise use `ANTIGRAVITY_APP_DATA_DIR` (defaulting to `$HOME\.gemini\antigravity`) and append `sidecar_data\elevated-exec\broker\data\runtime.json`.
+**Broker `runtime.json` resolution**: Check `ANTIGRAVITY_EXECUTABLE_DATA_DIR` first as the direct sidecar data directory (`$execDataDir\runtime.json`), ignoring any path inside another plugin's `sidecar_data` folder. Otherwise use `ANTIGRAVITY_APP_DATA_DIR` (defaulting to `$HOME\.gemini\antigravity`) and append `sidecar_data\elevated-exec\broker\data\runtime.json`.
 
-`Invoke-Elevated.ps1` applies this precedence automatically; peer plugins calling `POST /ipc/requests` should use the shared resolver in `shared/js/elevatedClient.mjs` and `shared/js/dataDir.mjs` (which ignores the caller's own `ANTIGRAVITY_EXECUTABLE_DATA_DIR`) instead of hardcoding home paths.
+`Invoke-Elevated.ps1` applies this precedence automatically; peer plugins calling `POST /ipc/requests` must resolve `<ANTIGRAVITY_APP_DATA_DIR>\sidecar_data\elevated-exec\broker\data\runtime.json` directly per [IPC.md](../../docs/IPC.md) rather than passing their own `ANTIGRAVITY_EXECUTABLE_DATA_DIR` or hardcoding home paths.
 
 ---
 
@@ -48,7 +48,7 @@ Run the validating CLI directly inside `<plugin-root>` (default `$HOME\.gemini\c
     -Reason "Inspect Appinfo service status"
 ```
 
-All parameter sets require `-Reason`, accept optional `-WorkDir`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`), `-ArgumentList`, and `-NormalWindow` (there is no `-NoWait`). Supported modes:
+All parameter sets require `-Reason` and accept optional `-WorkDir`, `-Encoding <auto|utf8|oem|utf16>` (default `auto`), and `-NormalWindow` (there is no `-NoWait`); `-ArgumentList` is accepted only by `-ScriptFile` and `-FilePath`. Supported modes:
 
 - **ScriptBlock (default)**: Sends literal source text — no outer variable capture or `$using:`.
 - **ScriptText**: Explicit inline PowerShell script string.
@@ -79,7 +79,7 @@ Every run concludes with `[elevated-exec] OUTCOME=<OUTCOME> EXIT=<int32>`:
 - **1201 (`CANCELLED`)**: Cancelled before High-IL execution.
 - **1202 (`SESSION_NOT_INTERACTIVE`)**: Session locked, disconnected, or Secure Desktop active — ask the user to unlock `WinSta0\Default`.
 - **1203 (`SIDECAR_UNAVAILABLE`)**: Broker offline, stale `runtime.json`, `protocolVersion` mismatch, SSE EOF, or pre-flight timeout — verify the plugin is enabled or run `Register-Plugin.ps1`.
-- **1204 (`RUNNER_INVALID`)**: Runner incomplete, ACL/reparse error, or pre-connect failure — re-run `Install-ElevationRunner.ps1` as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
+- **1204 (`RUNNER_INVALID`)**: Runner incomplete, ACL/reparse error, or pre-connect failure — re-run `Install-ElevationRunner.ps1` from the unpacked release zip as Administrator or inspect admin-only `C:\ProgramData\AgentElevation\tmp\last-error.log`.
 - **1205 (`SHA256_MISMATCH`)**: Manifest checksum mismatch inside runner.
 - **1206 (`INVALID_ARGS`)**: Bad parameter, disallowed target path/extension, or invalid UTF-8 input.
 - **1207 (`KILLED`)**: Terminated via Side Pane **Kill Process Tree**.

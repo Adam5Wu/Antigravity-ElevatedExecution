@@ -139,6 +139,40 @@ server.listen(0, '127.0.0.1', () => {
         }
         "Verified $($pvCases.Count) protocolVersion mismatch cases (missing/v1/v3/invalid) fail fast with exit 1203 and directional remediation"
     }
+
+    Invoke-TestCase -Id 'A3-REPO-06' -Name 'Repo tools\Invoke-Elevated.ps1 ignores foreign sidecar_data ANTIGRAVITY_EXECUTABLE_DATA_DIR while honoring own and non-sidecar_data overrides' -Body {
+        $ddAppData = Join-Path $tempRoot 'dd_appdata'
+        $ddFallbackDir = Join-Path $ddAppData 'sidecar_data\elevated-exec\broker\data'
+        $ddForeignDir = Join-Path $tempRoot 'other_root\sidecar_data\serial-monitor\monitor\data'
+        $ddOwnDir = Join-Path $tempRoot 'other_root\sidecar_data\elevated-exec\broker\data'
+        $ddOwnCaseDir = Join-Path $tempRoot 'other_root\sidecar_data\ELEVATED-EXEC\broker\data'
+        $ddCustomDir = Join-Path $tempRoot 'custom_override_dir'
+        foreach ($d in @($ddFallbackDir, $ddForeignDir, $ddOwnDir, $ddOwnCaseDir, $ddCustomDir)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+        }
+
+        [System.IO.File]::WriteAllText((Join-Path $ddFallbackDir 'runtime.json'), (@{ port = 54321; token = ('a' * 64); pid = $PID; protocolVersion = 1 } | ConvertTo-Json -Compress), $Utf8NoBom)
+        $overrideRtJson = (@{ port = 54321; token = ('a' * 64); pid = $PID; protocolVersion = 3 } | ConvertTo-Json -Compress)
+        foreach ($d in @($ddForeignDir, $ddOwnDir, $ddOwnCaseDir, $ddCustomDir)) {
+            [System.IO.File]::WriteAllText((Join-Path $d 'runtime.json'), $overrideRtJson, $Utf8NoBom)
+        }
+
+        $ddCases = @(
+            @{ Label = 'foreign';           ExecDir = $ddForeignDir;             Expect = 'older IPC protocol \(v1; v2 required\)' },
+            @{ Label = 'foreign-trailing';  ExecDir = ($ddForeignDir + '\');     Expect = 'older IPC protocol \(v1; v2 required\)' },
+            @{ Label = 'own';               ExecDir = $ddOwnDir;                 Expect = 'newer IPC protocol \(v3; v2 expected\)' },
+            @{ Label = 'own-case';          ExecDir = $ddOwnCaseDir;             Expect = 'newer IPC protocol \(v3; v2 expected\)' },
+            @{ Label = 'non-sidecar_data';  ExecDir = $ddCustomDir;              Expect = 'newer IPC protocol \(v3; v2 expected\)' }
+        )
+        foreach ($c in $ddCases) {
+            $envMap = @{ ANTIGRAVITY_APP_DATA_DIR = $ddAppData; ANTIGRAVITY_EXECUTABLE_DATA_DIR = $c.ExecDir }
+            $r = Invoke-CliInProcess -CliPath $cliPath -Params @{ ScriptText = 'Write-Output 1'; Reason = "dd-$($c.Label)" } -Env $envMap
+            if ($r.ExitCode -ne 1203 -or $r.Stdout -notmatch 'OUTCOME=SIDECAR_UNAVAILABLE EXIT=1203' -or $r.Stderr -notmatch $c.Expect) {
+                throw "dataDir=$($c.Label): expected exit 1203 matching /$($c.Expect)/, got exit=$($r.ExitCode) out=$($r.Stdout) err=$($r.Stderr)"
+            }
+        }
+        "Verified foreign sidecar_data override falls back to ANTIGRAVITY_APP_DATA_DIR while own and non-sidecar_data overrides remain honored ($($ddCases.Count) cases)"
+    }
     Invoke-RegisteredTestCases -Salt 'Test-CliIpcNegative'
 }
 finally {

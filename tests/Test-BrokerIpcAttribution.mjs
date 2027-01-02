@@ -28,6 +28,30 @@ runCase('A5-IPC-01', '/ipc/requests v2 contract, JSON Schema, shared elevatedCli
   assert.deepEqual(schema.required, ['protocolVersion', 'mode', 'reason', 'workDir']);
   assert.deepEqual(schema.properties.mode.enum, ['ScriptBlock', 'ScriptText', 'ScriptFile', 'FilePath']);
   assert.equal(schema.properties.callerPlugin.pattern, '^[a-z0-9-]+$');
+  assert.deepEqual(Object.keys(schema.properties.sourceMeta.properties).sort(), [
+    'conversationId',
+    'stepIndex',
+    'toolCallId',
+  ]);
+  assert.equal(Array.isArray(schema.allOf), true);
+  const fpBranch = schema.allOf.find((b) => b?.if?.properties?.mode?.const === 'FilePath');
+  assert.ok(fpBranch, 'schema.allOf must constrain FilePath mode');
+  assert.deepEqual(fpBranch.then.not, { required: ['script'] });
+  assert.deepEqual(fpBranch.then.required, ['targetMeta']);
+  assert.deepEqual(fpBranch.then.properties.targetMeta.required, ['canonicalPath']);
+  assert.deepEqual(fpBranch.then.properties.targetMeta.properties.canonicalPath, {
+    type: 'string',
+    minLength: 1,
+  });
+  const sfBranch = schema.allOf.find((b) => b?.if?.properties?.mode?.const === 'ScriptFile');
+  assert.ok(sfBranch, 'schema.allOf must constrain ScriptFile mode');
+  assert.deepEqual(sfBranch.then.required, ['script', 'targetMeta']);
+  assert.deepEqual(sfBranch.then.properties.encoding, { not: { const: 'oem' } });
+  assert.deepEqual(sfBranch.then.properties.targetMeta.required, ['canonicalPath']);
+  assert.deepEqual(sfBranch.then.properties.targetMeta.properties.canonicalPath, {
+    type: 'string',
+    minLength: 1,
+  });
 
   const { createElevatedIpcClient, ELEVATED_EXIT_CODES } = await import(
     pathToFileURL(path.join(opts.repoRoot, 'shared', 'js', 'elevatedClient.mjs')).href
@@ -67,6 +91,27 @@ runCase('A5-IPC-01', '/ipc/requests v2 contract, JSON Schema, shared elevatedCli
     assert.equal(badVer.status, 400);
     const badCaller = await postIpc({ protocolVersion: 2, callerPlugin: 'Bad_Plugin!', mode: 'ScriptText', reason: 'bad caller', script: '1', workDir: 'C:\\Windows' });
     assert.equal(badCaller.status, 400);
+    const badFpTarget = await postIpc({ protocolVersion: 2, mode: 'FilePath', reason: 'missing canonicalPath', workDir: 'C:\\Windows', targetMeta: {} });
+    assert.equal(badFpTarget.status, 400);
+    const badSfOem = await postIpc({
+      protocolVersion: 2,
+      mode: 'ScriptFile',
+      reason: 'oem encoding disallowed',
+      script: 'Write-Output 1',
+      encoding: 'oem',
+      workDir: 'C:\\Windows',
+      targetMeta: { canonicalPath: 'C:\\Windows\\dummy.ps1' },
+    });
+    assert.equal(badSfOem.status, 400);
+    const badNormalWindow = await postIpc({
+      protocolVersion: 2,
+      mode: 'ScriptText',
+      reason: 'non-boolean normalWindow',
+      script: '1',
+      workDir: 'C:\\Windows',
+      normalWindow: 'true',
+    });
+    assert.equal(badNormalWindow.status, 400);
     return 'Verified docs/IPC.md, ipc-requests.v2.schema.json, shared elevatedClient.mjs v2 round-trip, and negative contract checks';
   });
 });

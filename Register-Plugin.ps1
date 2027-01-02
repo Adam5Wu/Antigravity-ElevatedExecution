@@ -61,6 +61,10 @@ Invoke-AgyPluginRegistration `
         'plugin.json',
         'LICENSE',
         'assets\logo.svg',
+        'assets\modal-dark.png',
+        'assets\modal-light.png',
+        'assets\panel-dark.png',
+        'assets\panel-light.png',
         'tools\Invoke-Elevated.ps1',
         'skills\elevated-execution\SKILL.md',
         'sidecars\broker\sidecar.json',
@@ -82,24 +86,20 @@ Invoke-AgyPluginRegistration `
         'plugin.json',
         'LICENSE',
         'assets\logo.svg',
+        'assets\modal-dark.png',
+        'assets\modal-light.png',
+        'assets\panel-dark.png',
+        'assets\panel-light.png',
         'tools\Invoke-Elevated.ps1',
         'skills\elevated-execution\SKILL.md',
         'sidecars\broker\sidecar.json'
     ) `
     -ForbiddenRelPaths @(
-        'assets\modal-dark.png',
-        'assets\modal-light.png',
-        'assets\panel-dark.png',
-        'assets\panel-light.png',
         'shared\.git',
         'shared\test',
         'shared\tests'
     ) `
     -LinkForbiddenRelPaths @(
-        'assets\modal-dark.png',
-        'assets\modal-light.png',
-        'assets\panel-dark.png',
-        'assets\panel-light.png',
         'shared',
         'shared\.git',
         'shared\test',

@@ -62,7 +62,7 @@ Completed job records are appended to `DATA_DIR\audit.jsonl` with bounded script
 
 ## Native C# Compilation and Helper Dispatch
 
-Native Windows components (`sidecars/broker/helper/*.cs` and `runner/RunnerNative.cs`) are hashed deterministically over sorted file names and raw byte lengths and compiled via `CSharpCodeProvider` from in-memory source text:
+Native helper sources (`sidecars/broker/helper/*.cs`) are hashed deterministically over sorted lowercase filenames, byte lengths, and raw file content bytes (and `runner/RunnerNative.cs` over its raw content bytes) and compiled via `CSharpCodeProvider` from in-memory source text:
 
 - **Program Files Fast Path**: `Install-ElevationRunner.ps1` compiles the helper C# sources into `C:\Program Files\AgentElevation\AgentElevation.Helper.<sha16>.exe`, applies hardened ACLs, and prunes stale executables. At dispatch time, `helperProc.mjs` verifies that the executable lives under Program Files with zero reparse points along its path chain and runs it directly for pre-flight probes or interactive modals.
 - **PowerShell Fallback**: When the compiled Program Files helper executable is absent, `main.mjs` warms a cached DLL (`AgentElevation.Helper.<sha16>.dll`) under `DATA_DIR\bin\` via `broker_helper.ps1`, validating loadable types before accepting cache hits.
